@@ -76,7 +76,7 @@ struct PerformanceSettings: View {
             } header: {
                 Text(L("菜单栏显示"))
             } footer: {
-                Text(L("关闭的项目不再采集；间隔越长越省电，开启低电量模式时会自动进一步放缓。温度指芯片温度，非机身温度；部分机型可能无法读取 GPU 或温度。"))
+                Text(L("菜单收起时仅采集勾选的项目。展开菜单可查看全部读数和风扇转速。低电量模式会放慢刷新，部分机型可能无法读取 GPU 或温度。"))
                     .settingsFooter()
             }
             .disabled(!config.enabled)

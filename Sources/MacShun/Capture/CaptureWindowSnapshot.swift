@@ -134,18 +134,20 @@ enum CaptureHitChain {
             if !windowsOnly {
                 var inside: [CGRect] = []
                 for control in controlsForWindow(index) {
+                    guard control.contains(point) else { continue }
                     let cut = control.intersection(window)
                     guard !cut.isNull, !cut.isEmpty,
                           cut.width >= minimumControlSide,
                           cut.height >= minimumControlSide,
-                          cut.contains(point),
                           !rectsNearlyEqual(cut, window) else { continue }
                     inside.append(cut)
                 }
                 // Swift 的 Array.sort 是稳定的 Timsort；按 0.1 pt² 量化后的面积从小到大排，
                 // 避免交集计算 1e-14 浮点误差把近似重复项排到原始项前面。
-                inside.sort {
-                    Int(($0.width * $0.height * 10).rounded()) < Int(($1.width * $1.height * 10).rounded())
+                if inside.count > 1 {
+                    inside.sort {
+                        Int(($0.width * $0.height * 10).rounded()) < Int(($1.width * $1.height * 10).rounded())
+                    }
                 }
                 for rect in inside {
                     if let last = chain.last, isRedundantLevel(last, rect) { continue }
@@ -163,36 +165,34 @@ enum CaptureHitChain {
     }
 }
 
-/// AX 探测门控（镜像 WinShun UiaGate）：单次超时或连续多次空结果的窗口在本轮截图内拉黑，避免卡顿。
+/// 在空白区域或响应慢的窗口降低 AX 探测频率，移到新控件后仍有机会识别。
 struct CaptureAXProbeGate {
     static let budgetMs = 150
     static let emptyLimit = 6
 
     private struct State {
-        var slow = false
         var emptyCount = 0
+        var retryAfter: TimeInterval = 0
     }
 
     private var states: [CGWindowID: State] = [:]
 
-    func allowed(_ windowID: CGWindowID) -> Bool {
-        guard let state = states[windowID] else { return true }
-        return !state.slow && state.emptyCount < Self.emptyLimit
+    func delay(for windowID: CGWindowID, now: TimeInterval) -> TimeInterval {
+        max(0, (states[windowID]?.retryAfter ?? 0) - now)
     }
 
-    func isSlow(_ windowID: CGWindowID) -> Bool {
-        states[windowID]?.slow == true
-    }
-
-    mutating func record(_ windowID: CGWindowID, elapsedMs: Int, controlCount: Int) {
+    mutating func record(_ windowID: CGWindowID, completed: Bool, controlCount: Int, now: TimeInterval) {
         var state = states[windowID] ?? State()
-        if elapsedMs > Self.budgetMs { state.slow = true }
-        state.emptyCount = controlCount > 0 ? 0 : state.emptyCount + 1
+        if !completed {
+            state.retryAfter = now + 0.4
+        } else if controlCount == 0 {
+            state.emptyCount = min(state.emptyCount + 1, Self.emptyLimit)
+            if state.emptyCount == Self.emptyLimit { state.retryAfter = now + 0.12 }
+        } else {
+            states.removeValue(forKey: windowID)
+            return
+        }
         states[windowID] = state
-    }
-
-    mutating func reset() {
-        states.removeAll()
     }
 }
 
@@ -473,6 +473,7 @@ final class CaptureAXProbe: @unchecked Sendable {
         let target: CaptureWindowTarget
         let axPoint: CGPoint
         let cell: CaptureAXProbeCell
+        var mayRetry = true
     }
 
     struct Answer {
@@ -482,12 +483,15 @@ final class CaptureAXProbe: @unchecked Sendable {
         let localControls: [CGRect]
         let elapsedMs: Int
         let ok: Bool
+        var completed: Bool { ok && elapsedMs <= CaptureAXProbeGate.budgetMs }
     }
 
     private struct SharedState {
         var pending: Request?
         var running = false
         var stopped = false
+        var delayedWindowID: CGWindowID?
+        var delayedGeneration: UInt64 = 0
     }
 
     private static let maxDepth = 32
@@ -499,6 +503,7 @@ final class CaptureAXProbe: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "MacShun.CaptureAXProbe", qos: .userInteractive)
     private let state = Locked(SharedState())
+    private var gate = CaptureAXProbeGate() // 仅探测队列访问。
     private var windowCache: [CGWindowID: AXUIElement] = [:]
     private let deliver: @MainActor (Answer) -> Void
 
@@ -514,6 +519,8 @@ final class CaptureAXProbe: @unchecked Sendable {
         state.update {
             $0.stopped = true
             $0.pending = nil
+            $0.delayedWindowID = nil
+            $0.delayedGeneration &+= 1
         }
     }
 
@@ -522,12 +529,28 @@ final class CaptureAXProbe: @unchecked Sendable {
         let shouldLaunch = state.update { s -> Bool in
             guard !s.stopped else { return false }
             s.pending = request
-            if s.running { return false }
+            if s.running {
+                if let delayed = s.delayedWindowID, delayed != request.target.windowID {
+                    s.delayedWindowID = nil
+                    s.delayedGeneration &+= 1
+                    return true
+                }
+                return false
+            }
             s.running = true
             return true
         }
         guard shouldLaunch else { return }
         queue.async { [weak self] in self?.drain() }
+    }
+
+    private func resumeDelayed(_ generation: UInt64) {
+        let shouldRun = state.update { s -> Bool in
+            guard !s.stopped, s.delayedGeneration == generation else { return false }
+            s.delayedWindowID = nil
+            return true
+        }
+        if shouldRun { drain() }
     }
 
     private func drain() {
@@ -536,27 +559,67 @@ final class CaptureAXProbe: @unchecked Sendable {
                 if s.stopped {
                     s.running = false
                     s.pending = nil
+                    s.delayedWindowID = nil
                     return nil
                 }
                 guard let req = s.pending else {
                     s.running = false
+                    s.delayedWindowID = nil
                     return nil
                 }
                 s.pending = nil
+                s.delayedWindowID = nil
                 return req
             }
             guard let request = next else {
                 windowCache.removeAll()
                 return
             }
+            let delay = gate.delay(for: request.target.windowID, now: ProcessInfo.processInfo.systemUptime)
+            if delay > 0 {
+                // 保留最新位置。即便鼠标在冷却期间停住，也会补查最后一格；移到其他窗口时立即唤醒，不被旧窗口拖慢。
+                let generation: UInt64? = state.update { s in
+                    guard !s.stopped else {
+                        s.running = false
+                        s.pending = nil
+                        return nil
+                    }
+                    if s.pending == nil { s.pending = request }
+                    if let pending = s.pending, pending.target.windowID != request.target.windowID {
+                        return nil
+                    }
+                    s.delayedWindowID = request.target.windowID
+                    s.delayedGeneration &+= 1
+                    return s.delayedGeneration
+                }
+                if let generation {
+                    queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.resumeDelayed(generation)
+                    }
+                    return
+                }
+                continue
+            }
             let answer = performProbe(request)
-            let stopped = state.withLock { $0.stopped }
+            gate.record(answer.windowID, completed: answer.completed, controlCount: answer.localControls.count,
+                        now: ProcessInfo.processInfo.systemUptime)
+            let stopped = state.update { s in
+                // 最后一格恰逢应用未响应时仅补查一次，不要求用户再晃动鼠标。
+                if !s.stopped, !answer.completed, request.mayRetry, s.pending == nil {
+                    var retry = request
+                    retry.mayRetry = false
+                    s.pending = retry
+                }
+                return s.stopped
+            }
             if stopped {
                 windowCache.removeAll()
                 return
             }
-            let deliver = self.deliver
-            DispatchQueue.main.async { deliver(answer) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.state.withLock({ $0.stopped }) else { return }
+                self.deliver(answer)
+            }
         }
     }
 

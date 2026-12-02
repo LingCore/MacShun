@@ -31,7 +31,7 @@ struct FrozenScreen {
 
     /// 首次主动截图时系统请求权限。所有屏幕并行取图，选区面板在最后一张完成后才出现。
     @MainActor static func captureAll(excludingWindowIDs: Set<CGWindowID> = []) async throws -> [FrozenScreen] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        async let shareable = SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let (rawWindows, dockPID) = CaptureWindowSnapshot.rawWindows()
         let screens = ScreenGeometry.screens()
         guard !screens.isEmpty else { throw CaptureError.noDisplay }
@@ -43,6 +43,7 @@ struct FrozenScreen {
             return CaptureWindowSnapshot.fetchDockBarRect(pid: dockPID)
         }
 
+        let content = try await shareable
         let captured: [(ScreenGeometry.Screen, CGRect, CaptureImage)] = try await withThrowingTaskGroup(
             of: (ScreenGeometry.Screen, CGRect, CaptureImage).self
         ) { group in

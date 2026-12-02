@@ -918,7 +918,7 @@ private struct ClipboardSettings: View {
         if keyboardShortcuts && state.allGood {
             return L("Mac 键盘按 ⌥ Option+V，Windows 键盘按 Win+V。")
         }
-        return L("从 Mac顺 菜单栏选择“打开剪贴板历史”。")
+        return L("从 Mac顺 菜单栏 › 快捷操作选择“打开剪贴板历史”。")
     }
 
     var body: some View {
@@ -1062,7 +1062,7 @@ private struct FileSearchSettings: View {
                 }
                 HStack {
                     Spacer()
-                    Button(L("重新建立索引")) { index.rebuild(); index.pollNetworkLocations(forceRefresh: true) }
+                    Button(L("重新建立索引")) { index.rebuild(ignoreDriveCache: true); index.pollNetworkLocations(forceRefresh: true) }
                         .nativeButtonHover()
                         .disabled(index.isIndexing || !config.activated)
                 }
@@ -1107,7 +1107,7 @@ private struct FileSearchSettings: View {
                 InfoRow(
                     symbol: "folder",
                     title: L("个人文件夹和应用程序"),
-                    detail: L("点号开头的文件和文件夹只搜名称。文件名索引仅存于内存，跳过个人资源库和应用包内部。")
+                    detail: L("点号开头的文件和文件夹只搜名称。外接硬盘索引会缓存到本地以免重启重扫，跳过个人资源库和应用包内部。")
                 )
                 Toggle(isOn: $config.includeExternalDrives) {
                     Text(L("包括外接硬盘"))

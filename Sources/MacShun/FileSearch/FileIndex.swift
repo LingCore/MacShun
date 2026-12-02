@@ -78,10 +78,30 @@ struct FolderEntries: Equatable {
         return namePairs & term.namePairs == term.namePairs
     }
 
+    struct SerializedFields {
+        let bytes: [UInt8]
+        let items: [Item]
+        let count: Int
+        let namePairs: UInt64
+        let hasPronunciations: Bool
+    }
+
     init() {}
 
     init(_ entries: [FileEntry]) {
         entries.forEach { append($0) }
+    }
+
+    init(restoring fields: SerializedFields) {
+        bytes = fields.bytes
+        items = fields.items
+        count = fields.count
+        namePairs = fields.namePairs
+        hasPronunciations = fields.hasPronunciations
+    }
+
+    func serializedFields() -> SerializedFields {
+        SerializedFields(bytes: bytes, items: items, count: count, namePairs: namePairs, hasPronunciations: hasPronunciations)
     }
 
     mutating func reserveCapacity(_ count: Int) {
@@ -591,6 +611,7 @@ final class FileIndex: ObservableObject {
     private let scanQueue = DispatchQueue(label: "MacShun.FileIndex.scan", qos: .utility)
     private let watchQueue = DispatchQueue(label: "MacShun.FileIndex.watches", qos: .utility)
     private let driveQueue = DispatchQueue(label: "MacShun.FileIndex.drives", qos: .background)
+    private let driveCacheQueue = DispatchQueue(label: "MacShun.FileIndex.driveCache", qos: .background)
     private let networkQueue = DispatchQueue(label: "MacShun.FileIndex.network", qos: .utility, attributes: .concurrent)
     private let temporaryNetworkSearchQueue = DispatchQueue(label: "MacShun.FileIndex.networkSearch", qos: .utility)
 
@@ -607,6 +628,11 @@ final class FileIndex: ObservableObject {
     private var pendingLocalChanges: [String: Bool] = [:]
     private var pendingLocalFlushWork: DispatchWorkItem?
     private var pendingDriveChanges = FileIndexChanges()
+    private var driveIdentities: [String: DriveIdentity] = [:]
+    private var dirtyDriveRoots: Set<String> = []
+    private var driveCacheFlushWork: DispatchWorkItem?
+    /// 外接盘增量变更后延迟落盘，避免频繁重写大卷缓存；未落盘前依赖上次快照的 eventID 重放。
+    private static let driveCacheFlushDebounce: TimeInterval = 60.0
     /// 后台收起面板时合并本地目录事件，避免高频日志/构建写入反复触发目录重读与字典拷贝。
     private static let backgroundLocalDebounce: TimeInterval = 3.0
     /// 搜索面板是否处于显示状态（主线程写，索引队列读）。
@@ -640,7 +666,7 @@ final class FileIndex: ObservableObject {
 
     /// 只在 watchQueue 上启动、冲刷及关闭，回调由索引队列处理。
     private var localStreams: [FSEventStreamRef] = []
-    private var externalStreams: [FSEventStreamRef] = []
+    private var externalStreamsByRoot: [String: FSEventStreamRef] = [:]
 
     /// 以下只在主线程上读写
     private var generation = 0
@@ -664,16 +690,22 @@ final class FileIndex: ObservableObject {
     private let recentFolders: [String]
     private let externalRoots: () -> [String]
     private let mountedVolumes: () -> [SearchVolume]
+    private let driveCache: DriveIndexCache?
+    private let driveIdentity: (String) -> DriveIdentity?
 
     init(mainRoots: [String] = FileIndex.defaultRoots, mountedVolumes: @escaping () -> [SearchVolume] = SearchVolume.mounted,
          externalRoots: @escaping () -> [String] = FileIndex.driveRoots,
          recentFolders: [String] = FileIndex.defaultRecentFolders,
-         indexQueue: DispatchQueue = DispatchQueue(label: "MacShun.FileIndex", qos: .utility)) {
+         indexQueue: DispatchQueue = DispatchQueue(label: "MacShun.FileIndex", qos: .utility),
+         driveCache: DriveIndexCache? = DriveIndexCache(),
+         driveIdentity: @escaping (String) -> DriveIdentity? = DriveIdentity.current(for:)) {
         queue = indexQueue
         self.externalRoots = externalRoots
         self.mainRoots = mainRoots
         self.recentFolders = recentFolders
         self.mountedVolumes = mountedVolumes
+        self.driveCache = driveCache
+        self.driveIdentity = driveIdentity
     }
 
     deinit {
@@ -681,7 +713,7 @@ final class FileIndex: ObservableObject {
         distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         networkPoll?.invalidate()
         networkJobs.values.forEach { $0.set(true) }
-        let existing = localStreams + externalStreams
+        let existing = localStreams + Array(externalStreamsByRoot.values)
         if !existing.isEmpty {
             watchQueue.async {
                 for stream in existing {
@@ -843,8 +875,9 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    /// 停止并清空，释放内存。
-    func stop() {
+    /// 停止并清空，释放内存。关闭文件搜索时可一并清理外接盘磁盘缓存。
+    func stop(clearDriveCache: Bool = false) {
+        if clearDriveCache { self.clearDriveCache() }
         guard started else { return }
         started = false
         asleep = false
@@ -881,6 +914,10 @@ final class FileIndex: ObservableObject {
             self.pendingLocalFlushWork = nil
             self.pendingLocalChanges = [:]
             self.pendingDriveChanges = FileIndexChanges()
+            self.driveIdentities = [:]
+            self.dirtyDriveRoots = []
+            self.driveCacheFlushWork?.cancel()
+            self.driveCacheFlushWork = nil
             self.plannedRoots = []
         }
         fileCount = 0
@@ -888,6 +925,47 @@ final class FileIndex: ObservableObject {
         isScanningDrives = false
         lastIndexed = nil
         deniedFolders = []
+    }
+
+    /// 清理所有外接硬盘磁盘缓存文件。
+    func clearDriveCache() {
+        guard let cache = driveCache else { return }
+        driveCacheQueue.async { cache.clearAll() }
+    }
+
+    /// 退出前取消延迟落盘并把较小的脏外接盘快速落盘；超大盘依赖已落盘快照 + 下次启动 FSEvents 追赶，不阻塞退出。
+    func prepareForQuit() {
+        guard let cache = driveCache else { return }
+        let deadline = Date().addingTimeInterval(0.6)
+        var snapshots: [(root: String, identity: DriveIdentity, folders: [String: FolderEntries])] = []
+        queue.sync {
+            self.driveCacheFlushWork?.cancel()
+            self.driveCacheFlushWork = nil
+            let dirty = self.dirtyDriveRoots
+            self.dirtyDriveRoots.removeAll()
+            for root in dirty {
+                guard let identity = self.driveIdentities[root] else { continue }
+                let subset = self.extractDriveFolders(under: root)
+                // 超过 5 万文件的大盘不在退出主线程同步重写，避免卡住退出；已有磁盘快照会在下次启动由 FSEvents 补齐增量。
+                let count = subset.values.reduce(0) { $0 + $1.count }
+                if count <= 50_000 {
+                    snapshots.append((root, identity, subset))
+                }
+            }
+        }
+        guard !snapshots.isEmpty else { return }
+        let eventIDs = watchQueue.sync { self.latestExternalEventIDs() }
+        let fallbackEventID = FSEventsGetCurrentEventId()
+        let group = DispatchGroup()
+        for item in snapshots {
+            group.enter()
+            let eventID = eventIDs[item.root] ?? fallbackEventID
+            driveCacheQueue.async {
+                cache.save(root: item.root, identity: item.identity, eventID: eventID, folders: item.folders)
+                group.leave()
+            }
+        }
+        _ = group.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow))
     }
 
     private func assignDriveToken(for roots: [String]) -> Int {
@@ -957,6 +1035,10 @@ final class FileIndex: ObservableObject {
             if !removedRoots.isEmpty {
                 self.scannedRoots.removeAll { r in removedRoots.contains { SearchVolume.contains(r, under: $0) } }
                 self.pendingRoots.removeAll { r in removedRoots.contains { SearchVolume.contains(r, under: $0) } }
+                for root in removedRoots {
+                    self.driveIdentities[root] = nil
+                    self.dirtyDriveRoots.remove(root)
+                }
                 var removedAny = false
                 for (folder, _) in self.folders where removedRoots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
                     self.folders[folder] = nil
@@ -976,14 +1058,15 @@ final class FileIndex: ObservableObject {
                 self.restartExternalWatching(watchExternal)
                 guard !addedRoots.isEmpty else { return }
                 self.driveQueue.async {
-                    self.scanDrives(addedRoots, unvisited: unvisited, locations: addedLocations, generation: gen, driveToken: driveToken)
+                    self.scanDrives(addedRoots, unvisited: unvisited, locations: addedLocations, generation: gen, driveToken: driveToken, useCache: true)
                 }
             }
         }
     }
 
-    /// 重新扫描一遍：先扫个人文件夹和应用程序，扫完就能搜；再在后台扫外接硬盘。只在主线程上调用。
-    func rebuild() {
+    /// 重新扫描一遍：先扫个人文件夹和应用程序，扫完就能搜；再在后台加载/扫描外接硬盘。只在主线程上调用。
+    /// `ignoreDriveCache` 为 true 时（用户手动点“重新建立索引”）强制全盘重扫外接硬盘并刷新磁盘缓存。
+    func rebuild(ignoreDriveCache: Bool = false) {
         generation += 1
         let gen = generation
         let locals = indexedLocations.filter { $0.share == nil }
@@ -1080,7 +1163,9 @@ final class FileIndex: ObservableObject {
                 self.finishedScanning(mainRoots)
                 malloc_zone_pressure_relief(nil, 0)
                 guard !drives.isEmpty else { return }
-                self.driveQueue.async { self.scanDrives(drives, unvisited: unvisited, locations: driveLocations, generation: gen, driveToken: driveToken) }
+                self.driveQueue.async {
+                    self.scanDrives(drives, unvisited: unvisited, locations: driveLocations, generation: gen, driveToken: driveToken, useCache: !ignoreDriveCache)
+                }
             }
         }
     }
@@ -1189,40 +1274,98 @@ final class FileIndex: ObservableObject {
         searchable.update { $0.generation == gen }
     }
 
-    /// 第二轮：几块外接硬盘一起扫。边扫边并进索引、交给内容索引去读，不用等全部扫完。
-    private func scanDrives(_ drives: [String], unvisited: Set<String>, locations: [FileSearchLocation], generation gen: Int, driveToken: Int) {
+    /// 第二轮：外接硬盘优先从本地磁盘缓存秒级恢复并由 FSEvents 追赶增量；无缓存或强制重建时再多线程扫盘并落盘。
+    private func scanDrives(_ drives: [String], unvisited: Set<String>, locations: [FileSearchLocation],
+                            generation gen: Int, driveToken: Int, useCache: Bool) {
         let begin = Date()
         var remaining = unvisited
         let isStillActive: () -> Bool = {
             self.isCurrentScan(gen) && !self.activeDriveRoots(drives, token: driveToken).isEmpty
         }
-        Self.scanTreesInParallel(drives, threads: 4, previous: { path in
-            self.searchable.update { $0.folders[path] }
-        }, isCancelled: { !isStillActive() }) { batch in
-            // 等这一批并入后才继续读盘，限制排队的批次，同时保留独立的查询队列。
-            self.queue.sync {
+
+        var identities: [String: DriveIdentity] = [:]
+        var cachedRoots: [String] = []
+        var resumeEvents: [String: FSEventStreamEventId] = [:]
+        var toScan: [String] = []
+        var scanStartEventIDs: [String: FSEventStreamEventId] = [:]
+
+        for root in drives {
+            guard isStillActive() else { break }
+            let identity = driveIdentity(root)
+            if let identity { identities[root] = identity }
+            if useCache, let cache = driveCache, let identity {
+                let loadBegin = Date()
+                if let snapshot = cache.load(root: root, identity: identity, isCancelled: { !isStillActive() }) {
+                    cachedRoots.append(root)
+                    if let eventID = identity.resumableEventID(from: snapshot.header, currentEventID: FSEventsGetCurrentEventId()) {
+                        resumeEvents[root] = eventID
+                    }
+                    self.queue.sync {
+                        guard self.isCurrentScan(gen) else { return }
+                        let allowed = self.activeDriveRoots([root], token: driveToken).filter { self.plannedRoots.contains($0) }
+                        guard !allowed.isEmpty else { return }
+                        self.driveIdentities[root] = identity
+                        // 从缓存恢复时直接合并文件名索引，不触发 ContentIndex 全盘 lstat（增量变动由 FSEvents 同步）。
+                        self.mergeDriveBatch(snapshot.folders, allowedRoots: allowed, remaining: &remaining, syncContent: false)
+                    }
+                    Log.app.notice("文件索引：外接硬盘从缓存恢复 \(root, privacy: .public)（\(snapshot.header.fileCount, privacy: .public) 个），用时 \(Date().timeIntervalSince(loadBegin), format: .fixed(precision: 2), privacy: .public) 秒")
+                    continue
+                }
+            }
+            scanStartEventIDs[root] = FSEventsGetCurrentEventId()
+            toScan.append(root)
+        }
+
+        // 已从缓存恢复的外接盘若具备连续的 FSEvents 断点，按各自的 eventID 重启监听以追赶退出期间的变动。
+        if !resumeEvents.isEmpty && isStillActive() {
+            watchQueue.sync {
                 guard self.isCurrentScan(gen) else { return }
-                let allowed = self.activeDriveRoots(drives, token: driveToken).filter { self.plannedRoots.contains($0) }
-                guard !allowed.isEmpty else { return }
-                self.mergeDriveBatch(batch, allowedRoots: allowed, remaining: &remaining)
+                for (root, sinceWhen) in resumeEvents where root.hasPrefix("/Volumes/") {
+                    self.restartExternalStream(for: root, sinceWhen: sinceWhen)
+                }
             }
         }
-        // 等待扫描期间已发生的文件事件送达索引队列，再合并其最终状态。
-        watchQueue.sync { flushWatchedChanges(gen) }
+
+        if !toScan.isEmpty && isStillActive() {
+            Self.scanTreesInParallel(toScan, threads: 4, previous: { path in
+                self.searchable.update { $0.folders[path] }
+            }, isCancelled: { !isStillActive() }) { batch in
+                // 等这一批并入后才继续读盘，限制排队的批次，同时保留独立的查询队列。
+                self.queue.sync {
+                    guard self.isCurrentScan(gen) else { return }
+                    let allowed = self.activeDriveRoots(toScan, token: driveToken).filter { self.plannedRoots.contains($0) }
+                    guard !allowed.isEmpty else { return }
+                    self.mergeDriveBatch(batch, allowedRoots: allowed, remaining: &remaining)
+                }
+            }
+        }
+        // 等待扫描期间或历史重放中已发生的文件事件送达索引队列，再合并其最终状态。
+        let latestEvents = watchQueue.sync { () -> [String: FSEventStreamEventId] in
+            self.flushWatchedChanges(gen)
+            return self.latestExternalEventIDs()
+        }
         queue.async {
             guard self.isCurrentScan(gen) else { return }
             let stillPlanned = self.activeDriveRoots(drives, token: driveToken).filter { self.plannedRoots.contains($0) }
-            for root in stillPlanned where !self.scannedRoots.contains(root) {
-                self.scannedRoots.append(root)
+            for root in stillPlanned {
+                if !self.scannedRoots.contains(root) { self.scannedRoots.append(root) }
+                if let identity = identities[root] { self.driveIdentities[root] = identity }
             }
             self.applyPendingDriveChanges()
             if !stillPlanned.isEmpty {
+                let scannedNow = stillPlanned.filter { toScan.contains($0) }
                 let validRemaining = remaining.filter { path in stillPlanned.contains { SearchVolume.contains(path, under: $0) } }
-                self.finishDriveScan(stillPlanned, remaining: validRemaining)
+                self.finishDriveScan(stillPlanned, remaining: validRemaining, pruneContentRoots: scannedNow)
                 self.finishedScanning(stillPlanned)
+                for root in scannedNow {
+                    guard let identity = identities[root] else { continue }
+                    let eventID = max(scanStartEventIDs[root] ?? 0, latestEvents[root] ?? 0)
+                    let subset = self.extractDriveFolders(under: root)
+                    self.enqueueDriveCacheSave(root: root, identity: identity, eventID: eventID, folders: subset, generation: gen)
+                }
             }
             let count = self.folders.fileCount
-            Log.app.notice("文件索引：外接硬盘扫完，共 \(count, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 1), privacy: .public) 秒")
+            Log.app.notice("文件索引：外接硬盘就绪（缓存 \(cachedRoots.count, privacy: .public) 块、扫描 \(toScan.count, privacy: .public) 块），共 \(count, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 1), privacy: .public) 秒")
             malloc_zone_pressure_relief(nil, 0)
             let activeLocations = locations.filter { loc in stillPlanned.contains { SearchVolume.contains(loc.path, under: $0) } }
             let available = Set(activeLocations.lazy.map(\.path).filter { self.folders[$0] != nil })
@@ -1234,7 +1377,8 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    private func mergeDriveBatch(_ batch: [String: FolderEntries], allowedRoots: [String]? = nil, remaining: inout Set<String>) {
+    private func mergeDriveBatch(_ batch: [String: FolderEntries], allowedRoots: [String]? = nil, remaining: inout Set<String>,
+                                 syncContent: Bool = true) {
         let roots = allowedRoots ?? plannedRoots
         var changed = false
         var accepted: [String: FolderEntries] = [:]
@@ -1248,13 +1392,70 @@ final class FileIndex: ObservableObject {
             }
         }
         if changed { publishCount() }
-        if !accepted.isEmpty { contentIndex?.sync(folders: accepted) }
+        if syncContent, !accepted.isEmpty { contentIndex?.sync(folders: accepted) }
     }
 
-    private func finishDriveScan(_ roots: [String], remaining: Set<String>) {
+    private func finishDriveScan(_ roots: [String], remaining: Set<String>, pruneContentRoots: [String]? = nil) {
         for path in remaining { folders[path] = nil }
         if !remaining.isEmpty { publishCount() }
-        contentIndex?.removeMissing(in: folders, scopes: roots.map { .init(folder: $0, recursive: true) })
+        let contentRoots = pruneContentRoots ?? roots
+        if !contentRoots.isEmpty {
+            contentIndex?.removeMissing(in: folders, scopes: contentRoots.map { .init(folder: $0, recursive: true) })
+        }
+    }
+
+    /// 提取单个外接卷下已收录的所有目录（仅在 queue 上调用）。
+    private func extractDriveFolders(under root: String) -> [String: FolderEntries] {
+        var result: [String: FolderEntries] = [:]
+        for (path, entries) in folders where SearchVolume.contains(path, under: root) {
+            result[path] = entries
+        }
+        return result
+    }
+
+    private func enqueueDriveCacheSave(root: String, identity: DriveIdentity, eventID: UInt64,
+                                       folders: [String: FolderEntries], generation gen: Int) {
+        guard let cache = driveCache else { return }
+        driveCacheQueue.async {
+            let begin = Date()
+            if cache.save(root: root, identity: identity, eventID: eventID, folders: folders, isCancelled: { !self.isCurrentScan(gen) }) {
+                Log.app.notice("文件索引：已保存外接盘缓存 \(root, privacy: .public)（\(folders.count, privacy: .public) 目录），用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
+            }
+        }
+    }
+
+    /// 标记外接盘发生增量变更，防抖后在后台刷新磁盘缓存（仅在 queue 上调用）。
+    private func markDriveDirty(for folder: String) {
+        guard driveCache != nil else { return }
+        guard let root = driveIdentities.keys.filter({ SearchVolume.contains(folder, under: $0) }).max(by: { $0.count < $1.count }) else {
+            return
+        }
+        dirtyDriveRoots.insert(root)
+        guard driveCacheFlushWork == nil else { return }
+        let gen = activeGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeGeneration == gen else { return }
+            self.driveCacheFlushWork = nil
+            guard !self.isBackgroundPaused.get() else { return }
+            let roots = self.dirtyDriveRoots
+            self.dirtyDriveRoots.removeAll()
+            guard !roots.isEmpty else { return }
+            let payloads: [(String, DriveIdentity, [String: FolderEntries])] = roots.compactMap { root in
+                guard let identity = self.driveIdentities[root] else { return nil }
+                return (root, identity, self.extractDriveFolders(under: root))
+            }
+            guard !payloads.isEmpty else { return }
+            self.watchQueue.async {
+                let latestEvents = self.latestExternalEventIDs()
+                let fallback = FSEventsGetCurrentEventId()
+                for (root, identity, subset) in payloads {
+                    self.enqueueDriveCacheSave(root: root, identity: identity, eventID: latestEvents[root] ?? fallback,
+                                               folders: subset, generation: gen)
+                }
+            }
+        }
+        driveCacheFlushWork = work
+        queue.asyncAfter(deadline: .now() + Self.driveCacheFlushDebounce, execute: work)
     }
 
     /// MustScanSubDirs 已在索引队列上执行。单个遍历器分批更新，查询始终使用最近发布的快照。
@@ -1629,31 +1830,58 @@ final class FileIndex: ObservableObject {
     private func flushWatchedChanges(_ gen: Int) {
         guard isCurrentScan(gen) else { return }
         for stream in localStreams { FSEventStreamFlushSync(stream) }
-        for stream in externalStreams { FSEventStreamFlushSync(stream) }
+        for stream in externalStreamsByRoot.values { FSEventStreamFlushSync(stream) }
+    }
+
+    /// 读取当前各外接卷 FSEvents 流已经处理到的最新 eventID（仅在 watchQueue 上调用）。
+    private func latestExternalEventIDs() -> [String: FSEventStreamEventId] {
+        var result: [String: FSEventStreamEventId] = [:]
+        for (root, stream) in externalStreamsByRoot {
+            let latest = FSEventStreamGetLatestEventId(stream)
+            if latest != FSEventStreamEventId(kFSEventStreamEventIdSinceNow) {
+                result[root] = latest
+            }
+        }
+        return result
+    }
+
+    private func stopStream(_ stream: FSEventStreamRef) {
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
     }
 
     private func stopStreams(_ list: inout [FSEventStreamRef]) {
-        for stream in list {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
+        for stream in list { stopStream(stream) }
         list.removeAll()
+    }
+
+    private func stopExternalStreams() {
+        for stream in externalStreamsByRoot.values { stopStream(stream) }
+        externalStreamsByRoot.removeAll()
     }
 
     private func stopWatching() {
         stopStreams(&localStreams)
-        stopStreams(&externalStreams)
+        stopExternalStreams()
+    }
+
+    private func restartExternalStream(for root: String, sinceWhen: FSEventStreamEventId) {
+        if let existing = externalStreamsByRoot.removeValue(forKey: root) {
+            stopStream(existing)
+        }
+        if let stream = startWatching([root], fileEvents: true, latency: 1, sinceWhen: sinceWhen)
+            ?? startWatching([root], fileEvents: false, latency: 1, sinceWhen: sinceWhen) {
+            externalStreamsByRoot[root] = stream
+        } else {
+            Log.app.error("文件索引：无法跟踪外接盘变化：\(root, privacy: .public)")
+        }
     }
 
     private func restartExternalWatching(_ external: [String]) {
-        stopStreams(&externalStreams)
-        guard !external.isEmpty else { return }
-        if let stream = startWatching(external, fileEvents: true, latency: 1)
-            ?? startWatching(external, fileEvents: false, latency: 1) {
-            externalStreams.append(stream)
-        } else {
-            Log.app.error("文件索引：无法跟踪外接盘变化")
+        stopExternalStreams()
+        for root in external {
+            restartExternalStream(for: root, sinceWhen: FSEventStreamEventId(kFSEventStreamEventIdSinceNow))
         }
     }
 
@@ -1673,7 +1901,8 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    private func startWatching(_ roots: [String], fileEvents: Bool, latency: TimeInterval) -> FSEventStreamRef? {
+    private func startWatching(_ roots: [String], fileEvents: Bool, latency: TimeInterval,
+                               sinceWhen: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)) -> FSEventStreamRef? {
         let owner = WatchContext(self)
         defer { withExtendedLifetime(owner) {} }
         var context = FSEventStreamContext(
@@ -1702,7 +1931,7 @@ final class FileIndex: ObservableObject {
         if fileEvents { flags |= UInt32(kFSEventStreamCreateFlagFileEvents) }
         guard let stream = FSEventStreamCreate(
             nil, callback, &context, roots as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow), latency, FSEventStreamCreateFlags(flags)
+            sinceWhen, latency, FSEventStreamCreateFlags(flags)
         ) else { return nil }
         if !fileEvents && roots.contains(Self.home) {
             let excluded = [Self.home + "/Library", Self.home + "/.Trash", Self.home + "/.cache"]
@@ -1838,6 +2067,7 @@ final class FileIndex: ObservableObject {
                     removeSubtree(folder)
                 } else {
                     rescanDriveSubtree(folder, isCancelled: cancelled)
+                    markDriveDirty(for: folder)
                 }
                 continue
             }
@@ -1857,7 +2087,10 @@ final class FileIndex: ObservableObject {
             }
             guard let listed = autoreleasepool(invoking: { FileSearchDirectory.read(folder, recordStamp: true, isCancelled: cancelled) }) else {
                 if cancelled() { return }
-                if folders[folder] != nil { touched = true }
+                if folders[folder] != nil {
+                    touched = true
+                    markDriveDirty(for: folder)
+                }
                 removeSubtree(folder)   // 文件夹被删了，或外接卷已弹出
                 if !folder.hasPrefix("/Volumes/") || mountedVolumes().contains(where: { $0.contains(folder) }) {
                     contentScopes.append(ContentIndex.Scope(folder: folder, recursive: true))
@@ -1881,6 +2114,7 @@ final class FileIndex: ObservableObject {
             if folders[folder] != listed.entries {
                 touched = true
                 folders[folder] = listed.entries
+                markDriveDirty(for: folder)
             }
             if contentIndex != nil { Self.collectContentFiles(folder, listed.entries, into: &contentFiles) }
             contentScopes.append(ContentIndex.Scope(folder: folder, recursive: recursive))
@@ -1889,7 +2123,10 @@ final class FileIndex: ObservableObject {
                 var scanned: [String: FolderEntries] = [:]
                 Self.scanTree(sub, into: &scanned, denied: &denied, isCancelled: cancelled)
                 guard !cancelled() else { return }
-                if !scanned.isEmpty { touched = true }
+                if !scanned.isEmpty {
+                    touched = true
+                    markDriveDirty(for: folder)
+                }
                 folders.merge(scanned)
                 if contentIndex != nil {
                     for (path, entries) in scanned { Self.collectContentFiles(path, entries, into: &contentFiles) }

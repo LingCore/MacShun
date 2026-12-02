@@ -6,12 +6,14 @@ import AppKit
 final class CaptureCanvas: NSView, NSTextViewDelegate {
     private(set) var photo: CaptureImage
     let mode: CaptureMode
-    let windowRects: [CGRect]
+    private var windowRects: [CGRect]
     private(set) var windowTargets: [CaptureWindowTarget]
     private(set) var windowsOnly = false
     private var discoveredControls: [CGWindowID: [CGRect]] = [:]
+    private var cachedSnapGuides: (x: [CGFloat], y: [CGFloat])?
     private(set) var hoverChain: [CGRect] = []
     private(set) var hoverLevel = 0
+    private(set) var hoverChanges = 0
     private var wheelRemainder: CGFloat = 0
     private var parkedState: (selection: CGRect, polygon: CapturePolygon?, annotations: CaptureAnnotations)?
     private(set) var selection: CGRect? {
@@ -44,13 +46,22 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var toolbarHidden = false
     private(set) var lockedAspectRatio: CGFloat?
     private var sizePresets: [CaptureSizePreset] = CaptureSizePreset.parseList(CaptureSizePreset.defaultsString)
-    private let sizePopover = CaptureSizePopoverView()
+    private var loadedSizePopover: CaptureSizePopoverView?
+    private var sizePopover: CaptureSizePopoverView {
+        if let loadedSizePopover { return loadedSizePopover }
+        let pop = CaptureSizePopoverView()
+        configureSizePopover(pop)
+        if !isDocument { addSubview(pop) }
+        loadedSizePopover = pop
+        return pop
+    }
     private let keyHintsView = CaptureKeyHintsView()
     private var keyHintsPermanentlyHidden = false
     private var keyHintsSessionOverride: Bool?
     private let canRestoreHistory: Bool
     private var hasCaptureHistory = false
-    var isEditingSize: Bool { !sizePopover.isHidden }
+    var isEditingSize: Bool { loadedSizePopover?.isHidden == false }
+    var isPlacingAnchors: Bool { anchorPoints != nil }
     var isPlacingPolygonMark: Bool { anchorPoints != nil && tool == .polygon }
     private var anchorHint: String {
         L("点击添加锚点 · Shift 吸附 15° · 点首点或按 Enter 闭合 · Delete 撤回 · Esc 退出")
@@ -64,12 +75,27 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var editingIndex: Int?
     var isEditingText: Bool { textInput != nil }
     private let dimensions = NSTextField(labelWithString: "")
+    private var dimensionLabelSize = CGSize.zero
     private var tool: CaptureMark.Kind?
     var hovered: CGRect? {
         guard selection == nil, anchorPoints == nil, hoverChain.indices.contains(hoverLevel) else { return nil }
         return hoverChain[hoverLevel]
     }
-    let toolbar: CaptureToolbar
+    private var loadedToolbar: CaptureToolbar?
+    var toolbar: CaptureToolbar {
+        if let loadedToolbar { return loadedToolbar }
+        let bar = CaptureToolbar(document: isDocument)
+        bar.perform = { [weak self] action in self?.perform(action) }
+        bar.changeStyle = { [weak self] style in self?.changeAnnotationStyle(style) }
+        bar.changeLineStyle = { [weak self] style in self?.changeLineStyle(style) }
+        bar.changeLineMode = { [weak self] mode in self?.changeLineMode(mode) }
+        if !isDocument {
+            bar.isHidden = true
+            addSubview(bar, positioned: .above, relativeTo: dimensions)
+        }
+        loadedToolbar = bar
+        return bar
+    }
     private let hint = NSView()
     private let hintLabel = NSTextField(wrappingLabelWithString: "")
     private let selectionHint: String
@@ -77,6 +103,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private let noticeLabel = NSTextField(labelWithString: "")
     private var noticeHideWork: DispatchWorkItem?
     private var overlayView: CaptureOverlayView?
+    private var rectangleOverlay: CaptureRectangleOverlay?
     private var tracking: NSTrackingArea?
     private let loupe: CaptureLoupe?
     private let keyboardCursorScale: CGFloat
@@ -97,7 +124,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var redactionCancelled: Locked<Bool>?
 
     /// 坐标是各边相对选区的位置（0、0.5 或 1）。
-    private static let handles = [
+    fileprivate static let handles = [
         CGPoint(x: 0, y: 0), CGPoint(x: 0.5, y: 0), CGPoint(x: 1, y: 0),
         CGPoint(x: 0, y: 0.5), CGPoint(x: 1, y: 0.5),
         CGPoint(x: 0, y: 1), CGPoint(x: 0.5, y: 1), CGPoint(x: 1, y: 1)
@@ -126,6 +153,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var start = CGPoint.zero
     private var draft: CaptureMark?
     var onChooseDisplay: (() -> Void)?
+    var onPointerEntered: (() -> Void)?
     var onCopy: (() -> Void)?
     var onCopyText: (() -> Void)?
     var onCopyColor: (() -> Void)?
@@ -146,19 +174,20 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onStepCaptureHistory: ((_ older: Bool) -> Void)?
 
     init(photo: CaptureImage, mode: CaptureMode, windowRects: [CGRect], windowTargets: [CaptureWindowTarget] = [],
-         document: CaptureAnnotations? = nil, canRestore: Bool = false) {
+         document: CaptureAnnotations? = nil, canRestore: Bool = false, keyboardCursorScale: CGFloat? = nil) {
         isDocument = document != nil
         canRestoreHistory = canRestore
         annotations = document ?? CaptureAnnotations()
-        toolbar = CaptureToolbar(document: document != nil)
         loupe = document == nil && mode == .image ? CaptureLoupe() : nil
-        keyboardCursorScale = loupe == nil ? 1 : CaptureCursorImage.magnification(in: UserDefaults(suiteName: "com.apple.universalaccess"))
+        self.keyboardCursorScale = loupe == nil
+            ? 1
+            : (keyboardCursorScale ?? CaptureCursorImage.magnification(in: UserDefaults(suiteName: "com.apple.universalaccess")))
         self.photo = photo
         self.mode = mode
-        self.windowRects = windowRects
         self.windowTargets = windowTargets.isEmpty
             ? windowRects.enumerated().map { CaptureWindowTarget.synthetic($0.element, id: CGWindowID($0.offset + 1)) }
             : windowTargets
+        self.windowRects = self.windowTargets.map(\.localRect)
         var text = mode == .text
             ? L("拖选文字或点选区域，松开即复制 · 滚轮切层级 · Tab 仅框窗口 · Esc 取消")
             : L("拖选或点选区域 · 滚轮切层级 · Tab 仅框窗口 · WASD 微调 · P 锚点 · Esc 取消")
@@ -171,8 +200,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         hint.wantsLayer = true
         hint.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
         hint.layer?.cornerRadius = 8
+        hint.isHidden = true
         hint.addSubview(hintLabel)
-        setHint(selectionHint)
         noticeLabel.font = .systemFont(ofSize: 13, weight: .medium)
         noticeLabel.textColor = .white
         noticeLabel.alignment = .center
@@ -191,19 +220,24 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if isDocument { selection = photo.bounds }
         else {
             wantsLayer = true
+            let rectangle = CaptureRectangleOverlay(frame: bounds)
+            rectangle.autoresizingMask = [.width, .height]
+            rectangle.update(area: nil, drawsBorder: false, showsHandles: false)
+            rectangleOverlay = rectangle
+            addSubview(rectangle)
             let overlay = CaptureOverlayView(canvas: self)
             overlay.frame = bounds
             overlay.autoresizingMask = [.width, .height]
+            overlay.wantsLayer = true
+            overlay.isHidden = true
+            overlay.layerContentsRedrawPolicy = .onSetNeedsDisplay
             overlayView = overlay
             addSubview(overlay)
             addSubview(keyHintsView)
             addSubview(hint)
             addSubview(noticeView)
             addSubview(dimensions)
-            addSubview(toolbar)
             if let loupe { addSubview(loupe) }
-            addSubview(sizePopover)
-            configureSizePopover()
             keyHintsView.onTogglePermanentHide = { [weak self] in
                 guard let self else { return }
                 self.keyHintsPermanentlyHidden.toggle()
@@ -213,11 +247,6 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 self.window?.makeFirstResponder(self)
             }
         }
-        toolbar.isHidden = !isDocument
-        toolbar.perform = { [weak self] action in self?.perform(action) }
-        toolbar.changeStyle = { [weak self] style in self?.changeAnnotationStyle(style) }
-        toolbar.changeLineStyle = { [weak self] style in self?.changeLineStyle(style) }
-        toolbar.changeLineMode = { [weak self] mode in self?.changeLineMode(mode) }
         if isDocument { refresh() }
         setAccessibilityLabel(mode.title)
     }
@@ -241,22 +270,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
     }
 
-    override var needsDisplay: Bool {
-        didSet {
-            if needsDisplay { overlayView?.needsDisplay = true }
-        }
-    }
-
-    override func setNeedsDisplay(_ invalidRect: NSRect) {
-        super.setNeedsDisplay(invalidRect)
-        overlayView?.setNeedsDisplay(invalidRect)
-    }
-
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
-        if !sizePopover.isHidden, sizePopover.frame.contains(point) {
-            return sizePopover.hitTest(sizePopover.convert(point, from: superview)) ?? sizePopover
+        if let pop = loadedSizePopover, !pop.isHidden, pop.frame.contains(point) {
+            return pop.hitTest(pop.convert(point, from: superview)) ?? pop
         }
         let target = super.hitTest(point)
         if target?.isDescendant(of: hint) == true || target === hint
@@ -269,7 +287,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     func setSizePresets(_ presets: [CaptureSizePreset]) {
         sizePresets = presets.isEmpty ? CaptureSizePreset.parseList(CaptureSizePreset.defaultsString) : presets
-        if !sizePopover.isHidden { syncSizePopover() }
+        if isEditingSize { syncSizePopover() }
     }
 
     func setKeyHintsPermanentlyHidden(_ hidden: Bool) {
@@ -296,7 +314,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         clearSelection(keepingPointer: true)
         photo = newPhoto
         windowTargets = targets
+        windowRects = targets.map(\.localRect)
         discoveredControls.removeAll()
+        cachedSnapGuides = nil
         if !isDocument {
             layer?.contents = newPhoto.image
         }
@@ -315,9 +335,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         refresh()
     }
 
-    private func configureSizePopover() {
-        sizePopover.onApplyPixelSize = { [weak self] w, h in self?.applyPixelSize(width: w, height: h) }
-        sizePopover.onToggleRatioLock = { [weak self] ratio in
+    private func configureSizePopover(_ popover: CaptureSizePopoverView) {
+        popover.onApplyPixelSize = { [weak self] w, h in self?.applyPixelSize(width: w, height: h) }
+        popover.onToggleRatioLock = { [weak self] ratio in
             guard let self else { return }
             self.lockedAspectRatio = ratio
             if let ratio, let rect = self.selection, self.polygon == nil {
@@ -327,7 +347,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             }
             self.refresh()
         }
-        sizePopover.onSelectPreset = { [weak self] preset in
+        popover.onSelectPreset = { [weak self] preset in
             guard let self else { return }
             if preset.isRatio {
                 self.lockedAspectRatio = preset.ratioValue
@@ -345,36 +365,37 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 self.closeSizePopover(focusCanvas: true)
             }
         }
-        sizePopover.onAddPreset = { [weak self] preset in
+        popover.onAddPreset = { [weak self] preset in
             guard let self, self.sizePresets.count < CaptureSizePreset.limit, !self.sizePresets.contains(preset) else { return }
             self.sizePresets.append(preset)
             self.onSizePresetsChanged?(self.sizePresets)
             self.syncSizePopover()
             self.refresh()
         }
-        sizePopover.onRemovePreset = { [weak self] preset in
+        popover.onRemovePreset = { [weak self] preset in
             guard let self else { return }
             self.sizePresets.removeAll { $0 == preset }
             self.onSizePresetsChanged?(self.sizePresets)
             self.syncSizePopover()
             self.refresh()
         }
-        sizePopover.onClose = { [weak self] in self?.closeSizePopover(focusCanvas: true) }
+        popover.onClose = { [weak self] in self?.closeSizePopover(focusCanvas: true) }
     }
 
     func openSizePopover() {
         guard !isDocument, mode == .image, drag == nil, anchorPoints == nil, polylineNodes.isEmpty else { return }
         finishText(commit: true)
         stopRedaction()
+        let pop = sizePopover
         syncSizePopover()
-        sizePopover.isHidden = false
+        pop.isHidden = false
         refresh()
-        sizePopover.focusWidthField()
+        pop.focusWidthField()
     }
 
     func closeSizePopover(focusCanvas: Bool) {
-        guard !sizePopover.isHidden else { return }
-        sizePopover.isHidden = true
+        guard let pop = loadedSizePopover, !pop.isHidden else { return }
+        pop.isHidden = true
         if focusCanvas { window?.makeFirstResponder(self) }
         refresh()
     }
@@ -412,7 +433,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         selection = photo.pointRect(targetPixels)
         parkedState = nil
         onSelectionChanged?()
-        if !sizePopover.isHidden { syncSizePopover() }
+        if isEditingSize { syncSizePopover() }
         refresh()
     }
 
@@ -466,15 +487,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         refresh()
     }
 
-    private func refresh() {
+    private func refresh(dirtyAnnotation: CGRect? = nil) {
         let placingAnchors = anchorPoints != nil
         var dimensionsFit = false
         let isPendingOnly: Bool
         if case .pendingSelect = drag { isPendingOnly = true } else { isPendingOnly = false }
         let activelyDragging = drag != nil && !isPendingOnly
         hint.isHidden = isPlacingPolygonMark || !placingAnchors
-        toolbar.isHidden = !isDocument && (mode == .text || selection == nil || activelyDragging || (placingAnchors && !isPlacingPolygonMark) || toolbarHidden)
-        if !toolbar.isHidden {
+        let showsToolbar = isDocument || (mode != .text && selection != nil && !activelyDragging && (!placingAnchors || isPlacingPolygonMark) && !toolbarHidden)
+        if showsToolbar {
+            toolbar.isHidden = false
             toolbar.update(tool: tool, canUndo: annotations.canUndo, canRedo: annotations.canRedo,
                            canScroll: canScroll, hasMarks: !marks.isEmpty, redactionStatus: redactionStatus, hasPolygon: polygon != nil,
                            anchorStatus: isPlacingPolygonMark ? anchorHint : nil,
@@ -484,14 +506,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                            lineStyle: activeLineStyle,
                            lineMode: activeLineMode, allowsPolyline: tool == .line,
                            styleOnly: !isDocument && isPlacingPolygonMark)
-        }
+        } else { loadedToolbar?.isHidden = true }
         var vertexTargets: [CGRect] = []
-        if !isDocument, isPlacingPolygonMark {
+        if !isDocument, isPlacingPolygonMark, showsToolbar {
             toolbar.fit(within: bounds.width - 12)
             toolbar.setFrameOrigin(CGPoint(x: floor(bounds.midX - toolbar.frame.width / 2),
                                            y: max(6, bounds.maxY - toolbar.frame.height - 16)))
         } else if !isDocument, !placingAnchors, let rect = selection {
-            if !toolbar.isHidden {
+            if showsToolbar {
                 toolbar.fit(within: bounds.width - 12)
                 let size = toolbar.frame.size, gap: CGFloat = 10
                 let x = max(6, min(rect.maxX - size.width, bounds.maxX - size.width - 6))
@@ -542,9 +564,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             } else if selection != nil, lockedAspectRatio != nil {
                 label += " 🔒"
             }
-            dimensions.stringValue = label
-            dimensions.sizeToFit()
-            let w = dimensions.frame.width + 12, h = dimensions.frame.height + 4
+            if dimensions.stringValue != label {
+                dimensions.stringValue = label
+                let size = dimensions.intrinsicContentSize
+                dimensionLabelSize = CGSize(width: ceil(size.width) + 12, height: ceil(size.height) + 4)
+            }
+            let w = dimensionLabelSize.width, h = dimensionLabelSize.height
             let labelX = min(max(4, rect.minX), bounds.maxX - w - 4)
             var labelOrigins = [CGPoint(x: labelX, y: rect.maxY + 6), CGPoint(x: labelX, y: rect.minY - h - 6)]
             if rect.width >= w + 12, rect.height >= h + 12 {
@@ -552,7 +577,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 labelOrigins.append(CGPoint(x: rect.minX + 6, y: rect.minY + 6))
             }
             let floatingObstacles = [hint, noticeView].filter { !$0.isHidden }.map { $0.frame.insetBy(dx: -4, dy: -4) }
-            let obstacles = (toolbar.isHidden ? [] : toolbar.visibleCardFrames.map { $0.insetBy(dx: -4, dy: -4) })
+            let obstacles = (showsToolbar ? toolbar.visibleCardFrames.map { $0.insetBy(dx: -4, dy: -4) } : [])
                 + vertexTargets + floatingObstacles
             let labelSize = CGSize(width: w, height: h)
             if let frame = labelOrigins.map({ CGRect(origin: $0, size: labelSize).integral }).first(where: {
@@ -563,20 +588,48 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 dimensionsFit = true
             }
         }
-        dimensions.isHidden = !dimensionsFit || mode == .text || isEditingText || redaction != nil || anchorPoints != nil || !sizePopover.isHidden
-        if !isDocument, !sizePopover.isHidden {
-            let popSize = sizePopover.frame.size
+        dimensions.isHidden = !dimensionsFit || mode == .text || isEditingText || redaction != nil || anchorPoints != nil || isEditingSize
+        if !isDocument, let pop = loadedSizePopover, !pop.isHidden {
+            let popSize = pop.frame.size
             let anchorRect = selection ?? pointer.map { CGRect(x: $0.x, y: $0.y, width: 1, height: 1) } ?? CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
             let px = min(max(8, anchorRect.minX), max(8, bounds.maxX - popSize.width - 8))
             var py = anchorRect.maxY + 8
             if py + popSize.height > bounds.maxY - 8 {
                 py = max(8, anchorRect.minY - popSize.height - 8)
             }
-            sizePopover.setFrameOrigin(CGPoint(x: floor(px), y: floor(py)))
+            pop.setFrameOrigin(CGPoint(x: floor(px), y: floor(py)))
         }
         updateKeyHints(activelyDragging: activelyDragging)
         updateLoupe()
-        needsDisplay = true
+        refreshOverlay(dirtyAnnotation: dirtyAnnotation)
+    }
+
+    private func refreshOverlay(dirtyAnnotation: CGRect?) {
+        guard let rectangleOverlay, let overlayView else {
+            if let dirtyAnnotation { setNeedsDisplay(dirtyAnnotation) } else { needsDisplay = true }
+            return
+        }
+        let rectangular = polygon == nil && anchorPoints == nil
+        let needsDrawing = !rectangular || !polylineNodes.isEmpty || !marks.isEmpty || draft != nil || redaction != nil
+        let area = selection ?? hovered
+        rectangleOverlay.isHidden = !rectangular
+        if rectangular {
+            rectangleOverlay.update(area: area, drawsBorder: !needsDrawing, showsHandles: !needsDrawing && showsSelectionHandles)
+        }
+        if !needsDrawing {
+            overlayView.isHidden = true
+            return
+        }
+        // 标注始终使用画布坐标，但其位图只覆盖选区和边缘控制点；多边形遮罩仍需覆盖整屏。
+        let frame = rectangular ? (area?.insetBy(dx: -5, dy: -5).integral.intersection(bounds) ?? bounds) : bounds
+        let fullRedraw = overlayView.isHidden || overlayView.frame != frame
+        if overlayView.frame != frame {
+            overlayView.frame = frame
+            overlayView.bounds = frame
+        }
+        overlayView.isHidden = false
+        if !fullRedraw, let dirtyAnnotation { overlayView.setNeedsDisplay(dirtyAnnotation.intersection(frame)) }
+        else { overlayView.needsDisplay = true }
     }
 
     private var shouldShowKeyHints: Bool {
@@ -640,7 +693,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let rightRect = CGRect(x: bounds.maxX - margin - size.width, y: margin, width: size.width, height: size.height)
         var blockers: [CGRect] = []
         if let selection { blockers.append(selection.insetBy(dx: -8, dy: -8)) }
-        if !toolbar.isHidden { blockers.append(contentsOf: toolbar.visibleCardFrames.map { $0.insetBy(dx: -8, dy: -8) }) }
+        if let bar = loadedToolbar, !bar.isHidden { blockers.append(contentsOf: bar.visibleCardFrames.map { $0.insetBy(dx: -8, dy: -8) }) }
         if !dimensions.isHidden { blockers.append(dimensions.frame.insetBy(dx: -6, dy: -6)) }
         if !noticeView.isHidden { blockers.append(noticeView.frame.insetBy(dx: -6, dy: -6)) }
 
@@ -664,7 +717,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             keyHintsView.updateOpacity(pointer: pointer, loupeFrame: nil)
             return
         }
-        let toolbarCards = toolbar.visibleCardFrames
+        let toolbarCards = loadedToolbar?.visibleCardFrames ?? []
         if toolbarCards.contains(where: { $0.contains(pointer) }) {
             loupe.isHidden = true
             return
@@ -674,17 +727,25 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             loupe.isHidden = true
             return
         }
-        let obstacles = (toolbarCards + [dimensions, hint, noticeView].filter { !$0.isHidden }.map(\.frame))
-            .map { $0.insetBy(dx: -6, dy: -6) }
+        var obstacles: [CGRect] = []
+        obstacles.reserveCapacity(toolbarCards.count + 3)
+        for card in toolbarCards { obstacles.append(card.insetBy(dx: -6, dy: -6)) }
+        if !dimensions.isHidden { obstacles.append(dimensions.frame.insetBy(dx: -6, dy: -6)) }
+        if !hint.isHidden { obstacles.append(hint.frame.insetBy(dx: -6, dy: -6)) }
+        if !noticeView.isHidden { obstacles.append(noticeView.frame.insetBy(dx: -6, dy: -6)) }
         guard let frame = CaptureLoupe.frame(near: pointer, in: bounds, avoiding: obstacles,
                                             scale: window?.backingScaleFactor ?? 1) else {
             loupe.isHidden = true
             return
         }
-        if loupe.sample?.pixel != pixel { loupe.sample = CaptureLoupeSample(image: photo.image, pixel: pixel) }
+        loupe.updateSample(image: photo.image, pixel: pixel)
         loupe.canCopy = drag == nil
-        if loupe.frame.size != frame.size { loupe.needsDisplay = true }
-        if loupe.frame != frame { loupe.frame = frame }
+        if loupe.frame.size != frame.size {
+            loupe.frame = frame
+            loupe.needsDisplay = true
+        } else if loupe.frame.origin != frame.origin {
+            loupe.setFrameOrigin(frame.origin)
+        }
         loupe.isHidden = loupe.sample == nil
         keyHintsView.updateOpacity(pointer: pointer, loupeFrame: loupe.isHidden ? nil : loupe.frame)
     }
@@ -714,14 +775,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     fileprivate func drawOverlay(in ctx: CGContext, dirtyRect: NSRect) {
         let area = anchorPoints == nil || isPlacingPolygonMark ? selection ?? hovered : nil
-        ctx.saveGState()
-        ctx.addRect(bounds)
-        if let area {
-            if let polygon { ctx.addPath(polygon.path) } else { ctx.addRect(area) }
+        if rectangleOverlay?.isHidden != false {
+            ctx.saveGState()
+            ctx.addRect(bounds)
+            if let area {
+                if let polygon { ctx.addPath(polygon.path) } else { ctx.addRect(area) }
+            }
+            ctx.setFillColor(CGColor(gray: 0, alpha: 0.39))
+            ctx.drawPath(using: .eoFill)
+            ctx.restoreGState()
         }
-        ctx.setFillColor(CGColor(gray: 0, alpha: 0.39))
-        ctx.drawPath(using: .eoFill)
-        ctx.restoreGState()
         if let anchorPoints, !isPlacingPolygonMark {
             drawAnchors(anchorPoints, in: ctx)
             return
@@ -793,9 +856,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         } else {
             ctx.stroke(area.insetBy(dx: 1, dy: 1))
         }
-        let isPendingSelect: Bool
-        if case .pendingSelect = drag { isPendingSelect = true } else { isPendingSelect = false }
-        if polygon == nil, selection != nil, tool == nil, redaction == nil, (drag == nil || isPendingSelect), mode == .image {
+        if showsSelectionHandles {
             for h in Self.handles {
                 let p = anchor(h, in: area)
                 let box = CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)
@@ -805,6 +866,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 ctx.strokeEllipse(in: box)
             }
         }
+    }
+
+    private var showsSelectionHandles: Bool {
+        guard polygon == nil, selection != nil, tool == nil, redaction == nil, mode == .image else { return false }
+        if case .pendingSelect = drag { return true }
+        return drag == nil
     }
 
     private func anchor(_ handle: CGPoint, in rect: CGRect) -> CGPoint {
@@ -1029,12 +1096,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if anchorPoints != nil {
             updateLoupe()
             anchorPointer = point
-            needsDisplay = true
+            refreshOverlay(dirtyAnnotation: nil)
             return
         }
         if !polylineNodes.isEmpty {
             updateLoupe()
-            needsDisplay = true
+            refreshOverlay(dirtyAnnotation: nil)
             return
         }
         guard selection == nil, drag == nil else {
@@ -1051,11 +1118,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func updateHoverChain(at point: CGPoint, preserveLevel: Bool, triggerProbe: Bool = true) {
+        let previousHover = hovered
         let previousRect = preserveLevel && hoverLevel > 0 && hoverChain.indices.contains(hoverLevel)
             ? hoverChain[hoverLevel]
             : nil
         let (chain, windowIndex) = CaptureHitChain.hitChain(
-            windows: windowTargets.map(\.localRect),
+            windows: windowRects,
             controlsForWindow: { discoveredControls[windowTargets[$0].windowID] ?? [] },
             at: point,
             screenBounds: bounds,
@@ -1067,6 +1135,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
         hoverChain = chain
         hoverLevel = nextLevel
+        if hovered != previousHover { hoverChanges += 1 }
         if triggerProbe, !windowsOnly, selection == nil, drag == nil, anchorPoints == nil,
            let windowIndex, windowTargets.indices.contains(windowIndex) {
             onProbeElement?(windowTargets[windowIndex], point)
@@ -1085,6 +1154,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
         guard added else { return }
         discoveredControls[windowID] = list
+        cachedSnapGuides = nil
         if !windowsOnly, selection == nil, drag == nil, anchorPoints == nil, let pointer {
             let previous = hovered
             updateHoverChain(at: pointer, preserveLevel: true, triggerProbe: false)
@@ -1151,8 +1221,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     private func point(_ event: NSEvent) -> CGPoint { effectivePointer(at: convert(event.locationInWindow, from: nil)) }
     override func mouseMoved(with event: NSEvent) {
+        let pt = point(event)
         snapAngles = event.modifierFlags.contains(.shift)
-        hover(at: point(event))
+        hover(at: pt)
+        if selection == nil, bounds.contains(pt), window?.isKeyWindow == false { onPointerEntered?() }
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) {
@@ -1406,6 +1478,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func snapGuides() -> (x: [CGFloat], y: [CGFloat]) {
+        if let cachedSnapGuides { return cachedSnapGuides }
         var xs: [CGFloat] = [bounds.minX, bounds.maxX]
         var ys: [CGFloat] = [bounds.minY, bounds.maxY]
         for target in windowTargets {
@@ -1422,12 +1495,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 ys.append(r.maxY)
             }
         }
+        cachedSnapGuides = (xs, ys)
         return (xs, ys)
     }
 
     private func cursor(at p: CGPoint) -> NSCursor {
-        if !sizePopover.isHidden, sizePopover.frame.contains(p) { return .arrow }
-        if !isDocument, !toolbar.isHidden, toolbar.frame.contains(p), toolbar.hitTest(p) != nil { return .arrow }
+        if let pop = loadedSizePopover, !pop.isHidden, pop.frame.contains(p) { return .arrow }
+        if !isDocument, let bar = loadedToolbar, !bar.isHidden, bar.frame.contains(p), bar.hitTest(p) != nil { return .arrow }
         if !isDocument, mode == .image, selection != nil, !dimensions.isHidden, dimensions.frame.contains(p) { return .pointingHand }
         if anchorPoints != nil { return canCloseAnchors(at: p) ? .pointingHand : .crosshair }
         if !polylineNodes.isEmpty { return canClosePolyline(at: p) ? .pointingHand : .crosshair }
@@ -1462,7 +1536,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         snapAngles = event.modifierFlags.contains(.shift)
         optionHeld = event.modifierFlags.contains(.option)
         selectedAnchor = nil
-        if !sizePopover.isHidden {
+        if isEditingSize {
             closeSizePopover(focusCanvas: true)
             return
         }
@@ -1479,7 +1553,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 anchorPointer = nil
                 refresh()
             }
-            needsDisplay = true
+            refreshOverlay(dirtyAnnotation: nil)
             cursor(at: start).set()
             return
         }
@@ -1624,6 +1698,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func updateDrag(to raw: CGPoint) {
+        let previousDraft = draft
         guard let drag else { return }
         pointer = raw
         let p = CGPoint(x: min(max(0, raw.x), bounds.width), y: min(max(0, raw.y), bounds.height))
@@ -1756,7 +1831,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                                 customLineStyle: kind.isLine ? activeLineStyle : nil,
                                 lineShape: activeLineMode == .curve ? .curve(from: start, to: end, in: r) : nil)
         }
-        refresh()
+        if case .mark(let kind, _) = drag, kind != .spotlight, let previousDraft, let draft,
+           draft.lineShape == nil {
+            // 选区未变，只擦除旧笔迹并画出新笔迹。给端点、描边和抗锯齿留出余量。
+            let dirty = previousDraft.selectionBounds.union(draft.selectionBounds).insetBy(dx: -10, dy: -10)
+            refresh(dirtyAnnotation: dirty.intersection(bounds))
+        } else {
+            refresh()
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -2322,7 +2404,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     /// 阶梯回退（参考 WinShun）：折线/锚点 → 进行中拖动 → 辅助打码 → 激活工具 → 选区（有标注时暂存支持 ⌘Z 恢复）→ 退出截图。
     private func stepBack(fromRightClick: Bool) {
-        if !sizePopover.isHidden {
+        if isEditingSize {
             closeSizePopover(focusCanvas: true)
             return
         }
@@ -2450,7 +2532,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         snapAngles = snap
         optionHeld = opt
         if let pointer, drag != nil { updateDrag(to: pointer) }
-        else if anchorPoints != nil || !polylineNodes.isEmpty { needsDisplay = true }
+        else if anchorPoints != nil || !polylineNodes.isEmpty { refreshOverlay(dirtyAnnotation: nil) }
     }
 
     func stopDirectionRepeat() {
@@ -2507,7 +2589,71 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 }
 
-/// 透明叠加层：仅绘制遮罩、选区与标注，底图由 CaptureCanvas 的静态 GPU 图层直接合成。
+/// 矩形选区的四片阴影、边框和控制点由合成器直接移动，不创建逐帧重绘的全屏位图。
+@MainActor
+private final class CaptureRectangleOverlay: NSView {
+    private let shades = (0..<4).map { _ in CALayer() }
+    private let border = CALayer()
+    private let knobs = CaptureCanvas.handles.map { _ in CALayer() }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        for shade in shades {
+            shade.backgroundColor = CGColor(gray: 0, alpha: 0.39)
+            layer?.addSublayer(shade)
+        }
+        border.borderWidth = 2
+        layer?.addSublayer(border)
+        for knob in knobs {
+            knob.cornerRadius = 3
+            knob.borderWidth = 1
+            knob.backgroundColor = CGColor(gray: 1, alpha: 1)
+            layer?.addSublayer(knob)
+        }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        border.borderColor = NSColor.systemBlue.cgColor
+        for knob in knobs { knob.borderColor = border.borderColor }
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(area: CGRect?, drawsBorder: Bool, showsHandles: Bool) {
+        let hole = (area ?? .zero).intersection(bounds)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let empty = hole.isNull || hole.isEmpty
+        border.isHidden = empty || !drawsBorder
+        if empty {
+            shades[0].frame = bounds
+            for shade in shades.dropFirst() { shade.frame = .zero }
+        } else {
+            shades[0].frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: hole.minY - bounds.minY)
+            shades[1].frame = CGRect(x: bounds.minX, y: hole.maxY, width: bounds.width, height: bounds.maxY - hole.maxY)
+            shades[2].frame = CGRect(x: bounds.minX, y: hole.minY, width: hole.minX - bounds.minX, height: hole.height)
+            shades[3].frame = CGRect(x: hole.maxX, y: hole.minY, width: bounds.maxX - hole.maxX, height: hole.height)
+            border.frame = hole
+        }
+        for (anchor, knob) in zip(CaptureCanvas.handles, knobs) {
+            knob.isHidden = !showsHandles || border.isHidden
+            if !knob.isHidden {
+                knob.frame = CGRect(x: hole.minX + anchor.x * hole.width - 3, y: hole.minY + anchor.y * hole.height - 3,
+                                    width: 6, height: 6)
+            }
+        }
+    }
+}
+
+/// 多边形、锚点及标注使用透明绘制层，冻结底图始终独立合成。
 @MainActor
 private final class CaptureOverlayView: NSView {
     private weak var canvas: CaptureCanvas?

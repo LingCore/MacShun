@@ -25,19 +25,25 @@ struct CaptureLoupeSample {
     let hex: String
     private let rgb: (red: Int, green: Int, blue: Int)
 
-    init?(image source: CGImage, pixel: CGPoint) {
+    static func makeScratchContext() -> CGContext? {
+        let format = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        return CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                         bytesPerRow: side * 4, space: colorSpace, bitmapInfo: format)
+    }
+
+    init?(image source: CGImage, pixel: CGPoint, scratchContext: CGContext? = nil) {
         let side = Self.side, radius = Self.radius
         let requested = CGRect(x: Int(pixel.x) - radius, y: Int(pixel.y) - radius, width: side, height: side)
         let area = requested.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        let format = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let crop = source.cropping(to: area),
-              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
-                                      bytesPerRow: side * 4, space: Self.colorSpace, bitmapInfo: format),
+              let context = scratchContext ?? Self.makeScratchContext(),
               let data = context.data else { return nil }
 
-        // 只转换指针周围的小块。屏幕边缘补黑，中心格仍对应鼠标下的像素。
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        // 只转换指针周围的小块。贴近屏幕边缘时补黑，其余区域直接覆写全块。
+        if area != requested {
+            context.setFillColor(CGColor(gray: 0, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        }
         context.interpolationQuality = .none
         context.draw(crop, in: CGRect(x: area.minX - requested.minX, y: requested.maxY - area.maxY,
                                       width: area.width, height: area.height))
@@ -89,6 +95,13 @@ final class CaptureLoupe: NSView {
     private let valueLabel = NSTextField(labelWithString: "")
     private let formatShortcutLabel = NSTextField(labelWithString: L("⇧ 格式"))
     private let shortcutLabel = NSTextField(labelWithString: "")
+    private let sampleContext = CaptureLoupeSample.makeScratchContext()
+    private var lastLayoutSize = CGSize.zero
+    private var shortcutLayoutDirty = true
+    private var cachedFormatWidth: CGFloat?
+    private var cachedFormatHeight: CGFloat?
+    private var cachedCoordsHeight: CGFloat?
+    private var cachedValueHeight: CGFloat?
 
     var colorFormat: CaptureColorFormat = .hex {
         didSet {
@@ -99,6 +112,11 @@ final class CaptureLoupe: NSView {
     }
     var displayedColor: String? { sample == nil ? nil : valueLabel.stringValue }
     var displayedCoords: String { coordsLabel.stringValue }
+
+    func updateSample(image: CGImage, pixel: CGPoint) {
+        guard sample?.pixel != pixel else { return }
+        sample = CaptureLoupeSample(image: image, pixel: pixel, scratchContext: sampleContext)
+    }
 
     var sample: CaptureLoupeSample? {
         didSet {
@@ -193,31 +211,64 @@ final class CaptureLoupe: NSView {
 
     override func layout() {
         super.layout()
-        let side = max(0, bounds.height - Self.gridBottom - Self.inset)
-        grid.frame = CGRect(x: floor((bounds.width - side) / 2), y: Self.gridBottom, width: side, height: side)
-        let radius = CGFloat(CaptureLoupeSample.radius) * side / CGFloat(CaptureLoupeSample.side)
-        let center = CGRect(origin: .zero, size: grid.bounds.size).insetBy(dx: radius, dy: radius)
-        horizontalGuide.frame = CGRect(x: 0, y: center.minY, width: grid.bounds.width, height: center.height)
-        verticalGuide.frame = CGRect(x: center.minX, y: 0, width: center.width, height: grid.bounds.height)
-        darkOutline.frame = center.insetBy(dx: -1.5, dy: -1.5)
-        lightOutline.frame = center.insetBy(dx: -0.5, dy: -0.5)
+        let sizeChanged = bounds.size != lastLayoutSize
+        guard sizeChanged || shortcutLayoutDirty else { return }
+        lastLayoutSize = bounds.size
+        shortcutLayoutDirty = false
 
-        let valueSize: CGFloat = bounds.width <= Self.minimumWidth ? 11 : 12
-        // 色值只需要 ASCII。用固定字体的原生标签，让 AppKit 管理字形和排版生命周期。
-        if valueLabel.font?.pointSize != valueSize {
-            valueLabel.font = NSFont(name: "Menlo-Regular", size: valueSize) ?? .systemFont(ofSize: valueSize)
+        if sizeChanged {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let side = max(0, bounds.height - Self.gridBottom - Self.inset)
+            grid.frame = CGRect(x: floor((bounds.width - side) / 2), y: Self.gridBottom, width: side, height: side)
+            let radius = CGFloat(CaptureLoupeSample.radius) * side / CGFloat(CaptureLoupeSample.side)
+            let center = CGRect(origin: .zero, size: grid.bounds.size).insetBy(dx: radius, dy: radius)
+            horizontalGuide.frame = CGRect(x: 0, y: center.minY, width: grid.bounds.width, height: center.height)
+            verticalGuide.frame = CGRect(x: center.minX, y: 0, width: center.width, height: grid.bounds.height)
+            darkOutline.frame = center.insetBy(dx: -1.5, dy: -1.5)
+            lightOutline.frame = center.insetBy(dx: -0.5, dy: -0.5)
+            CATransaction.commit()
+
+            let valueSize: CGFloat = bounds.width <= Self.minimumWidth ? 11 : 12
+            // 色值只需要 ASCII。用固定字体的原生标签，让 AppKit 管理字形和排版生命周期。
+            if valueLabel.font?.pointSize != valueSize {
+                valueLabel.font = NSFont(name: "Menlo-Regular", size: valueSize) ?? .systemFont(ofSize: valueSize)
+                cachedValueHeight = nil
+            }
+            let valueHeight = cachedValueHeight ?? {
+                let h = ceil(valueLabel.intrinsicContentSize.height)
+                cachedValueHeight = h
+                return h
+            }()
+            let coordsHeight = cachedCoordsHeight ?? {
+                let h = ceil(coordsLabel.intrinsicContentSize.height)
+                cachedCoordsHeight = h
+                return h
+            }()
+            let fullWidth = max(0, bounds.width - 2 * Self.inset)
+            layoutLabel(valueLabel, x: Self.inset, centerY: 32, width: fullWidth, height: valueHeight)
+            layoutLabel(coordsLabel, x: Self.inset, centerY: 48, width: fullWidth, height: coordsHeight)
         }
-        let formatWidth = ceil(formatShortcutLabel.intrinsicContentSize.width)
-        let copyWidth = ceil(shortcutLabel.intrinsicContentSize.width)
-        layoutLabel(formatShortcutLabel, x: 26, centerY: 14, width: formatWidth)
-        layoutLabel(shortcutLabel, x: bounds.maxX - Self.inset - copyWidth, centerY: 14, width: copyWidth)
-        layoutLabel(valueLabel, x: Self.inset, centerY: 32, width: max(0, bounds.width - 2 * Self.inset))
-        layoutLabel(coordsLabel, x: Self.inset, centerY: 48, width: max(0, bounds.width - 2 * Self.inset))
+
+        let formatWidth = cachedFormatWidth ?? {
+            let w = ceil(formatShortcutLabel.intrinsicContentSize.width)
+            cachedFormatWidth = w
+            return w
+        }()
+        let formatHeight = cachedFormatHeight ?? {
+            let h = ceil(formatShortcutLabel.intrinsicContentSize.height)
+            cachedFormatHeight = h
+            return h
+        }()
+        let copySize = shortcutLabel.intrinsicContentSize
+        layoutLabel(formatShortcutLabel, x: 26, centerY: 14, width: formatWidth, height: formatHeight)
+        layoutLabel(shortcutLabel, x: bounds.maxX - Self.inset - ceil(copySize.width), centerY: 14,
+                    width: ceil(copySize.width), height: ceil(copySize.height))
     }
 
-    private func layoutLabel(_ label: NSTextField, x: CGFloat, centerY: CGFloat, width: CGFloat) {
-        let height = ceil(label.intrinsicContentSize.height)
-        label.frame = CGRect(x: x, y: floor(centerY - height / 2), width: width, height: height)
+    private func layoutLabel(_ label: NSTextField, x: CGFloat, centerY: CGFloat, width: CGFloat, height: CGFloat) {
+        let target = CGRect(x: x, y: floor(centerY - height / 2), width: width, height: height)
+        if label.frame != target { label.frame = target }
     }
 
     private func updateValue() {
@@ -230,6 +281,7 @@ final class CaptureLoupe: NSView {
         shortcutLabel.isHidden = !canCopy
         formatShortcutLabel.isHidden = !canCopy
         shortcutLabel.stringValue = copied ? L("已复制") : L("C 复制")
+        shortcutLayoutDirty = true
         needsLayout = true
     }
 

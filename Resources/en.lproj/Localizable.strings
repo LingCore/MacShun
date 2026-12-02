@@ -108,7 +108,7 @@
 "跟系统的跟踪速度一样（%@）" = "Same as system tracking speed (%@)";
 "%@ 倍" = "%@×";
 "Mac 键盘按 ⌥ Option+V，Windows 键盘按 Win+V。" = "Press Option+V on a Mac keyboard or Win+V on a Windows keyboard.";
-"从 Mac顺 菜单栏选择“打开剪贴板历史”。" = "Choose Open Clipboard History from the MacShun menu bar icon.";
+"从 Mac顺 菜单栏 › 快捷操作选择“打开剪贴板历史”。" = "Choose Quick Actions › Open Clipboard History from the MacShun menu bar icon.";
 "记录剪贴板历史" = "Record Clipboard History";
 "开启后，复制的内容会保存在这台 Mac 上。" = "Turn this on to save copied items on this Mac.";
 "记录" = "History";
@@ -151,6 +151,7 @@
 "Mac顺：需要授权" = "MacShun: needs permission";
 "需要授权才能工作…" = "Needs Permission to Work…";
 "剪贴板历史需要授权…" = "Clipboard History Needs Permission…";
+"快捷操作" = "Quick Actions";
 "打开剪贴板历史" = "Open Clipboard History";
 "设置…" = "Settings…";
 "退出 Mac顺" = "Quit MacShun";
@@ -285,6 +286,12 @@
 "图片 %@×%@" = "Image %@×%@";
 "取消固定" = "Unpin";
 "常用项目夹" = "Pinned Project Folders";
+"访达当前目录" = "Current Finder Folder";
+"最近前往" = "Recently Visited";
+"读取访达窗口的位置" = "Read this Finder window’s location";
+"需要访达授权，也可输入目录名称" = "Allow Finder access or enter a folder name";
+"可在系统设置的“隐私与安全性 › 自动化”中允许访问访达，也可以直接搜索目录。" = "Allow access to Finder under Privacy & Security › Automation in System Settings, or type to search for a folder.";
+"无法前往这个位置，请检查文件夹是否仍然可用。" = "This location could not be opened. Check that the folder is still available.";
 "固定到常用项目夹" = "Pin to Project Folders";
 "返回常用项目夹" = "Back to Projects";
 "输入关键词" = "Type to search";
@@ -333,7 +340,7 @@
 "系统询问时选了“不允许”。到“隐私与安全性 → 文件与文件夹”里给 Mac顺 打开，再重新建立索引。" = "Access was denied when macOS asked. Allow MacShun in Privacy & Security › Files and Folders, then rebuild the index.";
 "打开系统设置" = "Open System Settings";
 "索引" = "Index";
-"点号开头的文件和文件夹只搜名称。文件名索引仅存于内存，跳过个人资源库和应用包内部。" = "Files and folders starting with a dot are searchable by name only. The name index stays in memory and skips your Library and the contents of app bundles.";
+"点号开头的文件和文件夹只搜名称。外接硬盘索引会缓存到本地以免重启重扫，跳过个人资源库和应用包内部。" = "Files and folders starting with a dot are searchable by name only. External drive indexes are cached locally to avoid rescanning after restart, skipping your Library and app bundle contents.";
 "搜索范围" = "Search Scope";
 "正在建立索引…" = "Indexing…";
 "第一次呼出时开始建立" = "Built the first time you open it";
@@ -687,6 +694,10 @@
 "内存" = "Memory";
 "性能监控" = "Performance Monitor";
 "芯片温度" = "Chip Temperature";
+"内存用量" = "Memory used";
+"风扇" = "Fan";
+"风扇 %ld" = "Fan %ld";
+"无风扇" = "No fans";
 "正在读取…" = "Reading…";
 "暂不可用" = "Unavailable";
 "在菜单栏查看占用和温度" = "See usage and temperature in the menu bar";
@@ -710,7 +721,7 @@
 "芯片内左侧为 CPU，右侧为 GPU。悬停菜单栏可查看读数。" = "CPU is on the left of the chip and GPU is on the right. Hover over the menu bar item for exact readings.";
 "悬停菜单栏可查看读数。" = "Hover over the menu bar item for exact readings.";
 "实线为 CPU，虚线为 GPU。" = "The solid line shows CPU and the dashed line shows GPU.";
-"关闭的项目不再采集；间隔越长越省电，开启低电量模式时会自动进一步放缓。温度指芯片温度，非机身温度；部分机型可能无法读取 GPU 或温度。" = "Disabled readings are not collected. Longer intervals save more battery, and Low Power Mode slows updates further. Temperature refers to the chip, not the enclosure; GPU or temperature readings may be unavailable on some Macs.";
+"菜单收起时仅采集勾选的项目。展开菜单可查看全部读数和风扇转速。低电量模式会放慢刷新，部分机型可能无法读取 GPU 或温度。" = "Only selected readings are sampled when the menu is closed. Open the menu to see all readings and fan speeds. Low Power Mode slows updates. GPU or temperature readings may be unavailable on some Macs.";
 "打开活动监视器" = "Open Activity Monitor";
 "想看哪个程序占用最多，可以打开活动监视器。内存占用不包含可回收的文件缓存。" = "Open Activity Monitor to see which apps use the most resources. Memory usage excludes reclaimable file caches.";
 "性能监控设置…" = "Performance Monitor Settings…";

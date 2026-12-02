@@ -82,6 +82,9 @@ struct PerformanceSnapshot {
     var temperature: Double?
     var sampledAt: Date?
     var cpuPending = false
+    /// nil 表示无法读取，空数组表示硬件报告零个风扇；单个缺失值表示对应转速不可用。
+    var fanSpeeds: [Int?]?
+    var sampledForMenu = false
 
     func value(_ metric: PerformanceMetric) -> Double? {
         switch metric {
@@ -137,7 +140,7 @@ final class SystemMetricsSampler {
         mach_port_deallocate(mach_task_self_, host)
     }
 
-    func sample(metrics: [PerformanceMetric], temperatureMinInterval: TimeInterval = 6) -> PerformanceSnapshot {
+    func sample(metrics: [PerformanceMetric], temperatureMinInterval: TimeInterval = 6, readsFans: Bool = false) -> PerformanceSnapshot {
         var snapshot = PerformanceSnapshot()
         if metrics.contains(.cpu) {
             if let counters = readCPU() {
@@ -158,13 +161,15 @@ final class SystemMetricsSampler {
         } else if gpuServicesLoaded {
             clearGPUServices()
         }
-        if metrics.contains(.temperature) {
+        if metrics.contains(.temperature) || readsFans {
             if temperatureReader == nil { temperatureReader = ChipTemperatureReader() }
-            snapshot.temperature = temperatureReader?.read(minInterval: temperatureMinInterval)
+            if metrics.contains(.temperature) { snapshot.temperature = temperatureReader?.read(minInterval: temperatureMinInterval) }
+            if readsFans { snapshot.fanSpeeds = temperatureReader?.readFanSpeeds() }
         } else {
             temperatureReader = nil
         }
         snapshot.sampledAt = Date()
+        snapshot.sampledForMenu = readsFans
         return snapshot
     }
 

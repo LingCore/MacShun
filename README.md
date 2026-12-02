@@ -99,7 +99,7 @@
 - **保存筛选与同音查找**。「常用筛选」可保存目录、类型、时间、大小和排序，再用时保留当前输入的关键词。中文文件名没有字面匹配时会尝试同音，例如输入「年度报高」也能找到「年度报告」。
 - **在项目里查找**。选中普通文件夹后按 **⌘F**，或右键选“在此文件夹中搜索”。输入关键词或筛选条件会搜索子文件夹，切到“内容”可查这个范围内已收录的正文。按 **Esc** 回到原来的搜索词和选中项。
 - **常用项目夹**。右键点击文件夹结果，选“固定到常用项目夹”。再次连按两下 Ctrl，空白搜索页会列出这些项目。点击一项或按 Enter 进入文件夹搜索，按 Esc 回到列表。选中项目后可点“取消固定”。
-- **在“打开”和“存储”窗口里找位置**。原生文件对话框打开时连按两下 **Ctrl**，搜索文件或目录，按 **Enter** 让对话框前往该目录或文件所在的目录。存储时会保留已输入的文件名。
+- **在“打开”和“存储”窗口里找位置**。原生文件对话框打开时连按两下 **Ctrl**，可直接按 **Enter** 前往访达当前打开的文件夹。空搜索框依次列出访达当前目录、常用项目夹和最近前往的目录。也可输入关键词搜索文件或目录，再按 **Enter** 跳到对应文件夹。存储时保留已输入的文件名。
 - **可以直接粘贴路径**：`art/gpt/style_reference.png` 这样的相对路径、`桌面/塔防游戏/…` 这样用访达里显示的名字写的、`~/Desktop/…` 和完整路径都行，Windows 的 `D:\资料\合同.docx`（带不带引号都行）也认，盘符不管。文件夹写得不全或不对也没关系，名字对上的文件照样列出来，路径对上得越多排得越前。输入本机目录的完整路径并在末尾加 `/` 会列出直接子项，继续打字可在这一层筛选，包括可读取但未收录的目录。普通搜索也可以混合文件夹和文件名，例如 `春季 报价单` 能找到 `春季项目/报价单.xlsx`。完整名称优先，同名时优先当前访达文件夹。
 - 搜索个人文件夹、应用程序和外接硬盘（外接硬盘在后台扫描，跳过 Windows 系统文件夹）。点号开头的文件和文件夹也能按名称找到，例如 `.gitignore` 和 `.config`。这些文件及点号目录里的文件只收录名称。文件名索引只放在内存里，内容索引只存在这台电脑上，都不联网。
 
@@ -156,6 +156,7 @@
 #### 📊 性能监控
 
 - 菜单栏默认每 5 秒显示 **CPU 和内存占用**，可在 **设置 › 性能监控** 按需开启 **GPU 与芯片温度**、切换 **每 2 / 5 / 10 秒** 刷新间隔（低电量模式自动进一步放缓），或选择 **文字读数、纯图标仪表、折线走势** 样式（图标与折线样式支持合并显示 CPU 和 GPU），关闭后停止采集。
+- 点菜单栏图标可查看实时仪表盘，包括 CPU、GPU、内存占用、已用与总内存、芯片温度，以及每把风扇的实际转速（RPM）。收起菜单后仅采集勾选的菜单栏指标。
 - 内存显示应用、联动和压缩内存占用，不包含可回收的文件缓存；多块 GPU 时显示占用最高的一块。
 - 温度取已识别的 CPU/GPU 传感器最高读数，不代表机身温度。部分机型可能无法读取 GPU 或温度，此时显示“暂不可用”。全程在本机读取，不需要管理员权限。
 
@@ -193,6 +194,7 @@
 | 剪贴板读取 | 在后台记录剪贴板历史（在系统设置里选“始终允许”） |
 | 文件和文件夹 | 第一次打开文件搜索时，系统会问能不能访问“桌面”“文稿”“下载”；点了不允许的文件夹搜不到 |
 | 屏幕录制 | 首次截图、长截图或识别屏幕文字时由系统提示授权 |
+| 自动化（访达，按需） | 如果访达只提供窗口标题，选择该窗口的目录后，系统可能询问是否允许 Mac顺 读取其准确位置 |
 | 本地网络 | 仅开启跨设备剪贴板共享时，用于在局域网内发现并加密连接你的其他 Mac顺 和 Win顺 电脑 |
 
 ### 常见问题
@@ -330,7 +332,7 @@ When you open Settings, Software Update, or File Search, the window opens on the
 - **Save filters and find Chinese homophones**. Saved Filters recalls a folder, kind, date, size, and sort order while keeping your current query. If a Chinese file name has no literal match, search tries whole-syllable homophones.
 - **Search within a project.** Select a folder and press **⌘F**, or choose **Search in This Folder** from its context menu. Words and filters apply throughout its subfolders. Choose Contents for previously indexed text. **Esc** returns to the previous query and selection.
 - **Pin project folders.** Right-click a folder result and choose **Pin to Project Folders**. Press Ctrl twice to see your pins in the empty search panel. Click a folder or press Enter to search inside it, and press Esc to return to the list. Select a folder and click **Unpin** to remove its shortcut.
-- **Jump to a folder in Open and Save dialogs.** With a native file dialog active, press **Ctrl twice** and find a folder or file. Press **Enter** to go to that folder or the file’s enclosing folder. The Save dialog keeps the name you entered.
+- **Jump to a folder in Open and Save dialogs.** With a native file dialog active, press **Ctrl twice**, then **Enter** to go to the current Finder folder. The empty search field lists the current Finder folder, pinned project folders and recently visited dialog folders in that order. You can also type to find a file or folder and press **Enter** to go to its location. The Save dialog keeps the name you entered.
 - **Paste a path**: relative paths like `art/gpt/style_reference.png`, paths written with Finder's localized folder names, `~/Desktop/…` and full paths all work, and so do Windows paths like `D:\Docs\contract.docx` (quoted or not; the drive letter is ignored). If the folders are partly wrong, files with a matching name still show up, ranked by how much of the path matches. A native folder path ending in `/` lists its immediate children, even outside the index. Keep typing to filter that folder. Words can also match a mix of folder and file names: `spring quote` finds `Spring Project/Quote.xlsx`. Exact names come first, with ties favoring the current Finder folder.
 - Searches your home folder, Applications and external drives (scanned in the background, Windows system folders skipped). The file name index stays in memory and the content index stays on your Mac; nothing goes online.
 
@@ -387,6 +389,7 @@ When you open Settings, Software Update, or File Search, the window opens on the
 #### 📊 Performance monitor
 
 - See **CPU and memory usage** in the menu bar every 5 seconds by default; turn on **GPU and chip temperature** as needed, choose **Every 2 / 5 / 10 seconds** refresh intervals (slowed further in Low Power Mode), or switch between **Text, Icons, and Trend** styles in **Settings › Performance Monitor** (icon and trend styles can combine CPU and GPU); disabled readings stop collecting.
+- Click the menu bar icon to see live CPU, GPU and memory gauges, used and total memory, chip temperature, and each fan’s measured speed in RPM. Closing the menu returns sampling to the selected menu bar readings.
 - Memory includes app, wired and compressed memory, excluding reclaimable file caches. With multiple GPUs, the busiest GPU is shown.
 - Temperature is the highest reading from recognized CPU/GPU sensors, rather than the enclosure temperature. Unsupported GPU or temperature readings show “Unavailable.” All readings stay on the Mac and require no administrator access.
 
@@ -422,6 +425,7 @@ Requires macOS 14 Sonoma or later.
 | Pasteboard access | Record clipboard history in the background (choose "Always Allow") |
 | Files and Folders | The first time you open file search, macOS asks about Desktop, Documents and Downloads; folders you deny won't be searched |
 | Screen Recording | Prompted on first use of screenshots, scrolling capture, or copying text from screen |
+| Automation (Finder, optional) | If Finder exposes only a window title, choosing that folder may prompt for permission to read its exact location |
 | Local Network | Only used when cross-device clipboard sharing is enabled, to discover and connect over encrypted LAN links to your other MacShun and WinShun computers |
 
 The settings window walks you through each one, and changes take effect immediately.

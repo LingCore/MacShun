@@ -38,13 +38,19 @@ final class PerformanceMonitor: ObservableObject {
     @Published private(set) var snapshot = PerformanceSnapshot()
     private(set) var history = PerformanceHistory()
     private let worker = DispatchQueue(label: "com.macshun.performance", qos: .utility)
-    private let activeMetrics = Locked<[PerformanceMetric]>([])
+    private struct SamplingRequest: Equatable {
+        var metrics: [PerformanceMetric] = []
+        var readsFans = false
+    }
+    private let activeRequest = Locked(SamplingRequest())
     private let temperatureMinInterval = Locked<TimeInterval>(
         samplingCadence(lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled).temperatureInterval
     )
     private var timer: DispatchSourceTimer?
     private var sampler: SystemMetricsSampler? // 只在 worker 访问
-    private var samplingMetrics: [PerformanceMetric] = []
+    private var barMetrics: [PerformanceMetric] = []
+    private var enabled = false
+    private var menuVisible = false
     private var refreshInterval: PerformanceRefreshInterval = PerformanceConfig().refreshInterval
     private var generation = 0
     private var asleep = false
@@ -105,40 +111,42 @@ final class PerformanceMonitor: ObservableObject {
 
     func apply(_ config: PerformanceConfig) {
         precondition(Thread.isMainThread)
-        let metrics = config.enabled ? config.metrics : []
-        let metricsChanged = samplingMetrics != metrics
         let intervalChanged = refreshInterval != config.refreshInterval
-        guard metricsChanged || intervalChanged else { return }
-        samplingMetrics = metrics
+        enabled = config.enabled
+        barMetrics = config.enabled ? config.metrics : []
         refreshInterval = config.refreshInterval
-        activeMetrics.set(metrics)
-        let cadence = Self.samplingCadence(for: refreshInterval, lowPowerMode: lowPowerMode)
-        temperatureMinInterval.set(cadence.temperatureInterval)
-        if metrics.isEmpty {
+        refreshSampling(intervalChanged: intervalChanged)
+    }
+
+    func setMenuVisible(_ visible: Bool) {
+        precondition(Thread.isMainThread)
+        guard visible != menuVisible else { return }
+        menuVisible = visible
+        refreshSampling(intervalChanged: false)
+    }
+
+    private func refreshSampling(intervalChanged: Bool) {
+        let includeDashboard = enabled && menuVisible
+        let request = SamplingRequest(metrics: includeDashboard ? PerformanceMetric.allCases : barMetrics, readsFans: includeDashboard)
+        let previous = activeRequest.get()
+        guard previous != request || intervalChanged else { return }
+        activeRequest.set(request)
+        if request.metrics.isEmpty {
             tearDown(resetData: true)
             return
         }
         guard !paused else { return }
-        if timer != nil {
-            if intervalChanged {
-                // 仅变更刷新频率时复用采样器与历史曲线，若同时增减指标则立即补采一次。
-                startTimer(immediate: metricsChanged)
-            } else {
-                // 运行中增减监控项时复用现有采样器与历史曲线，避免重启 SMC 连接或丢失 CPU 基线。
-                let currentGeneration = generation
-                worker.async { [weak self] in
-                    self?.sampleOnce(generation: currentGeneration)
-                }
-            }
-        } else {
-            startTimer()
-        }
+        // 复用同一个采样器与 CPU 基线。菜单收起后按原间隔继续采集菜单栏勾选的项目。
+        let closingMenu = previous.readsFans && !request.readsFans
+        startTimer(immediate: timer == nil || (request != previous && !closingMenu))
     }
 
     func stop() {
         precondition(Thread.isMainThread)
-        samplingMetrics = []
-        activeMetrics.set([])
+        enabled = false
+        menuVisible = false
+        barMetrics = []
+        activeRequest.set(SamplingRequest())
         tearDown(resetData: true)
     }
 
@@ -161,7 +169,7 @@ final class PerformanceMonitor: ObservableObject {
         guard wasPaused != nowPaused else { return }
         if nowPaused {
             tearDown(resetData: false)
-        } else if !samplingMetrics.isEmpty {
+        } else if !activeRequest.get().metrics.isEmpty {
             startTimer()
         }
     }
@@ -182,7 +190,7 @@ final class PerformanceMonitor: ObservableObject {
         let currentGeneration = generation
         timer?.cancel()
         timer = nil
-        guard !samplingMetrics.isEmpty, !paused else { return }
+        guard !activeRequest.get().metrics.isEmpty, !paused else { return }
 
         let cadence = Self.samplingCadence(for: refreshInterval, lowPowerMode: lowPowerMode)
         temperatureMinInterval.set(cadence.temperatureInterval)
@@ -197,14 +205,22 @@ final class PerformanceMonitor: ObservableObject {
     }
 
     private func sampleOnce(generation currentGeneration: Int) {
-        let metrics = activeMetrics.get()
-        guard !metrics.isEmpty else { return }
+        let request = activeRequest.get()
+        guard !request.metrics.isEmpty else { return }
         if sampler == nil { sampler = SystemMetricsSampler() }
-        guard let sample = sampler?.sample(metrics: metrics, temperatureMinInterval: temperatureMinInterval.get()) else { return }
+        guard let sample = sampler?.sample(metrics: request.metrics, temperatureMinInterval: temperatureMinInterval.get(),
+                                           readsFans: request.readsFans) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == currentGeneration else { return }
             self.history.append(sample)
             self.snapshot = sample
+            if sample.cpuPending && request.readsFans {
+                // 仅展开菜单才开启 CPU 时，尽快给出区间占用，避免空等整个刷新周期。
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+                    guard let self, self.generation == currentGeneration else { return }
+                    self.worker.async { [weak self] in self?.sampleOnce(generation: currentGeneration) }
+                }
+            }
         }
     }
 }

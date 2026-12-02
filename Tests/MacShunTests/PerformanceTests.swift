@@ -68,6 +68,42 @@ struct PerformanceTests {
         #expect(ChipTemperatureReader.decode(type: ChipTemperatureReader.code("flt "), bytes: bytes) == 54.25)
     }
 
+    @Test func fanRPMUsesTheSMCEncodingAndPreservesZero() {
+        func rpm(_ type: String, _ bytes: [UInt8]) -> Int? {
+            bytes.withUnsafeBytes { ChipTemperatureReader.decodeFanRPM(type: ChipTemperatureReader.code(type), bytes: $0) }
+        }
+        #expect(rpm("fpe2", [0x13, 0x88]) == 1250)
+        #expect(rpm("fpe2", [0, 0]) == 0)
+        let bits = Float(1002.4).bitPattern
+        #expect(rpm("flt ", (0..<4).map { UInt8(truncatingIfNeeded: bits >> (8 * $0)) }) == 1002)
+        #expect(rpm("flt ", [0, 0, 192, 127]) == nil)
+        #expect(rpm("fpe2", [0]) == nil)
+        #expect(rpm("sp78", [0, 0]) == nil)
+    }
+
+    @Test @MainActor func dashboardSamplesOnlyWhileRequestedWhenBarMetricsAreOff() async throws {
+        var config = PerformanceConfig()
+        config.cpu = false
+        config.memory = false
+        let monitor = PerformanceMonitor()
+        defer { monitor.stop() }
+        monitor.apply(config)
+        #expect(monitor.snapshot.sampledAt == nil)
+        monitor.setMenuVisible(true)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !monitor.snapshot.sampledForMenu, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(monitor.snapshot.sampledForMenu)
+        monitor.setMenuVisible(false)
+        #expect(monitor.snapshot.sampledAt == nil)
+        config.enabled = false
+        monitor.apply(config)
+        monitor.setMenuVisible(true)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(monitor.snapshot.sampledAt == nil)
+    }
+
     @Test func smcRejectsInvalidTemperatures() {
         let type = ChipTemperatureReader.code("sp78")
         #expect(ChipTemperatureReader.decode(type: type, bytes: [0, 0]) == nil)

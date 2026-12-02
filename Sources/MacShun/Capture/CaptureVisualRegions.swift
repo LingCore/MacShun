@@ -143,7 +143,7 @@ enum CaptureVisualRegions {
                                                     vsP[x * vpStride + y + 1] = 1
                                                     if diff >= strongThresh {
                                                         vP[x * vpStride + y + 1] = 1
-                                                        vEdge[edgeRow + x] = 1
+                                                        vEdge[x * h + y] = 1
                                                     }
                                                 }
                                             }
@@ -317,32 +317,34 @@ enum CaptureVisualRegions {
         func extractHorizontalRuns() -> [EdgeRun] {
             var runs: [EdgeRun] = []
             runs.reserveCapacity(512)
-            for y in 1 ..< h {
-                let row = y * w
-                var x = 0
-                while x < w {
-                    if horizStrong[row + x] == 0 {
-                        x += 1
-                        continue
-                    }
-                    let start = x
-                    var end = x + 1
-                    var gap = 0
-                    var cursor = x + 1
-                    while cursor < w {
-                        if horizStrong[row + cursor] != 0 {
-                            end = cursor + 1
-                            gap = 0
-                        } else {
-                            gap += 1
-                            if gap > maxBridge { break }
+            horizStrong.withUnsafeBufferPointer { edge in
+                for y in 1 ..< h {
+                    let row = y * w
+                    var x = 0
+                    while x < w {
+                        if edge[row + x] == 0 {
+                            x += 1
+                            continue
                         }
-                        cursor += 1
+                        let start = x
+                        var end = x + 1
+                        var gap = 0
+                        var cursor = x + 1
+                        while cursor < w {
+                            if edge[row + cursor] != 0 {
+                                end = cursor + 1
+                                gap = 0
+                            } else {
+                                gap += 1
+                                if gap > maxBridge { break }
+                            }
+                            cursor += 1
+                        }
+                        if end - start >= minRun {
+                            runs.append(EdgeRun(coord: y, start: start, end: end))
+                        }
+                        x = cursor
                     }
-                    if end - start >= minRun {
-                        runs.append(EdgeRun(coord: y, start: start, end: end))
-                    }
-                    x = cursor
                 }
             }
             return collapseParallelRuns(runs, maxCoordGap: collapseDist, endTol: collapseEndTol)
@@ -351,31 +353,34 @@ enum CaptureVisualRegions {
         func extractVerticalRuns() -> [EdgeRun] {
             var runs: [EdgeRun] = []
             runs.reserveCapacity(512)
-            for x in 1 ..< w {
-                var y = 0
-                while y < h {
-                    if vertStrong[y * w + x] == 0 {
-                        y += 1
-                        continue
-                    }
-                    let start = y
-                    var end = y + 1
-                    var gap = 0
-                    var cursor = y + 1
-                    while cursor < h {
-                        if vertStrong[cursor * w + x] != 0 {
-                            end = cursor + 1
-                            gap = 0
-                        } else {
-                            gap += 1
-                            if gap > maxBridge { break }
+            vertStrong.withUnsafeBufferPointer { edge in
+                for x in 1 ..< w {
+                    let col = x * h
+                    var y = 0
+                    while y < h {
+                        if edge[col + y] == 0 {
+                            y += 1
+                            continue
                         }
-                        cursor += 1
+                        let start = y
+                        var end = y + 1
+                        var gap = 0
+                        var cursor = y + 1
+                        while cursor < h {
+                            if edge[col + cursor] != 0 {
+                                end = cursor + 1
+                                gap = 0
+                            } else {
+                                gap += 1
+                                if gap > maxBridge { break }
+                            }
+                            cursor += 1
+                        }
+                        if end - start >= minRun {
+                            runs.append(EdgeRun(coord: x, start: start, end: end))
+                        }
+                        y = cursor
                     }
-                    if end - start >= minRun {
-                        runs.append(EdgeRun(coord: x, start: start, end: end))
-                    }
-                    y = cursor
                 }
             }
             return collapseParallelRuns(runs, maxCoordGap: collapseDist, endTol: collapseEndTol)

@@ -77,6 +77,19 @@ struct CaptureTests {
         #expect(abs(converted.color.greenComponent - srgb.greenComponent) <= 1 / 255.0)
         #expect(abs(converted.color.blueComponent - srgb.blueComponent) <= 1 / 255.0)
         #expect(converted.hex != "#CC6633")
+
+        // 复用同一个 15×15 草稿画布连续采样屏幕内部、边缘（需要补黑）再回到内部，像素和色值不应串染。
+        let scratch = try #require(CaptureLoupeSample.makeScratchContext())
+        let interior = CGPoint(x: 40, y: 10)
+        let firstInterior = try #require(CaptureLoupeSample(image: photo.image, pixel: interior, scratchContext: scratch))
+        let edgeSample = try #require(CaptureLoupeSample(image: photo.image, pixel: top, scratchContext: scratch))
+        let secondInterior = try #require(CaptureLoupeSample(image: photo.image, pixel: CGPoint(x: 40, y: 50), scratchContext: scratch))
+        #expect(firstInterior.hex == "#0000FF")
+        #expect(edgeSample.hex == "#0000FF")
+        #expect(secondInterior.hex == "#FF0000")
+        let edgePreview = NSBitmapImageRep(cgImage: edgeSample.image)
+        #expect(edgePreview.colorAt(x: 7, y: 6)?.usingColorSpace(.sRGB)?.blueComponent == 0)
+        #expect(edgePreview.colorAt(x: 7, y: 7)?.usingColorSpace(.sRGB)?.blueComponent == 1)
     }
 
     @Test func shortcutsAreOptInAndRespectExclusions() throws {
@@ -753,21 +766,25 @@ struct CaptureTests {
         #expect(!CaptureWindowSnapshot.isChromiumApp(bundleID: "com.apple.finder"))
     }
 
-    @Test func axProbeGateBlacklistsSlowAndRepeatedlyEmptyWindows() {
+    @Test func axProbeGateResumesAfterBlankSpaceOrTimeoutAndRecoversOnAControl() {
         var gate = CaptureAXProbeGate()
-        #expect(gate.allowed(100))
+        #expect(gate.delay(for: 100, now: 1) == 0)
         for _ in 0 ..< (CaptureAXProbeGate.emptyLimit - 1) {
-            gate.record(100, elapsedMs: 12, controlCount: 0)
-            #expect(gate.allowed(100))
+            gate.record(100, completed: true, controlCount: 0, now: 1)
+            #expect(gate.delay(for: 100, now: 1) == 0)
         }
-        gate.record(100, elapsedMs: 12, controlCount: 0)
-        #expect(!gate.allowed(100))
-
-        gate.record(200, elapsedMs: 10, controlCount: 0)
-        gate.record(200, elapsedMs: 10, controlCount: 3)
-        #expect(gate.allowed(200))
-        gate.record(200, elapsedMs: CaptureAXProbeGate.budgetMs + 1, controlCount: 2)
-        #expect(!gate.allowed(200) && gate.isSlow(200))
+        gate.record(100, completed: true, controlCount: 0, now: 1)
+        let afterBlank = gate.delay(for: 100, now: 1)
+        #expect(afterBlank > 0 && afterBlank < 0.5)
+        #expect(gate.delay(for: 200, now: 1) == 0)
+        #expect(gate.delay(for: 100, now: 1.5) == 0)
+        gate.record(100, completed: true, controlCount: 2, now: 1.5)
+        gate.record(100, completed: true, controlCount: 0, now: 1.6)
+        #expect(gate.delay(for: 100, now: 1.6) == 0)
+        gate.record(200, completed: false, controlCount: 2, now: 2)
+        let afterTimeout = gate.delay(for: 200, now: 2)
+        #expect(afterTimeout > afterBlank && afterTimeout < 1)
+        #expect(gate.delay(for: 200, now: 3) == 0)
     }
 
     @Test func selectionGeometryHitsFullEdgesAndFlipsAcrossOppositeEdge() {

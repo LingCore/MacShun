@@ -107,13 +107,13 @@ final class ChipTemperatureReader {
         if minInterval > 0, lastReadAt > 0, now - lastReadAt < minInterval {
             return cachedValue
         }
-        if connection == 0 {
-            guard now >= openRetryAfter else { return nil }
-            openConnection()
-            guard connection != 0 else { return nil }
-        }
+        guard ensureConnection(now: now) else { return nil }
         if availableKeys == nil || (availableKeys?.isEmpty == true && now >= retryAfter) {
-            let discovered = Self.sensorKeys.filter { keyInfo($0) != nil }
+            let discovered = Self.sensorKeys.filter { key in
+                guard let info = keyInfo(key) else { return false }
+                return (info.type == Self.code("sp78") && info.size == 2) ||
+                    (info.type == Self.code("flt ") && info.size == 4)
+            }
             availableKeys = discovered
             hotKeys = nil
             lastFullScanAt = 0
@@ -209,25 +209,58 @@ final class ChipTemperatureReader {
         key.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
     }
 
+    private func ensureConnection(now: TimeInterval) -> Bool {
+        if connection == 0 && now >= openRetryAfter { openConnection() }
+        return connection != 0
+    }
+
+    /// FNum 是硬件报告的风扇数，F0Ac 等是实测转速。保留停止、无风扇和读取失败三种状态。
+    func readFanSpeeds() -> [Int?]? {
+        guard ensureConnection(now: ProcessInfo.processInfo.systemUptime),
+              let countInfo = keyInfo("FNum"), countInfo.type == Self.code("ui8 "), countInfo.size == 1,
+              let count = readBytes("FNum", info: countInfo, decode: { Int($0[0]) }), count <= 16 else { return nil }
+        return (0..<count).map { index in
+            let key = String(format: "F%XAc", index)
+            guard let info = keyInfo(key) else { return nil }
+            return readBytes(key, info: info) { Self.decodeFanRPM(type: info.type, bytes: $0) } ?? nil
+        }
+    }
+
+    static func decodeFanRPM(type: UInt32, bytes: UnsafeRawBufferPointer) -> Int? {
+        let rpm: Double
+        if type == code("fpe2"), bytes.count == 2 {
+            rpm = Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1])) / 4
+        } else if type == code("flt "), bytes.count == 4 {
+            rpm = Double(Float(bitPattern: UInt32(littleEndian: bytes.loadUnaligned(as: UInt32.self))))
+        } else { return nil }
+        guard rpm.isFinite, (0...32767).contains(rpm) else { return nil }
+        return Int(rpm.rounded())
+    }
+
     private func keyInfo(_ key: String) -> SMCReadPacket.KeyInfo? {
         if let info = metadata[key] { return info }
         var input = SMCReadPacket()
         input.key = Self.code(key)
         input.command = 9 // readKeyInfo
-        guard let output = call(&input), output.info.size > 0, output.info.size <= 32,
-              (output.info.type == Self.code("sp78") && output.info.size == 2) ||
-              (output.info.type == Self.code("flt ") && output.info.size == 4) else { return nil }
+        guard let output = call(&input), output.info.size > 0, output.info.size <= 32 else { return nil }
         metadata[key] = output.info
         return output.info
     }
 
-    private func readValue(_ key: String, retired: inout [String]) -> Double? {
-        guard let info = keyInfo(key) else { return nil }
+    private func readBytes<T>(_ key: String, info: SMCReadPacket.KeyInfo, decode: (UnsafeRawBufferPointer) -> T) -> T? {
         var input = SMCReadPacket()
         input.key = Self.code(key)
         input.command = 5 // readBytes
         input.info.size = info.size
-        guard var output = call(&input) else {
+        guard var output = call(&input) else { return nil }
+        return withUnsafeBytes(of: &output.bytes) { raw in
+            decode(UnsafeRawBufferPointer(rebasing: raw.prefix(Int(info.size))))
+        }
+    }
+
+    private func readValue(_ key: String, retired: inout [String]) -> Double? {
+        guard let info = keyInfo(key) else { return nil }
+        guard let value = readBytes(key, info: info, decode: { Self.decode(type: info.type, bytes: $0) }) else {
             let failures = (consecutiveFailures[key] ?? 0) + 1
             consecutiveFailures[key] = failures
             // 单次瞬时读取失败不立即清空元数据，连续 3 次失败再退役该键。
@@ -239,10 +272,7 @@ final class ChipTemperatureReader {
             return nil
         }
         consecutiveFailures[key] = 0
-        return withUnsafeBytes(of: &output.bytes) { raw in
-            let slice = UnsafeRawBufferPointer(rebasing: raw.prefix(Int(info.size)))
-            return Self.decode(type: info.type, bytes: slice)
-        }
+        return value
     }
 
     static func decode(type: UInt32, bytes: [UInt8]) -> Double? {

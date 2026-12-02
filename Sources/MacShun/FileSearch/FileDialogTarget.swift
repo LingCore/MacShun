@@ -40,9 +40,12 @@ struct FileDialogTarget {
         return nil
     }
 
-    nonisolated static func folder(for url: URL) -> URL? {
+    nonisolated static func folder(for url: URL, requiresDirectory: Bool = false) -> URL? {
+        let url = requiresDirectory ? url.resolvingSymlinksInPath() : url
         guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]) else { return nil }
-        let directory = values.isDirectory == true && values.isPackage != true ? url : url.deletingLastPathComponent()
+        let isFolder = values.isDirectory == true && values.isPackage != true
+        guard !requiresDirectory || isFolder else { return nil }
+        let directory = isFolder ? url : url.deletingLastPathComponent()
         guard let path = realpath(directory.path, nil) else { return nil }
         defer { free(path) }
         return URL(fileURLWithPath: String(cString: path), isDirectory: true)
@@ -58,6 +61,8 @@ struct FileDialogTarget {
         if let parent = panel.axElement(kAXParentAttribute), CFEqual(window, parent) { return true }
         return false
     }
+
+    var isActive: Bool { focusedWindow.map(isTargetPanelActive) == true }
 
     /// 文件面板由 AppKit 的独立服务接收键盘输入。沿当前面板的分隔条找它，不能按进程名选第一个。
     private var panelService: pid_t? {

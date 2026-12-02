@@ -10,15 +10,25 @@ final class OpenHistory {
         var last: Date
     }
 
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
     private let key = "fileSearch.openHistory"
+    private let dialogFoldersKey = "fileSearch.recentDialogFolders"
+    private(set) var recentDialogFolders: [String]
     private var entries: [String: Entry]
     /// 最多记这么多个文件，多了去掉最久没打开的
     static let capacity = 300
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults? = .standard) {
         self.defaults = defaults
-        entries = (defaults.data(forKey: key)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        entries = (defaults?.data(forKey: key)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        recentDialogFolders = defaults?.stringArray(forKey: dialogFoldersKey) ?? []
+    }
+
+    func recordDialogFolder(_ path: String) {
+        recentDialogFolders.removeAll { $0 == path }
+        recentDialogFolders.insert(path, at: 0)
+        recentDialogFolders = Array(recentDialogFolders.prefix(10))
+        defaults?.set(recentDialogFolders, forKey: dialogFoldersKey)
     }
 
     func record(_ path: String, at date: Date = Date()) {
@@ -34,7 +44,9 @@ final class OpenHistory {
 
     func clear() {
         entries = [:]
-        defaults.removeObject(forKey: key)
+        recentDialogFolders = []
+        defaults?.removeObject(forKey: key)
+        defaults?.removeObject(forKey: dialogFoldersKey)
     }
 
     /// 给搜索结果加的分：打开的次数（最多算 6 次），一周内打开过再加一点。
@@ -46,6 +58,6 @@ final class OpenHistory {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: key) }
+        if let data = try? JSONEncoder().encode(entries) { defaults?.set(data, forKey: key) }
     }
 }

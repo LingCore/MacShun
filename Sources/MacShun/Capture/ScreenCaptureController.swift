@@ -159,11 +159,13 @@ final class ScreenCaptureController: NSObject {
     private var shiftDown = false
     private var shiftAlone = false
     private var axProbe: CaptureAXProbe?
-    private var axGate = CaptureAXProbeGate()
     private var probedCells: Set<CaptureAXProbeCell> = []
     private var inFlightAXCell: CaptureAXProbeCell?
-    private let visualQueue = DispatchQueue(label: "MacShun.CaptureVisualRegions", qos: .userInteractive)
-    private var visualAnalyzedWindows: Set<CGWindowID> = []
+    private var axProbePermitted: Bool?
+    private let visualQueue = DispatchQueue(label: "MacShun.CaptureVisualRegions", qos: .userInitiated)
+    private var visualCancelled = Locked(false)
+    // 同一窗口在不同屏幕的冻结图中可能只占各自的一部分，各屏分别识别。
+    private var visualAnalyzedWindows: [CGDirectDisplayID: Set<CGWindowID>] = [:]
 
     private let captureClipboard: CaptureClipboard
     private var pasteboard: NSPasteboard { captureClipboard.pasteboard }
@@ -172,6 +174,10 @@ final class ScreenCaptureController: NSObject {
     private let mouseLocation: @MainActor () -> CGPoint
     private let warpPointer: @MainActor (CGPoint) -> CGError
     private let detectVisualRegions: @Sendable (CaptureImage, CGRect) -> [CGRect]
+    private let releaseMenuInput: @MainActor () async -> Bool
+    private var pointerEvents = 0
+    private var axAnswers = 0
+    private var axFailures = 0
     private let defaultSaveDirectory: @MainActor () -> URL?
 
     init(clipboard: CaptureClipboard = .general,
@@ -181,6 +187,7 @@ final class ScreenCaptureController: NSObject {
          warpPointer: @escaping @MainActor (CGPoint) -> CGError = { CGWarpMouseCursorPosition(ScreenGeometry.axPoint($0)) },
          colorDefaults: UserDefaults = .standard,
          detectVisualRegions: @escaping @Sendable (CaptureImage, CGRect) -> [CGRect] = { CaptureVisualRegions.detect(in: $0, windowLocalRect: $1) },
+         releaseMenuInput: @escaping @MainActor () async -> Bool = { false },
          defaultSaveDirectory: @escaping @MainActor () -> URL? = { nil }) {
         self.captureClipboard = clipboard
         self.freeze = freeze ?? {
@@ -191,6 +198,7 @@ final class ScreenCaptureController: NSObject {
         self.warpPointer = warpPointer
         self.colorDefaults = colorDefaults
         self.detectVisualRegions = detectVisualRegions
+        self.releaseMenuInput = releaseMenuInput
         self.defaultSaveDirectory = defaultSaveDirectory
         colorFormat = colorDefaults.string(forKey: Self.colorFormatKey).flatMap(CaptureColorFormat.init(rawValue:)) ?? .hex
         windowsOnly = colorDefaults.bool(forKey: Self.windowsOnlyKey)
@@ -216,29 +224,47 @@ final class ScreenCaptureController: NSObject {
         return ids
     }
 
-    func start(_ mode: CaptureMode) {
+    func start(_ mode: CaptureMode, fromMenu: Bool = false) {
         guard session == nil else { return }
         notice?.orderOut(nil)
         notice = nil
         let token = UUID()
         session = token
+        pointerEvents = 0
+        axAnswers = 0
+        axFailures = 0
+        let began = ProcessInfo.processInfo.systemUptime
+        Log.capture.notice("capture.begin fromMenu=\(fromMenu, privacy: .public) windowsOnly=\(self.windowsOnly, privacy: .public)")
         recalledRegionIndex = nil
         browsingHistoryIndex = nil
         liveSnapshots.removeAll()
-        axGate.reset()
         probedCells.removeAll()
         inFlightAXCell = nil
         visualAnalyzedWindows.removeAll()
+        axProbePermitted = nil
+        visualCancelled = Locked(false)
         previousApp = NSWorkspace.shared.frontmostApplication
         Task {
             do {
+                let releasedBeforeFreeze = fromMenu ? await releaseMenuInput() : false
+                guard session == token else { return }
                 let screens = try await freeze()
                 guard session == token else { return }
+                let frozen = ProcessInfo.processInfo.systemUptime
+                let releasedAfterFreeze = await releaseMenuInput()
+                guard session == token else { return }
+                let releasedMenu = releasedBeforeFreeze || releasedAfterFreeze
                 let canRestore = regionHistory.contains { memory in
                     screens.contains { memory.matches($0.displayID, $0.photo) }
                 }
-                for screen in screens { addPanel(for: screen, mode: mode, canRestore: canRestore) }
+                let cursorScale = mode == .image
+                    ? CaptureCursorImage.magnification(in: UserDefaults(suiteName: "com.apple.universalaccess"))
+                    : 1
+                for screen in screens { addPanel(for: screen, mode: mode, canRestore: canRestore, keyboardCursorScale: cursorScale) }
                 showPanels()
+                let freezeMs = Int((frozen - began) * 1000)
+                let readyMs = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
+                Log.capture.notice("capture.ready displays=\(screens.count, privacy: .public) freezeMs=\(freezeMs, privacy: .public) totalMs=\(readyMs, privacy: .public) releasedMenu=\(releasedMenu, privacy: .public)")
             } catch {
                 guard session == token else { return }
                 cancel()
@@ -259,9 +285,10 @@ final class ScreenCaptureController: NSObject {
         }
     }
 
-    private func addPanel(for screen: FrozenScreen, mode: CaptureMode, canRestore: Bool) {
+    private func addPanel(for screen: FrozenScreen, mode: CaptureMode, canRestore: Bool, keyboardCursorScale: CGFloat) {
         let canvas = CaptureCanvas(photo: screen.photo, mode: mode, windowRects: screen.windowRects,
-                                   windowTargets: screen.windowTargets, canRestore: canRestore)
+                                   windowTargets: screen.windowTargets, canRestore: canRestore,
+                                   keyboardCursorScale: keyboardCursorScale)
         let panel = CapturePanel(frame: screen.frame, displayID: screen.displayID, axFrame: screen.axFrame, canvas: canvas)
         liveSnapshots[screen.displayID] = (screen.photo, screen.windowTargets)
         canvas.setColorFormat(colorFormat)
@@ -286,6 +313,7 @@ final class ScreenCaptureController: NSObject {
             self.panels.forEach { $0.canvas.setKeyHintsPermanentlyHidden(hidden) }
         }
         panel.onInputEvent = { [weak self, weak canvas] event in
+            if event.type == .mouseMoved || event.type == .leftMouseDragged { self?.pointerEvents += 1 }
             if let canvas { self?.handleColorFormatGesture(event, from: canvas) }
         }
         panel.onResignKey = { [weak self] in
@@ -313,6 +341,15 @@ final class ScreenCaptureController: NSObject {
         }
         canvas.onChooseDisplay = { [weak self, weak panel] in
             self?.panels.filter { $0 !== panel }.forEach { $0.canvas.clearSelection() }
+        }
+        canvas.onPointerEntered = { [weak self, weak panel] in
+            guard let self, let panel, panel.isVisible, !panel.isKeyWindow else { return }
+            guard self.panel(at: self.mouseLocation()) === panel else { return }
+            guard self.panels.allSatisfy({
+                $0.canvas.selection == nil && !$0.canvas.isDragging && !$0.canvas.isPlacingAnchors
+            }) else { return }
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(panel.canvas)
         }
         canvas.onCopy = { [weak self, weak canvas] in
             if let canvas { self?.copy(canvas) }
@@ -372,17 +409,19 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func scheduleVisualAnalysis(for target: CaptureWindowTarget, on panel: CapturePanel) {
-        guard !windowsOnly, target.windowID != 0,
-              visualAnalyzedWindows.insert(target.windowID).inserted,
-              let token = session else { return }
         let displayID = panel.displayID
+        guard !windowsOnly, target.windowID != 0,
+              let token = session,
+              visualAnalyzedWindows[displayID, default: []].insert(target.windowID).inserted else { return }
         let photo = panel.canvas.photo
         let windowID = target.windowID
         let localRect = target.localRect
         let detect = detectVisualRegions
+        let cancelled = visualCancelled
         visualQueue.async { [weak self] in
+            guard !cancelled.get() else { return }
             let regions = detect(photo, localRect)
-            guard !regions.isEmpty else { return }
+            guard !regions.isEmpty, !cancelled.get() else { return }
             DispatchQueue.main.async {
                 guard let self, self.session == token, !self.panels.isEmpty,
                       let targetPanel = self.panels.first(where: { $0.displayID == displayID }) else { return }
@@ -406,8 +445,11 @@ final class ScreenCaptureController: NSObject {
         scheduleVisualAnalysis(for: target, on: panel)
 
         // 引擎 2：原生窗口按需 AX 指针探测（与视觉分区互补，提供精确按钮/列表/图标边界）。
-        guard target.supportsAXProbe, axGate.allowed(target.windowID), Permissions.accessibility else { return }
-        let cell = CaptureAXProbeCell(windowID: target.windowID, cellX: Int(floor(localPoint.x / 6)), cellY: Int(floor(localPoint.y / 6)))
+        guard target.supportsAXProbe else { return }
+        if axProbePermitted == nil { axProbePermitted = Permissions.accessibility }
+        guard axProbePermitted == true else { return }
+        let axPoint = CaptureWindowSnapshot.axPoint(for: localPoint, in: panel.axFrame)
+        let cell = CaptureAXProbeCell(windowID: target.windowID, cellX: Int(floor(axPoint.x / 6)), cellY: Int(floor(axPoint.y / 6)))
         guard !probedCells.contains(cell), inFlightAXCell != cell else { return }
         inFlightAXCell = cell
         if axProbe == nil {
@@ -415,7 +457,6 @@ final class ScreenCaptureController: NSObject {
                 self?.handleAXProbeAnswer(answer)
             }
         }
-        let axPoint = CaptureWindowSnapshot.axPoint(for: localPoint, in: panel.axFrame)
         axProbe?.ask(CaptureAXProbe.Request(
             displayID: panel.displayID,
             screenAXFrame: panel.axFrame,
@@ -427,11 +468,13 @@ final class ScreenCaptureController: NSObject {
 
     private func handleAXProbeAnswer(_ answer: CaptureAXProbe.Answer) {
         guard session != nil, !panels.isEmpty else { return }
+        axAnswers += 1
+        if !answer.completed { axFailures += 1 }
         // 仅在某格实际完成探测后标记已探，避免被合并跳过的中间格永久失效。
-        probedCells.insert(answer.cell)
         if inFlightAXCell == answer.cell { inFlightAXCell = nil }
-        axGate.record(answer.windowID, elapsedMs: answer.elapsedMs, controlCount: answer.localControls.count)
-        guard answer.ok, answer.elapsedMs <= CaptureAXProbeGate.budgetMs, !answer.localControls.isEmpty else { return }
+        guard answer.completed else { return }
+        probedCells.insert(answer.cell)
+        guard !answer.localControls.isEmpty else { return }
         guard let panel = panels.first(where: { $0.displayID == answer.displayID }) else { return }
         panel.canvas.addDiscoveredControls(answer.localControls, for: answer.windowID)
     }
@@ -439,7 +482,6 @@ final class ScreenCaptureController: NSObject {
     private func stopAXProbe() {
         axProbe?.stop()
         axProbe = nil
-        axGate.reset()
         probedCells.removeAll()
         inFlightAXCell = nil
         visualAnalyzedWindows.removeAll()
@@ -584,10 +626,15 @@ final class ScreenCaptureController: NSObject {
             panel.makeKeyAndOrderFront(nil)
             panel.makeFirstResponder(panel.canvas)
             prewarmVisualRegions(on: panel)
+            for other in panels where other !== panel { prewarmVisualRegions(on: other) }
         }
     }
 
     private func hidePanels() {
+        if panels.contains(where: \.isVisible) {
+            let changes = panels.reduce(0) { $0 + $1.canvas.hoverChanges }
+            Log.capture.notice("capture.hide pointerEvents=\(self.pointerEvents, privacy: .public) hoverChanges=\(changes, privacy: .public) axAnswers=\(self.axAnswers, privacy: .public) axFailures=\(self.axFailures, privacy: .public)")
+        }
         FrontAppTracker.shared.captureActive.set(false)
         shiftDown = false
         shiftAlone = false
@@ -619,6 +666,7 @@ final class ScreenCaptureController: NSObject {
 
     @objc func cancel() {
         guard session != nil else { return }
+        visualCancelled.set(true)
         session = nil
         recalledRegionIndex = nil
         browsingHistoryIndex = nil

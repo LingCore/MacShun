@@ -62,12 +62,16 @@ struct SystemFeature: Identifiable {
 /// 搜索结果和首页的固定项目使用不同的操作与选中标识。
 enum LauncherRow: Identifiable {
     case file(FileSearchResult), feature(SystemFeature), project(PinnedSearchFolder)
-    enum ID: Hashable { case file(String), feature(SystemFeature.Destination), project(String) }
+    case dialogFolder(PinnedSearchFolder, DialogFolderSource)
+    case finderWindow(CGWindowID, String)
+    enum ID: Hashable { case file(String), feature(SystemFeature.Destination), project(String), dialogFolder(String), finderWindow(CGWindowID) }
     var id: ID {
         switch self {
         case .file(let file): .file(file.path)
         case .feature(let feature): .feature(feature.id)
         case .project(let folder): .project(folder.path)
+        case .dialogFolder(let folder, _): .dialogFolder(folder.path)
+        case .finderWindow(let id, _): .finderWindow(id)
         }
     }
     var file: FileSearchResult? {

@@ -329,16 +329,38 @@ final class SelfTest {
             return fail("对话框测试", "未找到测试应用的原生文件面板")
         }
         let pasteboardCount = NSPasteboard.general.changeCount
-        await tapControl()
-        await tapControl()
+        if CommandLine.arguments.contains("--isolated-summon") {
+            fileSearch.summon()
+        } else {
+            await tapControl()
+            await tapControl()
+        }
         defer { fileSearch.hide() }
         guard await waitUntil(timeout: 3, { fileSearch.isKey && NSApp.keyWindow?.firstResponder is NSTextView }),
               let field = NSApp.keyWindow?.firstResponder as? NSTextView else { return fail("输入", "未找到搜索输入框") }
-        field.insertText(query, replacementRange: field.selectedRange())
-        guard await waitUntil(timeout: 5, { fileSearch.visibleResults.first?.path == query }) else {
-            return fail("结果", "测试输入是否到达：\(fileSearch.currentQuery == query)，匹配项：\(fileSearch.visibleResults.count)")
+        if CommandLine.arguments.contains("--from-finder") {
+            check("无需输入关键词", field.string.isEmpty && fileSearch.currentQuery.isEmpty)
+        } else {
+            field.insertText(query, replacementRange: field.selectedRange())
+            guard await waitUntil(timeout: 5, { fileSearch.visibleResults.first?.path == query }) else {
+                return fail("结果", "测试输入是否到达：\(fileSearch.currentQuery == query)，匹配项：\(fileSearch.visibleResults.count)")
+            }
         }
         field.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        if CommandLine.arguments.contains("--from-finder") {
+            _ = await waitUntil(timeout: 3) { !fileSearch.isVisible || fileSearch.finderAccessDenied }
+            if fileSearch.finderAccessDenied {
+                // 真机自测尊重现有自动化授权。确认仍在原位置并可继续输入后，走普通搜索回退。
+                let acceptsInput = fileSearch.isKey && fileSearch.currentQuery.isEmpty && front.isActive
+                check("访达未授权时保留原面板供搜索", acceptsInput)
+                guard acceptsInput else { return }
+                field.insertText(query, replacementRange: field.selectedRange())
+                guard await waitUntil(timeout: 5, { fileSearch.visibleResults.first?.path == query }) else {
+                    return fail("未授权时搜索目录", "找不到测试目录")
+                }
+                field.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            }
+        }
         let arrived = CommandLine.arguments[arg + 2]
         let returned = await waitUntil(timeout: 6) {
             FileManager.default.fileExists(atPath: arrived) && !fileSearch.isVisible && front.isActive && FileDialogTarget.focused() != nil

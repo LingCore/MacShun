@@ -16,7 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let pointer = PointerAccelerationController()
     private let cursor = CursorSizeController.shared
     @MainActor private lazy var fileSearch = FileSearchController(configStore: configStore)
-    @MainActor private lazy var screenCapture = ScreenCaptureController(defaultSaveDirectory: { [weak self] in
+    @MainActor private var activeMenus: ActiveMenuTracker!
+    @MainActor private lazy var screenCapture = ScreenCaptureController(releaseMenuInput: { [weak self] in
+        await self?.activeMenus?.releaseInputForCapture() ?? false
+    }, defaultSaveDirectory: { [weak self] in
         let path = self?.configStore.config.capture.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
     })
@@ -103,8 +106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipboard.sync.onIncomingPairing = { [weak self] in
             self?.settingsWindow.show(tab: .clipboard)
         }
+        activeMenus = ActiveMenuTracker()
         statusMenu = StatusMenu(
             configStore: configStore, state: state, clipboard: clipboard,
+            activeMenus: activeMenus,
             openSettings: { [weak self] in
                 self?.refreshPermissionsNow()
                 self?.settingsWindow.show()
@@ -114,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.settingsWindow.show(tab: .performance)
             },
             openClipboard: { [weak self] in self?.showClipboard() },
-            capture: { [weak self] mode in self?.screenCapture.start(mode) }
+            capture: { [weak self] mode in self?.screenCapture.start(mode, fromMenu: true) }
         )
 
         // 发现新版本时弹出“软件更新”窗口。自动检查发现的不抢键盘
@@ -201,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PerformanceMonitor.shared.stop()
         pointer.restore()
         cursor.restore()
+        FileIndex.shared.prepareForQuit()
         ContentIndex.shared.prepareForQuit()
         ContentExtractor.terminateAllHelpers()
         clipboard.stopSync()

@@ -39,6 +39,8 @@
 	<string>Copyright © 2026 LingCore. MIT License.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>开启跨设备剪贴板共享后，用于在局域网内发现并加密连接你的其他 Mac顺 和 Win顺 电脑。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>用于读取你在打开或存储面板中选择的访达窗口所在的文件夹。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_shunsync._tcp</string>

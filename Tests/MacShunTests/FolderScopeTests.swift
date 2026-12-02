@@ -304,7 +304,7 @@ struct FolderScopeTests {
         reopened.scope = .system
         #expect(!reopened.rows.map(\.id).contains(home[0]))
         reopened.prepareForShow(inFileDialog: true)
-        #expect(reopened.rows.isEmpty)
+        #expect(reopened.rows.map(\.id) == [.dialogFolder(fixture.sibling.path), .dialogFolder(fixture.project.path)])
         reopened.prepareForShow()
         #expect(reopened.rows.map(\.id) == home)
 

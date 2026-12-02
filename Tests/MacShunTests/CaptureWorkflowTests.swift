@@ -6,6 +6,233 @@ import Testing
 
 @Suite("截图交互与工作流", .serialized)
 struct CaptureWorkflowTests {
+    @MainActor @Test func activeMenuTrackerReleasesAllInProcessMenusAndNeverDeadlocks() async throws {
+        final class SpyMenu: NSMenu {
+            var cancelCount = 0
+            var onCancel: (() -> Void)?
+            override func cancelTrackingWithoutAnimation() {
+                cancelCount += 1
+                onCancel?()
+            }
+        }
+
+        let center = NotificationCenter()
+        let tracker = ActiveMenuTracker(notificationCenter: center)
+
+        // 空闲时立刻返回 false，不阻塞常规截图。
+        #expect(await tracker.releaseInputForCapture(timeout: 0.05, defaultModeTimeout: 0.05) == false)
+
+        // 同时跟踪任意进程内菜单（如贴图/搜索右键菜单通知）与状态栏菜单（通知 + 委托）。
+        let contextMenu = SpyMenu(title: "Context")
+        let statusMenu = SpyMenu(title: "Status")
+        contextMenu.onCancel = {
+            center.post(name: NSMenu.didEndTrackingNotification, object: contextMenu)
+        }
+        statusMenu.onCancel = {
+            // 模拟 menuDidClose 先于 didEndTrackingNotification 到达，确认不会提前放行。
+            tracker.noteMenuClosed(statusMenu)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                center.post(name: NSMenu.didEndTrackingNotification, object: statusMenu)
+            }
+        }
+        center.post(name: NSMenu.didBeginTrackingNotification, object: contextMenu)
+        center.post(name: NSMenu.didBeginTrackingNotification, object: statusMenu)
+        tracker.noteMenuOpened(statusMenu)
+        #expect(tracker.activeMenuCount == 2)
+
+        let released = await tracker.releaseInputForCapture(timeout: 0.3, defaultModeTimeout: 0.05)
+        #expect(released)
+        #expect(contextMenu.cancelCount == 1)
+        #expect(statusMenu.cancelCount == 1)
+        #expect(tracker.activeMenuCount == 0)
+
+        // 即使系统漏发结束通知，也有超时兜底，不永久锁死截图。
+        let stuckMenu = SpyMenu(title: "Stuck")
+        center.post(name: NSMenu.didBeginTrackingNotification, object: stuckMenu)
+        #expect(await tracker.releaseInputForCapture(timeout: 0.04, defaultModeTimeout: 0.02) == true)
+        #expect(stuckMenu.cancelCount == 1)
+        #expect(tracker.activeMenuCount == 0)
+    }
+
+    @MainActor @Test func captureFromMenuReleasesMenuBeforeFreeze() async throws {
+        _ = NSApplication.shared
+        let frame = CGRect(x: -17200, y: -17200, width: 240, height: 140)
+        let photo = try captureTestPhoto(width: 480, height: 280, points: frame.size)
+        var events: [String] = []
+        let controller = ScreenCaptureController(freeze: {
+            events.append("freeze")
+            return [FrozenScreen(frame: frame, photo: photo, windowRects: [])]
+        }, releaseMenuInput: {
+            let first = !events.contains("release")
+            events.append("release")
+            return first
+        })
+        defer { controller.cancel() }
+
+        controller.start(.image, fromMenu: true)
+        for _ in 0..<100 where !NSApp.windows.contains(where: { $0.isVisible && $0.frame == frame && $0.contentView is CaptureCanvas }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(events.first == "release")
+        #expect(events.contains("freeze"))
+    }
+
+    @MainActor @Test func captureWaitsForMenuToReleaseInputAndHonorsCancellation() async throws {
+        _ = NSApplication.shared
+        let frame = CGRect(x: -17000, y: -17000, width: 240, height: 140)
+        let photo = try captureTestPhoto(width: 480, height: 280, points: frame.size)
+        var freezes = 0
+        var menuRelease: CheckedContinuation<Bool, Never>?
+        let controller = ScreenCaptureController(freeze: {
+            freezes += 1
+            return [FrozenScreen(frame: frame, photo: photo, windowRects: [])]
+        }, releaseMenuInput: {
+            await withCheckedContinuation { menuRelease = $0 }
+        })
+        defer {
+            controller.cancel()
+            menuRelease?.resume(returning: true)
+        }
+        func visible() -> Bool {
+            NSApp.windows.contains { $0.isVisible && $0.frame == frame && $0.contentView is CaptureCanvas }
+        }
+        for run in 1...2 {
+            controller.start(.image)
+            for _ in 0..<100 where menuRelease == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let pending = try #require(menuRelease)
+            menuRelease = nil
+            #expect(freezes == run && !visible())
+            if run == 1 { controller.cancel() }
+            pending.resume(returning: true)
+            if run == 2 {
+                for _ in 0..<100 where !visible() { try await Task.sleep(for: .milliseconds(5)) }
+                #expect(visible())
+            } else {
+                await Task.yield()
+                #expect(!visible())
+            }
+        }
+    }
+
+    @MainActor @Test func visualHoverRecognizesBothDisplaySlicesOfOneWindow() async throws {
+        _ = NSApplication.shared
+        let size = CGSize(width: 320, height: 240)
+        let photo = try captureTestPhoto(width: 640, height: 480, points: size)
+        let left = CGRect(origin: CGPoint(x: -18000, y: -18000), size: size)
+        let right = left.offsetBy(dx: size.width, dy: 0)
+        let button = CGRect(x: 90, y: 80, width: 76, height: 38)
+        let point = CGPoint(x: button.midX, y: button.midY)
+        let target = CaptureWindowTarget.synthetic(photo.bounds, id: 301)
+        let suite = "MacShunTests.displayHover." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = ScreenCaptureController(freeze: {
+            [FrozenScreen(frame: left, photo: photo, windowRects: [photo.bounds], windowTargets: [target], displayID: 101),
+             FrozenScreen(frame: right, photo: photo, windowRects: [photo.bounds], windowTargets: [target], displayID: 102)]
+        }, mouseLocation: { CGPoint(x: left.minX + point.x, y: left.minY + point.y) },
+           colorDefaults: defaults, detectVisualRegions: { _, _ in [button] })
+        defer { controller.cancel() }
+        controller.start(.image)
+        func canvas(_ frame: CGRect) -> CaptureCanvas? {
+            NSApp.windows.first { $0.isVisible && $0.frame == frame }?.contentView as? CaptureCanvas
+        }
+        for _ in 0..<100 where canvas(left)?.hovered != button { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(canvas(left)?.hovered == button)
+        let other = try #require(canvas(right))
+        other.hover(at: point)
+        for _ in 0..<100 where other.hovered != button { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(other.hovered == button)
+    }
+
+    @MainActor @Test func multiDisplayHoverPrewarmsSecondDisplayTransfersKeyAndRespectsActiveSelection() async throws {
+        _ = NSApplication.shared
+        let size = CGSize(width: 320, height: 240)
+        let photo = try captureTestPhoto(width: 640, height: 480, points: size)
+        let left = CGRect(origin: CGPoint(x: -18500, y: -18500), size: size)
+        let right = left.offsetBy(dx: size.width, dy: 0)
+        let button = CGRect(x: 80, y: 70, width: 90, height: 40)
+        let point = CGPoint(x: button.midX, y: button.midY)
+        let leftTarget = CaptureWindowTarget.synthetic(photo.bounds, id: 401)
+        let rightTarget = CaptureWindowTarget.synthetic(photo.bounds, id: 402)
+        let suite = "MacShunTests.multiDisplayFocus." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let analyzedCount = Locked(0)
+        var cursorScreenPoint = CGPoint(x: left.minX + point.x, y: left.minY + point.y)
+
+        let controller = ScreenCaptureController(
+            clipboard: CaptureClipboard(pasteboard: pasteboard),
+            freeze: {
+                [FrozenScreen(frame: left, photo: photo, windowRects: [photo.bounds], windowTargets: [leftTarget], displayID: 201),
+                 FrozenScreen(frame: right, photo: photo, windowRects: [photo.bounds], windowTargets: [rightTarget], displayID: 202)]
+            },
+            mouseLocation: { cursorScreenPoint },
+            colorDefaults: defaults,
+            detectVisualRegions: { _, _ in
+                analyzedCount.update { $0 += 1 }
+                return [button]
+            }
+        )
+        defer { controller.cancel() }
+        controller.start(.image)
+        func panel(_ frame: CGRect) -> NSWindow? {
+            NSApp.windows.first { $0.isVisible && $0.frame == frame && $0.contentView is CaptureCanvas }
+        }
+        // 启动后两块屏幕的前景窗口都会自动预热，且尺寸预设面板尚未创建（懒加载）。
+        for _ in 0..<100 where analyzedCount.get() < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(analyzedCount.get() == 2)
+        let leftPanel = try #require(panel(left))
+        let rightPanel = try #require(panel(right))
+        let leftCanvas = try #require(leftPanel.contentView as? CaptureCanvas)
+        let rightCanvas = try #require(rightPanel.contentView as? CaptureCanvas)
+        #expect(!leftCanvas.subviews.contains(where: { $0 is CaptureSizePopoverView }))
+        #expect(!rightCanvas.subviews.contains(where: { $0 is CaptureSizePopoverView }))
+
+        // 自由悬停时进入第二块屏，键盘焦点应自动切换过去，且已有预热结果无需再等。
+        cursorScreenPoint = CGPoint(x: right.minX + point.x, y: right.minY + point.y)
+        let enterRight = try #require(NSEvent.mouseEvent(
+            with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: rightPanel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0
+        ))
+        rightCanvas.mouseMoved(with: enterRight)
+        #expect(rightCanvas.hovered == button)
+        #expect(rightPanel.isKeyWindow)
+
+        // 第一块屏退出后即使收到一条越界残留 mouseMoved，也不得把焦点抢回第一块屏。
+        let staleLeft = try #require(NSEvent.mouseEvent(
+            with: .mouseMoved, location: CGPoint(x: size.width + 40, y: point.y), modifierFlags: [], timestamp: 0,
+            windowNumber: leftPanel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0
+        ))
+        leftCanvas.mouseExited(with: staleLeft)
+        leftCanvas.mouseMoved(with: staleLeft)
+        #expect(rightPanel.isKeyWindow)
+
+        // 按 F 懒加载并打开尺寸预设面板。
+        let fKey = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: rightPanel.windowNumber, context: nil, characters: "f",
+            charactersIgnoringModifiers: "f", isARepeat: false, keyCode: KeyCode.f
+        ))
+        #expect(rightCanvas.handleKey(fKey))
+        #expect(rightCanvas.isEditingSize)
+        #expect(rightCanvas.subviews.contains(where: { $0 is CaptureSizePopoverView }))
+        rightCanvas.applyPixelSize(width: 200, height: 100)
+        rightCanvas.closeSizePopover(focusCanvas: true)
+        #expect(rightCanvas.selection != nil)
+
+        // 第二块屏已有选区时，光标再划回第一块屏不得抢走键盘焦点。
+        cursorScreenPoint = CGPoint(x: left.minX + point.x, y: left.minY + point.y)
+        let backToLeft = try #require(NSEvent.mouseEvent(
+            with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: leftPanel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0
+        ))
+        leftCanvas.mouseExited(with: backToLeft)
+        leftCanvas.mouseMoved(with: backToLeft)
+        #expect(rightPanel.isKeyWindow)
+    }
+
     @MainActor @Test func autoSelectionWheelSteppingTabToggleEdgeResizeStepBackAndDoubleClickCopy() async throws {
         _ = NSApplication.shared
         let size = CGSize(width: 640, height: 420)

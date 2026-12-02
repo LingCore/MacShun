@@ -11,7 +11,8 @@ Mac顺（MacShun）是 macOS 14+ 菜单栏应用，基于 SwiftPM（`Package.swi
 ## 自主执行与确认边界
 
 - **可直接完成**：阅读与修改代码、文档和 `Resources/en.lproj/Localizable.strings`；在本地编译到 `build/`；运行单元测试、`scripts/check-l10n.py`、`gleaning-web/` 构建与测试。
-- **不要擅自执行**：`scripts/build-app.sh --install`（会替换 `/Applications/Mac顺.app`）、`scripts/release.sh --publish`（创建 GitHub Release）、部署或修改生产服务器（`/opt/gleaning`）、清理用户未提交改动。
+- **本机实测**：用户已授权后续每次 Mac顺 客户端改动在对应检查通过后，直接运行 `scripts/build-app.sh --install` 替换并启动 `/Applications/Mac顺.app`。交付前核对安装包与构建产物一致，并确认运行中的进程来自安装目录。
+- **不要擅自执行**：`scripts/release.sh --publish`（创建 GitHub Release）、部署或修改生产服务器（`/opt/gleaning`）、清理用户未提交改动。
 - **清理临时输出**：验证完成后不要把一次性的 `.log`、`.json`、`.png` 或临时脚本留在 `build/` 或 `docs/` 下；`build/` 仅保留构建产物 `Mac顺.app`。
 - **完成标准**：完成用户要求并跑完与本次改动匹配的检查即可结束，不必为小改动补写冗余测试或重复全量检查。
 
@@ -32,7 +33,8 @@ Mac顺（MacShun）是 macOS 14+ 菜单栏应用，基于 SwiftPM（`Package.swi
 scripts/test.sh --filter <Suite>  # 定向单元测试（按改动模块选择）
 scripts/test.sh                   # 全量单元测试（自动分进程运行共享 AppKit 状态的套件）
 scripts/check-l10n.py             # 修改界面文案后检查中英文对齐与格式占位符
-scripts/build-app.sh              # 编译并签名到 build/Mac顺.app（不替换 /Applications）
+scripts/build-app.sh              # 编译并签名到 build/Mac顺.app
+scripts/build-app.sh --install    # 客户端验证通过后替换本机应用并启动，供用户实测
 ```
 
 仅在改动事件拦截、辅助功能（AX）、系统设置引导、文件对话框或自更新链路且需要真机确认时，才运行交互自测（会模拟真实键鼠输入并短暂重启运行中的开发版）：

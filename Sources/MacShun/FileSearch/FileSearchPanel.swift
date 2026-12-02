@@ -26,7 +26,7 @@ struct CompactSearchPresentation: Equatable {
 @MainActor
 final class FileSearchController {
     private let configStore: ConfigStore
-    private let history = OpenHistory()
+    private let history = OpenHistory(defaults: SelfTest.isRequested ? nil : .standard)
     private let index = FileIndex.shared
     private let contentIndex = ContentIndex.shared
     private lazy var model = makeModel()
@@ -44,6 +44,7 @@ final class FileSearchController {
     private var fileTypesFade: Task<Void, Never>?
     private var dialog: FileDialogTarget?
     private var dialogNavigation: Task<Void, Never>?
+    private var finderLookup: Task<Void, Never>?
     init(configStore: ConfigStore) {
         self.configStore = configStore
     }
@@ -52,6 +53,7 @@ final class FileSearchController {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         fileTypesFade?.cancel()
         dialogNavigation?.cancel()
+        finderLookup?.cancel()
     }
 
     /// 按配置开始或停止建立索引。
@@ -61,6 +63,7 @@ final class FileSearchController {
         if modelLoaded { model.indexedLocations = cfg.indexedLocations }
         if index.includeExternalDrives != cfg.includeExternalDrives {
             index.includeExternalDrives = cfg.includeExternalDrives
+            if !cfg.includeExternalDrives { index.clearDriveCache() }
             if cfg.enabled && cfg.activated && (index.isIndexing || index.lastIndexed != nil) { index.rebuild() }
         }
         // 认不认图片文字变了：重新扫一遍，把图片交给内容索引，或者从内容索引里去掉。
@@ -69,13 +72,13 @@ final class FileSearchController {
             ContentExtractor.readsImages.set(cfg.searchImageText)
             if cfg.searchImageText { contentIndex.forgetTextlessPDFs() }
             if cfg.enabled && cfg.activated && cfg.searchContents && (index.isIndexing || index.lastIndexed != nil) {
-                index.rebuild()
+                index.rebuild(ignoreDriveCache: true)
             }
         }
         if cfg.enabled && cfg.activated {
             index.start()
         } else if !cfg.enabled {
-            index.stop()
+            index.stop(clearDriveCache: true)
             hide()
             history.clear()
         }
@@ -97,6 +100,7 @@ final class FileSearchController {
     var isKey: Bool { panelLoaded && panel.isKeyWindow }
     var visibleResults: [FileSearchResult] { model.results }
     var selectedIndex: Int { model.selection }
+    var finderAccessDenied: Bool { model.finderAccessDenied }
     var windowNumber: Int { panel.windowNumber }
     var confirmingDelete: String? { model.confirmingDelete }
 
@@ -200,7 +204,8 @@ final class FileSearchController {
         dialogNavigation?.cancel()
         dialog = FileDialogTarget.focused()
         model.finderFolder = dialog == nil ? FinderSearchFolder.current() : nil
-        model.prepareForShow(inFileDialog: dialog != nil)
+        let dialogFolder = dialog == nil ? nil : FinderSearchFolder.forFileDialog()
+        model.prepareForShow(inFileDialog: dialog != nil, dialogFinderFolder: dialogFolder)
         let target = model.preferredCompactHeights
         model.compactPresentation = .init(visible: animatesCompactTypeStrip ? .init() : target, target: target)
         model.isShown = true
@@ -213,9 +218,13 @@ final class FileSearchController {
         FrontAppTracker.shared.fileSearchPanelActive.set(true)
         panel.makeKeyAndOrderFront(nil)
         resize()
+        if let dialogFolder, dialogFolder.path == nil, let id = dialogFolder.windowID {
+            readFinderWindow(id, onSelection: false)
+        }
     }
 
     func hide() {
+        finderLookup?.cancel()
         FrontAppTracker.shared.fileSearchPanelActive.set(false)
         cancelFileTypesFade()
         guard panelLoaded || modelLoaded else {
@@ -237,18 +246,7 @@ final class FileSearchController {
     private func perform(_ action: FileAction, on result: FileSearchResult) {
         let url = result.fileURL
         if case .goToFolder = action {
-            guard let dialog else { return }
-            hide()
-            dialogNavigation = Task {
-                let destination = await Task.detached(priority: .userInitiated) { FileDialogTarget.folder(for: url) }.value
-                guard !Task.isCancelled else { return }
-                guard let destination else { NSSound.beep(); return }
-                switch await dialog.navigate(to: destination) {
-                case .submitted: history.record(result.path)
-                case .readyForConfirmation: break
-                case .interrupted: if !Task.isCancelled { NSSound.beep() }
-                }
-            }
+            goToDialogFolder(for: url, requiresDirectory: false)
             return
         }
         if case .trash = action { return trash(url) }
@@ -270,6 +268,66 @@ final class FileSearchController {
             NSPasteboard.general.setString(result.path, forType: .string)
         case .goToFolder, .trash:
             break
+        }
+    }
+
+    private func goToDialogFolder(for url: URL, requiresDirectory: Bool) {
+        guard let dialog else { return }
+        let selection = model.selectedRow?.id
+        let query = model.query
+        dialogNavigation?.cancel()
+        dialogNavigation = Task {
+            let destination = await Task.detached(priority: .userInitiated) {
+                FileDialogTarget.folder(for: url, requiresDirectory: requiresDirectory)
+            }.value
+            guard !Task.isCancelled, panel.isKeyWindow, model.selectedRow?.id == selection, model.query == query else { return }
+            guard let destination else {
+                showSearchAlert(L("无法前往这个位置，请检查文件夹是否仍然可用。"))
+                return
+            }
+            hide()
+            switch await dialog.navigate(to: destination) {
+            case .submitted:
+                history.record(url.path)
+                history.recordDialogFolder(destination.path)
+            case .readyForConfirmation: break
+            case .interrupted: if !Task.isCancelled { NSSound.beep() }
+            }
+        }
+    }
+
+    private func readFinderWindow(_ id: CGWindowID, onSelection: Bool) {
+        guard !showingModal else { return }
+        finderLookup?.cancel()
+        // 系统授权提示可能临时接走焦点。等用户答复后只回到原来的文件面板。
+        if onSelection { showingModal = true }
+        finderLookup = Task {
+            let lookup = await Task.detached(priority: .userInitiated) {
+                Result { try FinderSearchFolder.windowURL(id, requestPermission: onSelection && !SelfTest.isRequested) }
+            }.value
+            if onSelection { showingModal = false }
+            guard !Task.isCancelled, model.isShown else { return }
+            if onSelection {
+                guard let dialog, dialog.isActive else { hide(); return }
+                refocus()
+                guard model.selectedRow?.id == .finderWindow(id) else { return }
+            }
+            switch lookup {
+            case .success(let url):
+                model.resolveFinderWindow(id, url: url)
+                if onSelection, let url { goToDialogFolder(for: url, requiresDirectory: true) }
+                else if onSelection { showSearchAlert(L("无法前往这个位置，请检查文件夹是否仍然可用。")) }
+            case .failure(let error):
+                if onSelection {
+                    let denied = (error as NSError).domain == NSOSStatusErrorDomain &&
+                        [Int(errAEEventNotPermitted), Int(errAEEventWouldRequireUserConsent)].contains((error as NSError).code)
+                    if denied {
+                        model.finderAccessDenied = true
+                    } else {
+                        showSearchAlert(L("无法前往这个位置，请检查文件夹是否仍然可用。"))
+                    }
+                }
+            }
         }
     }
 
@@ -300,6 +358,10 @@ final class FileSearchController {
         model.searchesContent = cfg.enabled && cfg.activated && cfg.searchContents
         model.history = history
         model.onAction = { [weak self] result, action in self?.perform(action, on: result) }
+        model.onDialogFolder = { [weak self] folder in
+            self?.goToDialogFolder(for: URL(fileURLWithPath: folder.path, isDirectory: true), requiresDirectory: true)
+        }
+        model.onFinderWindow = { [weak self] id in self?.readFinderWindow(id, onSelection: true) }
         model.onFeature = { [weak self] feature in
             if NSWorkspace.shared.open(feature.destination.url) { self?.hide() }
             else { NSSound.beep() }
@@ -910,6 +972,8 @@ final class FileSearchModel: ObservableObject {
     }
 
     @Published private(set) var inFileDialog = false
+    @Published var finderAccessDenied = false
+    private var dialogFolderRows: [LauncherRow] = []
     private var primaryAction: FileAction { inFileDialog ? .goToFolder : .open }
     var includesSystemFeatures: Bool { folder == nil && !inFileDialog }
 
@@ -999,6 +1063,8 @@ final class FileSearchModel: ObservableObject {
     /// 打开过的文件排在前面
     var history: OpenHistory?
     var onAction: (FileSearchResult, FileAction) -> Void = { _, _ in }
+    var onDialogFolder: (PinnedSearchFolder) -> Void = { _ in }
+    var onFinderWindow: (CGWindowID) -> Void = { _ in }
     var onFeature: (SystemFeature) -> Void = { _ in }
     var onClose: () -> Void = {}
     var onShowResultMenu: () -> Void = {}
@@ -1095,8 +1161,11 @@ final class FileSearchModel: ObservableObject {
     }
 
     var showsPinnedFolders: Bool {
-        folder == nil && !hasPanelFilters && !inFileDialog && searchesNames && !pins.folders.isEmpty
-            && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        showsHomeFolders && !inFileDialog && !pins.folders.isEmpty
+    }
+
+    private var showsHomeFolders: Bool {
+        folder == nil && !hasPanelFilters && searchesNames && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// 只看内容时，打的字太少还不会搜
@@ -1129,8 +1198,10 @@ final class FileSearchModel: ObservableObject {
             && rows.isEmpty
     }
 
-    func prepareForShow(inFileDialog: Bool = false) {
+    func prepareForShow(inFileDialog: Bool = false, dialogFinderFolder: FinderSearchFolder? = nil) {
         self.inFileDialog = inFileDialog
+        finderAccessDenied = false
+        dialogFolderRows = inFileDialog ? dialogSuggestions(finder: dialogFinderFolder) : []
         returnPoints.removeAll()
         hoveredPath = nil
         isExpanded = false
@@ -1141,6 +1212,31 @@ final class FileSearchModel: ObservableObject {
         filterFolder = nil
         changingFolder = false
         navigate(to: nil, query: "", scope: .files, selecting: nil)
+    }
+
+    private func dialogSuggestions(finder: FinderSearchFolder?) -> [LauncherRow] {
+        var rows: [LauncherRow] = []
+        var seen: Set<String> = []
+        func append(path: String, name: String?, source: DialogFolderSource) {
+            guard path.hasPrefix("/") else { return }
+            let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            guard seen.insert(url.path).inserted else { return }
+            rows.append(.dialogFolder(.init(path: url.path, name: name ?? url.lastPathComponent), source))
+        }
+        if let finder {
+            if let path = finder.path { append(path: path, name: finder.title, source: .finder) }
+            else if let id = finder.windowID { rows.append(.finderWindow(id, finder.title)) }
+        }
+        for folder in pins.folders { append(path: folder.path, name: folder.name, source: .pinned) }
+        for path in history?.recentDialogFolders ?? [] { append(path: path, name: nil, source: .recent) }
+        return rows
+    }
+
+    func resolveFinderWindow(_ id: CGWindowID, url: URL?) {
+        guard case .finderWindow(id, let title) = dialogFolderRows.first else { return }
+        let finder = url.map { FinderSearchFolder(path: $0.path, title: title) }
+        dialogFolderRows = dialogSuggestions(finder: finder)
+        if showsHomeFolders { merge(resetSelection: false) }
     }
 
     func toggleExpanded() {
@@ -1305,7 +1401,7 @@ final class FileSearchModel: ObservableObject {
     /// 打了字时从第一条选起；文件有变化重新搜时，选中的那条不动
     private func searchNames(resetSelection: Bool) {
         activeNameSearch?.set(true)
-        guard searchesNames else { activeNameSearch = nil; return }
+        guard searchesNames, !(inFileDialog && showsHomeFolders) else { activeNameSearch = nil; return }
         guard !hasConflictingFolders else {
             activeNameSearch = nil
             directoryStatus = .outsideFolder
@@ -1391,6 +1487,11 @@ final class FileSearchModel: ObservableObject {
             let kept = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
             selection = kept ?? 0
             if kept == nil { closeQuickLook() }
+        }
+        if inFileDialog && showsHomeFolders {
+            hasMoreResults = false
+            rows = dialogFolderRows
+            return
         }
         if showsPinnedFolders {
             hasMoreResults = false
@@ -1583,6 +1684,16 @@ final class FileSearchModel: ObservableObject {
         if case .project(let project) = selectedRow {
             pendingSelectionAction = nil
             if case .open = action { openProject(project) }
+            return
+        }
+        if case .dialogFolder(let folder, _) = selectedRow {
+            pendingSelectionAction = nil
+            if case .open = action { onDialogFolder(folder) }
+            return
+        }
+        if case .finderWindow(let id, _) = selectedRow {
+            pendingSelectionAction = nil
+            if case .open = action { onFinderWindow(id) }
             return
         }
         guard !waitingForNames else { return }
@@ -2093,11 +2204,24 @@ struct FileSearchView: View {
                                 }
                                 .id(row.id)
                             case .project(let project):
-                                PinnedFolderRow(project: project, selected: position == model.selection, expanded: expanded) {
+                                PinnedFolderRow(name: project.name, path: project.path, selected: position == model.selection, expanded: expanded) {
                                     model.openProject(project)
                                 }
                                 .id(row.id)
                                 .overlay(ContextMenuArea { model.contextMenu(for: project) })
+                            case .dialogFolder(let folder, let source):
+                                PinnedFolderRow(name: folder.name, path: folder.path, source: source, selected: position == model.selection, expanded: expanded) {
+                                    model.selection = position
+                                    model.openSelected(reveal: false)
+                                }
+                                .id(row.id)
+                            case .finderWindow(_, let title):
+                                PinnedFolderRow(name: title, path: nil, source: .finder, finderAccessDenied: model.finderAccessDenied,
+                                                selected: position == model.selection, expanded: expanded) {
+                                    model.selection = position
+                                    model.openSelected(reveal: false)
+                                }
+                                .id(row.id)
                             case .file(let result):
                                 fileRow(result, position: position, compact: compact, columns: fileColumns)
                                     .id(row.id)
