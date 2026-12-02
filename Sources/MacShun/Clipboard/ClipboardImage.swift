@@ -15,6 +15,17 @@ enum ClipboardImage {
         return (5...8).contains(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
     }
 
+    static func isAnimatedGIF(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              (CGImageSourceGetType(source) as String?) == UTType.gif.identifier else { return false }
+        return CGImageSourceGetCount(source) > 1
+    }
+
+    /// 提取任意编码图像（含 GIF 动图首帧、TIFF）的 PNG 数据，用于兼容不支持动图的应用或贴图。
+    static func firstFramePNG(from data: Data) -> Data? {
+        png(fromTIFF: data)
+    }
+
     /// 原生 TIFF 可以立即显示和粘贴。后台归档和用户立即请求 PNG 时共用同一个无损编码器。
     static func png(fromTIFF data: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),

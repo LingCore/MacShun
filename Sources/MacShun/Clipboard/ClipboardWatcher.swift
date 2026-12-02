@@ -48,6 +48,13 @@ final class ClipboardWatcher {
     static let maxTextBytes = 2 * 1024 * 1024
     static let maxImageBytes = 30 * 1024 * 1024
     static let maxExtraBytes = 2 * 1024 * 1024
+    /// 超过 64K 字符的长文本不主动读取 RTF/HTML，避免触发来源应用主线程同步延迟渲染卡顿。
+    static let maxRichTextUTF16 = 65_536
+    /// Word 选区即使文字很短也可能同步生成数百 MB 的 RTF，剪贴板历史中直接保留纯文本（不影响紧接着的原生 ⌘V）。
+    static let heavyRichTextApps: Set<String> = [
+        "com.microsoft.Word",
+    ]
+    static let gifPasteboardType = NSPasteboard.PasteboardType("com.compuserve.gif")
 
     init(store: ClipboardStore, pasteboard: NSPasteboard = .general, config: @escaping () -> ClipboardConfig) {
         self.store = store
@@ -213,9 +220,12 @@ final class ClipboardWatcher {
         let cfg = config()
         // 没有“始终允许”读取剪贴板时不读，否则每次复制都会弹出系统询问。
         guard cfg.enabled, pasteboard.name != .general || PasteboardAccess.status == .allowed else { return }
-        guard let capture = Self.capture(from: pasteboard, recordImages: cfg.recordImages, sourceApp: sourceAppOverride) else { return }
+        let frontBundle = sourceAppOverride ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        // 排除列表里的应用连剪贴板都不读，既保护隐私又避免触发专业软件延迟渲染。
+        if let frontBundle, cfg.excludedApps.contains(frontBundle) { return }
+        guard let capture = Self.capture(from: pasteboard, recordImages: cfg.recordImages, sourceApp: frontBundle) else { return }
         guard pasteboard.changeCount == count else { return }
-        store.add(capture, maxItems: cfg.maxItems)
+        store.add(capture, maxItems: cfg.maxItems, maxDays: cfg.maxDays, keepDuplicates: cfg.keepDuplicates)
         onLocalCapture?(capture)
     }
 
@@ -242,9 +252,13 @@ final class ClipboardWatcher {
             if text.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
                 let utf8 = Data(text.utf8)
                 var extras: [String: Data] = [:]
-                for type in [NSPasteboard.PasteboardType.rtf, .html] {
-                    if let data = item.data(forType: type), data.count <= maxExtraBytes {
-                        extras[type.rawValue] = data
+                let skipRich = text.utf16.count > maxRichTextUTF16
+                    || (source.map { heavyRichTextApps.contains($0) } == true)
+                if !skipRich {
+                    for type in [NSPasteboard.PasteboardType.rtf, .html] {
+                        if let data = item.data(forType: type), data.count <= maxExtraBytes {
+                            extras[type.rawValue] = data
+                        }
                     }
                 }
                 return ClipboardCapture(
@@ -256,6 +270,17 @@ final class ClipboardWatcher {
         }
 
         guard recordImages else { return nil }
+        if types.contains(gifPasteboardType.rawValue),
+           let gif = item.data(forType: gifPasteboardType),
+           gif.count <= maxImageBytes,
+           ClipboardImage.isAnimatedGIF(gif),
+           let size = ClipboardImage.size(of: gif) {
+            return ClipboardCapture(
+                kind: .image, text: nil, gif: gif, imageSize: size,
+                fingerprint: ClipboardStore.fingerprint([Data("gif".utf8), gif]),
+                sourceApp: source
+            )
+        }
         let png = item.data(forType: .png)
         let tiff = png == nil ? item.data(forType: .tiff) : nil
         guard let raw = png ?? tiff, raw.count <= maxImageBytes,

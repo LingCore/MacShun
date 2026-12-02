@@ -16,7 +16,10 @@ struct SettingsItem: Identifiable {
         case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval
         case windowSnap, dragToSnap, snapAssist
-        case clipboardEnabled, maxItems, recordImages, clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers, clipboardPrivacy, showInFinder, clearHistory
+        case clipboardEnabled, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates
+        case clipboardPastePlain, clipboardClickToPaste, clipboardKeepPlace, clipboardOpenPinned, clipboardRestorePreview
+        case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
+        case clipboardPrivacy, clipboardExcludedApps, clipboardBackup, showInFinder, clearHistory
         case grantAll, accessibility, inputMonitoring, pasteboardPermission, fullDiskAccess, relaunch, launchAtLogin, language, version
         case autoUpdate, tilingConflict, stats
         case works, feedback
@@ -158,10 +161,26 @@ extension SettingsItem {
 
         .init(id: .clipboardEnabled, tab: .clipboard, title: "剪贴板历史",
               keywords: "win+v option+v ⌥v command+v cmd+v ⌘v clipboard history 历史 粘贴 复制记录"),
+        .init(id: .clipboardShortcuts, tab: .clipboard, title: "全局纯文本粘贴",
+              keywords: "快捷键 呼出 剪贴板 纯文本 去格式 无格式 shortcut hotkey plain text puretext"),
         .init(id: .maxItems, tab: .clipboard, title: "最多保存",
               keywords: "数量 条数 上限 limit count"),
+        .init(id: .clipboardMaxDays, tab: .clipboard, title: "保留时间",
+              keywords: "天数 过期 自动清理 期限 days expire retention"),
         .init(id: .recordImages, tab: .clipboard, title: "记录图片",
-              keywords: "截图 图片 images screenshots"),
+              keywords: "截图 图片 gif 动图 images screenshots"),
+        .init(id: .clipboardKeepDuplicates, tab: .clipboard, title: "保留重复项",
+              keywords: "重复 去重 ditto duplicates keep"),
+        .init(id: .clipboardPastePlain, tab: .clipboard, title: "默认粘贴为纯文本",
+              keywords: "纯文本 去格式 格式 plain text formatting shift enter"),
+        .init(id: .clipboardClickToPaste, tab: .clipboard, title: "单击直接粘贴",
+              keywords: "单击 点击 粘贴 single click paste"),
+        .init(id: .clipboardKeepPlace, tab: .clipboard, title: "粘贴后保持位置",
+              keywords: "保持顺序 不置顶 已粘贴 keep place order"),
+        .init(id: .clipboardOpenPinned, tab: .clipboard, title: "打开时默认钉住窗口",
+              keywords: "钉住 置顶 连续粘贴 pin window always on top"),
+        .init(id: .clipboardRestorePreview, tab: .clipboard, title: "再次打开时恢复预览",
+              keywords: "预览 记住 展开 preview restore"),
         .init(id: .clipboardSyncEnabled, tab: .clipboard, title: "跨设备剪贴板共享",
               keywords: "同步 共享 多设备 windows winshun macshun 局域网 传文件 sync share cross device lan"),
         .init(id: .clipboardSyncDevices, tab: .clipboard, title: "我的设备",
@@ -174,6 +193,10 @@ extension SettingsItem {
               keywords: "tailscale zerotier vpn ip 端口 跨网段 manual peer host port"),
         .init(id: .clipboardPrivacy, tab: .clipboard, title: "只保存在这台电脑上",
               keywords: "隐私 本地 联网 账号 密码 privacy local password"),
+        .init(id: .clipboardExcludedApps, tab: .clipboard, title: "不记录这些应用复制的内容",
+              keywords: "黑名单 排除 忽略 应用 密码 exclude ignore apps blacklist"),
+        .init(id: .clipboardBackup, tab: .clipboard, title: "备份与还原",
+              keywords: "备份 还原 导出 导入 迁移 zip backup restore export import"),
         .init(id: .showInFinder, tab: .clipboard, title: "在 Finder 中显示",
               keywords: "文件夹 位置 folder location"),
         .init(id: .clearHistory, tab: .clipboard, title: "清空历史…",

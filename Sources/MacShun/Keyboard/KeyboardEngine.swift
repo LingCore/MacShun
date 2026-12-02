@@ -182,6 +182,8 @@ final class KeyboardEngine {
                 context = KeyContext(
                     appKind: .normal,
                     clipboardEnabled: appConfig.clipboard.enabled,
+                    clipboardOpenShortcut: appConfig.clipboard.openShortcut,
+                    clipboardPastePlainShortcut: appConfig.clipboard.pastePlainShortcut,
                     inputSourceID: environment.inputSourceID.get(),
                     searchPanelActive: searchPanelActive,
                     fileSearchPanelActive: fileSearchPanelActive && !clipboardPanelActive,
@@ -193,6 +195,8 @@ final class KeyboardEngine {
                     appKind: frontAppKind,
                     isBrowser: AppCatalog.isBrowser(frontApp),
                     clipboardEnabled: appConfig.clipboard.enabled,
+                    clipboardOpenShortcut: appConfig.clipboard.openShortcut,
+                    clipboardPastePlainShortcut: appConfig.clipboard.pastePlainShortcut,
                     inputSourceID: environment.inputSourceID.get(),
                     windowShortcuts: appConfig.window.enabled,
                     hasCopiedScreenshot: { CaptureClipboard.general.containsScreenshot },

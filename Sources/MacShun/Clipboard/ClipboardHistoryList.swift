@@ -67,6 +67,8 @@ private struct RowHeightKey: Hashable {
     let id: UUID
     let fingerprint: String
     let note: String?
+    let noteColor: ClipboardNoteColor?
+    let isMasked: Bool
     let groupTitle: String?
     let isFirstRow: Bool
     let matchedImageLine: String?
@@ -86,6 +88,10 @@ private struct CellPayload: Equatable {
     let badgeNumber: Int?
     let badgeIsQuickPaste: Bool
     let isBatchSelected: Bool
+    let clickToPaste: Bool
+    let keepPlaceOnPaste: Bool
+    let pastePlainByDefault: Bool
+    let inGroupView: Bool
     let rowWidth: CGFloat
     let environment: CellEnvironment
     let timeEpoch: Int
@@ -110,7 +116,11 @@ private struct ClipboardCellContainer: View {
                     isHovered: payload.isHovered,
                     badgeNumber: payload.badgeNumber,
                     badgeIsQuickPaste: payload.badgeIsQuickPaste,
-                    isBatchSelected: payload.isBatchSelected
+                    isBatchSelected: payload.isBatchSelected,
+                    clickToPaste: payload.clickToPaste,
+                    keepPlaceOnPaste: payload.keepPlaceOnPaste,
+                    pastePlainByDefault: payload.pastePlainByDefault,
+                    inGroupView: payload.inGroupView
                 )
                 if payload.opensAbove, let title = payload.groupTitle {
                     groupHeading(title, isFirst: payload.isFirstRow, opensAbove: true)
@@ -271,14 +281,20 @@ private enum ClipboardRowHeightEstimator {
         if descriptor.item.note != nil {
             innerHeight += noteLineHeight + 4
         }
-        switch descriptor.item.kind {
-        case .image:
-            innerHeight += ClipboardRow.thumbnailSize(for: descriptor.item).height
-            if descriptor.matchedImageLine != nil {
-                innerHeight += 4 + captionHeight
+        if descriptor.item.isMasked {
+            innerHeight += bodyLineHeight
+        } else {
+            switch descriptor.item.kind {
+            case .image:
+                innerHeight += ClipboardRow.thumbnailSize(for: descriptor.item).height
+                if descriptor.matchedImageLine != nil {
+                    innerHeight += 4 + captionHeight
+                }
+            case .files where descriptor.item.isImageFilesOnly:
+                innerHeight += 56 + 4 + captionHeight
+            case .text, .files:
+                innerHeight += textBlockHeight(descriptor.previewText, maxWidth: textWidth)
             }
-        case .text, .files:
-            innerHeight += textBlockHeight(descriptor.previewText, maxWidth: textWidth)
         }
         innerHeight += 4 + 24
         var total = ceil(innerHeight + 16)
@@ -320,6 +336,7 @@ extension ClipboardHistoryList {
         private var isDisabled = false
         private var opensAbove = false
         private var filter: ClipboardFilter = .all
+        private var activeGroupID: UUID?
         private var sourceApp: String?
         private var query = ""
         private var showToken = -1
@@ -328,6 +345,9 @@ extension ClipboardHistoryList {
         private var selectedItemPinned: Bool?
         private var batchIDs: [UUID] = []
         private var showsQuickPasteNumbers = false
+        private var clickToPaste = false
+        private var keepPlaceOnPaste = false
+        private var pastePlainByDefault = false
         private var hoveredID: UUID?
 
         private var descriptors: [RowDescriptor] = []
@@ -442,12 +462,16 @@ extension ClipboardHistoryList {
             let previousOpensAbove = self.opensAbove
             let previousShowToken = self.showToken
             let previousFilter = self.filter
+            let previousGroupID = self.activeGroupID
             let previousSourceApp = self.sourceApp
             let previousQuery = self.query
             let previousSelectedID = self.selectedItemID
             let previousSelectedPinned = self.selectedItemPinned
             let previousBatchIDs = self.batchIDs
             let previousShowsQuick = self.showsQuickPasteNumbers
+            let previousClickToPaste = self.clickToPaste
+            let previousKeepPlace = self.keepPlaceOnPaste
+            let previousPastePlain = self.pastePlainByDefault
             let previousDisabled = self.isDisabled
             let previousResults = descriptors.map(\.item)
 
@@ -455,6 +479,7 @@ extension ClipboardHistoryList {
             self.isDisabled = isDisabled
             self.opensAbove = model.opensAbove
             self.filter = model.filter
+            self.activeGroupID = model.activeGroupID
             self.sourceApp = model.sourceApp
             self.query = model.query
             self.showToken = model.showToken
@@ -463,21 +488,29 @@ extension ClipboardHistoryList {
             self.selectedItemPinned = model.selectedItem?.pinned
             self.batchIDs = model.batchIDs
             self.showsQuickPasteNumbers = model.showsQuickPasteNumbers
+            self.clickToPaste = model.clickToPaste
+            self.keepPlaceOnPaste = model.keepPlaceOnPaste
+            self.pastePlainByDefault = model.pastePlainByDefault
             self.hoveredID = model.hoveredID
 
             let contextReset = (previousShowToken != showToken)
                 || (previousOpensAbove != opensAbove)
                 || (previousFilter != filter)
+                || (previousGroupID != activeGroupID)
                 || (previousSourceApp != sourceApp)
                 || (previousQuery != query)
             let resultsChanged = previousResults != model.results
                 || previousFilter != filter
+                || previousGroupID != activeGroupID
                 || previousQuery != query
             let envChanged = previousEnv != environment
             let selectedItemChanged = previousSelectedID != selectedItemID
                 || (previousSelectedID != nil && previousSelectedPinned != selectedItemPinned)
             let decorationChanged = previousBatchIDs != batchIDs
                 || previousShowsQuick != showsQuickPasteNumbers
+                || previousClickToPaste != clickToPaste
+                || previousKeepPlace != keepPlaceOnPaste
+                || previousPastePlain != pastePlainByDefault
                 || previousDisabled != isDisabled
 
             if envChanged, previousEnv?.dynamicTypeSize != environment.dynamicTypeSize {
@@ -620,7 +653,7 @@ extension ClipboardHistoryList {
             for (index, item) in results.enumerated() {
                 activeIDs.insert(item.id)
                 let title: String?
-                if filter != .pinned, hasPinnedFirst {
+                if activeGroupID == nil, filter != .pinned, hasPinnedFirst {
                     if index == 0 {
                         title = L("已固定")
                     } else if !item.pinned && results[index - 1].pinned {
@@ -708,6 +741,8 @@ extension ClipboardHistoryList {
                 id: descriptor.item.id,
                 fingerprint: descriptor.item.fingerprint,
                 note: descriptor.item.note,
+                noteColor: descriptor.item.noteColor,
+                isMasked: descriptor.item.isMasked,
                 groupTitle: descriptor.groupTitle,
                 isFirstRow: descriptor.logicalIndex == 0,
                 matchedImageLine: descriptor.matchedImageLine,
@@ -1156,6 +1191,10 @@ extension ClipboardHistoryList {
                 badgeNumber: badge,
                 badgeIsQuickPaste: quickActive,
                 isBatchSelected: batchIndex != nil,
+                clickToPaste: clickToPaste,
+                keepPlaceOnPaste: keepPlaceOnPaste,
+                pastePlainByDefault: pastePlainByDefault,
+                inGroupView: activeGroupID != nil,
                 rowWidth: rowWidth,
                 environment: environment ?? CellEnvironment(from: EnvironmentValues(), isEnabled: !isDisabled),
                 timeEpoch: showToken

@@ -625,9 +625,11 @@ private struct KeyboardSettings: View {
     }
 }
 
-/// 用户自己添加的“不改写按键”的应用。
+/// 用户自己添加的排除应用列表（键盘不改写 / 剪贴板不记录共用）。
 private struct ExcludedAppsEditor: View {
     @Binding var bundleIDs: [String]
+    var title: String = L("另外不改写按键的应用")
+    var anchor: SettingsItem.ID = .excludedApps
 
     var body: some View {
         ForEach(bundleIDs, id: \.self) { id in
@@ -653,7 +655,7 @@ private struct ExcludedAppsEditor: View {
             }
         }
         HStack {
-            Text(L("另外不改写按键的应用")).settingsAnchor(.excludedApps)
+            Text(title).settingsAnchor(anchor)
                 .foregroundStyle(bundleIDs.isEmpty ? .secondary : .primary)
             Spacer()
             Button(L("添加应用…"), action: addApp)
@@ -912,9 +914,13 @@ private struct ClipboardSettings: View {
     @ObservedObject var sync: ClipboardSyncService
     @ObservedObject var state: AppState
     let onCopyInviteCode: (String) -> Void
+    @StateObject private var ui = ClipboardSettingsUIState()
 
     private var openingHint: String {
         guard config.enabled else { return L("开启后，复制的内容会保存在这台 Mac 上。") }
+        if let custom = config.openShortcut {
+            return L("按 %@ 呼出剪贴板历史。", custom.title)
+        }
         if keyboardShortcuts && state.allGood {
             return L("Mac 键盘按 ⌥ Option+V，Windows 键盘按 Win+V。")
         }
@@ -933,21 +939,80 @@ private struct ClipboardSettings: View {
                 }
             }
 
+            Section(L("快捷键")) {
+                shortcutRow(
+                    title: L("呼出剪贴板历史"),
+                    detail: config.openShortcut == nil ? L("留空时默认使用 ⌥V（Mac 键盘）或 Win+V（Windows 键盘）") : nil,
+                    shortcut: $config.openShortcut,
+                    other: config.pastePlainShortcut
+                )
+                .disabled(!config.enabled)
+
+                shortcutRow(
+                    title: L("全局纯文本粘贴"),
+                    detail: L("在任意应用里直接去掉当前剪贴板格式并粘贴，无需打开历史面板"),
+                    shortcut: $config.pastePlainShortcut,
+                    other: config.openShortcut
+                )
+                .settingsAnchor(.clipboardShortcuts)
+            }
+
             Section(L("记录")) {
                 Picker(L("最多保存"), selection: $config.maxItems) {
                     ForEach([50, 100, 200, 500, 1000], id: \.self) { Text(L("%ld 条", $0)).tag($0) }
                 }
                 .settingsAnchor(.maxItems)
+                Picker(L("保留时间"), selection: $config.maxDays) {
+                    Text(L("不限")).tag(0)
+                    Text(L("7 天")).tag(7)
+                    Text(L("30 天")).tag(30)
+                    Text(L("90 天")).tag(90)
+                }
+                .settingsAnchor(.clipboardMaxDays)
                 Toggle(isOn: $config.recordImages) {
                     Text(L("记录图片"))
-                    Text(L("保存复制的图片，在本机识别图中文字以便搜索"))
+                    Text(L("保存复制的图片和动图，在本机识别图中文字以便搜索"))
                 }
                 .settingsAnchor(.recordImages)
+                Toggle(isOn: $config.keepDuplicates) {
+                    Text(L("保留重复项"))
+                    Text(L("每次复制单独记录一条，不再合并到已有条目"))
+                }
+                .settingsAnchor(.clipboardKeepDuplicates)
                 LabeledContent(L("已保存")) {
                     let pinned = store.items.filter(\.pinned).count
                     Text(pinned > 0 ? L("%ld 条，其中固定 %ld 条", store.items.count, pinned) : L("%ld 条", store.items.count))
                         .monospacedDigit()
                 }
+            }
+            .disabled(!config.enabled)
+
+            Section(L("粘贴与显示")) {
+                Toggle(isOn: $config.pastePlainByDefault) {
+                    Text(L("默认粘贴为纯文本"))
+                    Text(L("普通粘贴去除字体和格式，Shift+Enter 保留原格式"))
+                }
+                .settingsAnchor(.clipboardPastePlain)
+                Toggle(isOn: $config.clickToPaste) {
+                    Text(L("单击直接粘贴"))
+                    Text(L("点一下条目即粘贴，按住 ⌘ 或 Shift 点击仍是多选"))
+                }
+                .settingsAnchor(.clipboardClickToPaste)
+                Toggle(isOn: $config.keepPlaceOnPaste) {
+                    Text(L("粘贴后保持位置"))
+                    Text(L("从历史粘贴不再把条目顶到最前，并显示已粘贴标记"))
+                }
+                .settingsAnchor(.clipboardKeepPlace)
+                Toggle(isOn: $config.openPinned) {
+                    Text(L("打开时默认钉住窗口"))
+                    Text(L("粘贴后不自动收起面板，适合连续填表；按 Esc 关闭"))
+                }
+                .settingsAnchor(.clipboardOpenPinned)
+                Toggle(isOn: $config.restorePreview) {
+                    Text(L("再次打开时恢复预览"))
+                    Text(L("记住上次关闭面板时是否展开了侧边预览"))
+                }
+                .settingsAnchor(.clipboardRestorePreview)
             }
             .disabled(!config.enabled)
 
@@ -964,9 +1029,31 @@ private struct ClipboardSettings: View {
                     title: config.sync.enabled ? L("仅在你的设备间端到端加密传输") : L("只保存在这台电脑上"),
                     detail: config.sync.enabled
                         ? L("不经过第三方服务器，不需要账号。密码管理器标记为隐藏的内容永远不会记录或同步。")
-                        : L("不联网，不需要账号。密码管理器标记为隐藏的内容、在 Finder 里复制的文件都不记录。")
+                        : L("不联网，不需要账号。密码管理器标记为隐藏的内容与排除应用都不会记录。")
                 )
                 .settingsAnchor(.clipboardPrivacy)
+                ExcludedAppsEditor(
+                    bundleIDs: $config.excludedApps,
+                    title: L("不记录这些应用复制的内容"),
+                    anchor: .clipboardExcludedApps
+                )
+                .disabled(!config.enabled)
+
+                LabeledContent(L("备份与还原")) {
+                    HStack(spacing: 8) {
+                        Button(L("导出备份…"), action: exportBackup)
+                            .nativeButtonHover()
+                        Button(L("还原备份…"), action: restoreBackup)
+                            .nativeButtonHover()
+                    }
+                }
+                .settingsAnchor(.clipboardBackup)
+                if let message = ui.backupMessage {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
                 HStack {
                     Button(L("在 Finder 中显示")) {
                         NSWorkspace.shared.activateFileViewerSelecting([store.directory])
@@ -976,11 +1063,86 @@ private struct ClipboardSettings: View {
                     Spacer()
                     Button(L("清空历史…"), role: .destructive, action: confirmClear)
                         .nativeButtonHover()
-                        .disabled(store.items.allSatisfy(\.pinned))
+                        .disabled(store.items.allSatisfy(\.isProtected))
                         .settingsAnchor(.clearHistory)
                 }
             } header: {
-                Text(L("隐私"))
+                Text(L("隐私与数据"))
+            }
+        }
+    }
+
+    private func shortcutRow(title: String, detail: String?, shortcut: Binding<WinShortcut?>, other: WinShortcut?) -> some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                ShortcutRecorder(shortcut: shortcut) { value in
+                    if value == other { return L("两个剪贴板操作需要不同的快捷键。") }
+                    if !value.canBeGlobalHotkey(layout: FrontAppTracker.shared.keyboardLayout.get()) {
+                        return L("请使用带修饰键的组合或功能键。")
+                    }
+                    return nil
+                }
+                .fixedSize()
+                .nativeButtonHover()
+                if shortcut.wrappedValue != nil {
+                    Button { shortcut.wrappedValue = nil } label: {
+                        Image(systemName: "xmark").font(.caption.weight(.medium)).frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.chip())
+                    .help(L("清除快捷键"))
+                    .accessibilityLabel(L("清除快捷键"))
+                }
+            }
+        } label: {
+            Text(title)
+            if let detail {
+                Text(detail)
+            }
+        }
+    }
+
+    private func exportBackup() {
+        store.saveNow()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.zip]
+        panel.nameFieldStringValue = ClipboardBackup.defaultFileName()
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let dir = store.directory
+        Task {
+            do {
+                let summary = try await Task.detached(priority: .userInitiated) {
+                    try ClipboardBackup.exportBackup(from: dir, to: dest)
+                }.value
+                ui.show(L("已导出备份（%ld 条记录）", summary.itemCount))
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                ui.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func restoreBackup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.zip]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let src = panel.url else { return }
+        let alert = NSAlert()
+        alert.messageText = L("还原剪贴板备份？")
+        alert.informativeText = L("当前的剪贴板历史和分组将被替换为备份里的内容。如需保留当前历史，请先导出备份。")
+        alert.addButton(withTitle: L("还原")).hasDestructiveAction = true
+        alert.addButton(withTitle: L("取消"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        store.saveNow()
+        let dir = store.directory
+        Task {
+            do {
+                let summary = try await Task.detached(priority: .userInitiated) {
+                    try ClipboardBackup.restoreBackup(from: src, to: dir)
+                }.value
+                store.reloadFromDisk()
+                ui.show(L("已还原 %ld 条记录", summary.itemCount))
+            } catch {
+                ui.show(error.localizedDescription)
             }
         }
     }
@@ -988,11 +1150,27 @@ private struct ClipboardSettings: View {
     private func confirmClear() {
         let alert = NSAlert()
         alert.messageText = L("清空剪贴板历史？")
-        alert.informativeText = L("固定的条目会保留。清空后不能恢复。")
+        alert.informativeText = L("固定和分组里的条目会保留。清空后不能恢复。")
         alert.addButton(withTitle: L("清空")).hasDestructiveAction = true
         alert.addButton(withTitle: L("取消"))
         if alert.runModal() == .alertFirstButtonReturn {
             store.clearUnpinned()
+        }
+    }
+}
+
+@MainActor
+private final class ClipboardSettingsUIState: ObservableObject {
+    @Published var backupMessage: String?
+    private var clearTask: Task<Void, Never>?
+
+    func show(_ message: String) {
+        clearTask?.cancel()
+        backupMessage = message
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.backupMessage == message else { return }
+            self.backupMessage = nil
         }
     }
 }

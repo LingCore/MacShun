@@ -2,6 +2,7 @@
 
 import AppKit
 import ApplicationServices
+import ImageIO
 import SwiftUI
 
 /// 剪贴板历史：记录、弹出面板、选中后粘贴（C1–C5）。只在主线程上使用。
@@ -11,6 +12,8 @@ final class ClipboardController {
         KeyCode.one, KeyCode.two, KeyCode.three, KeyCode.four, KeyCode.five,
         KeyCode.six, KeyCode.seven, KeyCode.eight, KeyCode.nine,
     ]
+    private static let panelWidthKey = "clipboard.panelListWidth"
+    private static let panelHeightKey = "clipboard.panelHeight"
 
     let store: ClipboardStore
     let sync: ClipboardSyncService
@@ -22,12 +25,22 @@ final class ClipboardController {
     private var modelLoaded = false
     private var panelLoaded = false
     private var keyMonitor: Any?
+    private var resizeObserver: NSObjectProtocol?
+    private var activeAppObserver: NSObjectProtocol?
+    private var lastExternalPID: pid_t?
     private var pasteTarget: ClipboardPasteTarget?
     private var pendingPaste: UUID?
     private var tiffProvider: LazyTIFFProvider?
     private var fileAction: Task<Void, Never>?
     private var previewOffset: CGFloat?
+    private var lastPreviewWasOpen = false
+    private var imageEditorPanel: NSPanel?
     private lazy var hoverPreview = ClipboardHoverPreview()
+    private var lightboxLoaded = false
+    private lazy var lightbox: ClipboardImageLightbox = {
+        lightboxLoaded = true
+        return ClipboardImageLightbox()
+    }()
     private var fileToastLoaded = false
     private lazy var fileToast: SyncFileToastController = makeFileToast()
     private(set) var isRecordingPaused = false
@@ -57,6 +70,8 @@ final class ClipboardController {
 
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        if let activeAppObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeAppObserver) }
         fileAction?.cancel()
     }
 
@@ -74,9 +89,12 @@ final class ClipboardController {
     func applyConfig() {
         let cfg = configStore.config.clipboard
         store.setImageRecognition(enabled: cfg.enabled && cfg.recordImages)
+        if modelLoaded {
+            syncModelPreferences(from: cfg)
+        }
         updateRecording()
         if cfg.enabled {
-            store.trim(maxItems: cfg.maxItems)
+            store.trim(maxItems: cfg.maxItems, maxDays: cfg.maxDays)
             sync.apply(config: cfg.sync)
         } else {
             hide()
@@ -84,6 +102,16 @@ final class ClipboardController {
             disabled.enabled = false
             sync.apply(config: disabled)
         }
+    }
+
+    private func syncModelPreferences(from cfg: ClipboardConfig, on target: ClipboardPanelModel? = nil) {
+        let m = target ?? model
+        m.pastePlainByDefault = cfg.pastePlainByDefault
+        m.clickToPaste = cfg.clickToPaste
+        m.keepPlaceOnPaste = cfg.keepPlaceOnPaste
+        m.keepDuplicates = cfg.keepDuplicates
+        m.batchSeparator = cfg.batchSeparator
+        m.defaultOpenFilter = cfg.defaultOpenFilter
     }
 
     func toggleSyncPause() {
@@ -101,6 +129,35 @@ final class ClipboardController {
     func stopSync() {
         if fileToastLoaded { fileToast.hide() }
         sync.stop()
+    }
+
+    /// 全局“粘贴为纯文本”快捷键：直接去除当前系统剪贴板的格式并粘贴到前台应用（关闭剪贴板历史时同样可用）。
+    func pastePlainTextNow() {
+        guard pasteboard.name == .general else { return }
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        let target = NSWorkspace.shared.frontmostApplication.map { ClipboardPasteTarget(pid: $0.processIdentifier) }
+        let pbItem = NSPasteboardItem()
+        pbItem.setString(text, forType: .string)
+        guard replacePasteboard(with: [pbItem]) else {
+            NSSound.beep()
+            return
+        }
+        let count = pasteboard.changeCount
+        guard let target, Permissions.accessibility else { return }
+        let request = UUID()
+        pendingPaste = request
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            Synthetic.afterModifiersReleased {
+                guard let self, self.pendingPaste == request else { return }
+                self.pendingPaste = nil
+                guard self.pasteboard.changeCount == count, target.isCurrent,
+                      self.pasteboard.changeCount == count else { return }
+                Synthetic.tap(KeyStroke(KeyCode.v, .maskCommand))
+            }
+        }
     }
 
     private func makeFileToast() -> SyncFileToastController {
@@ -198,6 +255,273 @@ final class ClipboardController {
         }
     }
 
+    /// 将选中条目保存为文件（可选合并保存为一个文本文件）。
+    private func saveAsFiles(_ items: [ClipboardItem], merged: Bool) {
+        guard !items.isEmpty else { return }
+        let separator = configStore.config.clipboard.batchSeparator.value
+        let planned = ClipboardFileExport.plan(items: items, store: store, merged: merged, separator: separator)
+        guard !planned.isEmpty else {
+            model.showFeedback(L("没有可保存的内容"))
+            return
+        }
+        let openPanel = NSOpenPanel()
+        openPanel.canChooseFiles = false
+        openPanel.canChooseDirectories = true
+        openPanel.canCreateDirectories = true
+        openPanel.allowsMultipleSelection = false
+        openPanel.prompt = L("保存到这里")
+        openPanel.message = merged ? L("选择合并保存文件的文件夹") : L("选择保存文件的文件夹")
+        let wasPinned = model.isWindowPinned
+        if !wasPinned { hide() }
+        NSApp.activate()
+        guard openPanel.runModal() == .OK, let folder = openPanel.url else { return }
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                ClipboardFileExport.write(planned, to: folder)
+            }.value
+            if !result.savedURLs.isEmpty {
+                NSWorkspace.shared.activateFileViewerSelecting(result.savedURLs)
+            }
+            if let self, self.isVisible {
+                if !result.savedURLs.isEmpty {
+                    self.model.showFeedback(L("已保存 %ld 个文件", result.savedURLs.count))
+                } else {
+                    self.model.showFeedback(L("保存文件失败"))
+                }
+            }
+        }
+    }
+
+    /// 打开链接 / 在访达中显示文件 / 用预览打开图片。
+    private func openExternal(_ item: ClipboardItem) {
+        switch item.kind {
+        case .text:
+            guard item.isWebLink,
+                  let raw = item.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let url = URL(string: raw) else { return }
+            if !model.isWindowPinned { hide() }
+            NSWorkspace.shared.open(url)
+        case .files:
+            guard !item.isPendingRemoteFiles, let urls = item.fileURLs, !urls.isEmpty else { return }
+            let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+            guard !existing.isEmpty else {
+                model.showFeedback(L("部分文件已移动、删除或暂不可用"))
+                return
+            }
+            if !model.isWindowPinned { hide() }
+            NSWorkspace.shared.activateFileViewerSelecting(existing)
+        case .image:
+            guard let url = store.imageURL(for: item), FileManager.default.fileExists(atPath: url.path) else { return }
+            if !model.isWindowPinned { hide() }
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// 打开剪贴板图片（或单张图片文件）进行二次标注编辑，完成后写入剪贴板并记录到历史。
+    private func editImage(_ item: ClipboardItem) {
+        let imageURL: URL?
+        if item.kind == .image {
+            imageURL = store.imageURL(for: item)
+        } else if item.isImageFilesOnly, item.fileCount == 1 {
+            imageURL = item.fileURLs?.first
+        } else {
+            imageURL = nil
+        }
+        guard let url = imageURL,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            NSSound.beep()
+            return
+        }
+        let scale = (panelLoaded ? panel.screen : NSScreen.main)?.backingScaleFactor ?? 2
+        let natural = CGSize(width: max(1, CGFloat(cg.width) / scale), height: max(1, CGFloat(cg.height) / scale))
+        let photo = CaptureImage(image: cg, size: natural)
+        let screen = (panelLoaded ? panel.screen : NSScreen.main) ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let width = min(visible.width - 80, max(540, min(natural.width + 40, visible.width * 0.82)))
+        let height = min(visible.height - 80, max(360, min(natural.height + 140, visible.height * 0.82)))
+        let rect = CGRect(x: visible.midX - width / 2, y: visible.midY - height / 2, width: width, height: height).integral
+
+        if !model.isWindowPinned { hide() }
+        imageEditorPanel?.close()
+        let editorPanel = NSPanel(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        editorPanel.title = L("编辑图片标注")
+        editorPanel.level = .floating
+        editorPanel.isReleasedWhenClosed = false
+        editorPanel.minSize = CGSize(width: 440, height: 300)
+        let editor = LongCaptureEditor(
+            photo: photo,
+            annotations: CaptureAnnotations(),
+            frame: CGRect(origin: .zero, size: rect.size),
+            position: 0,
+            onDone: { [weak self, weak editorPanel] annotations in
+                guard let self else { return }
+                let finalImage = annotations.marks.isEmpty ? cg : (photo.render(photo.bounds, marks: annotations.marks) ?? cg)
+                if let png = CaptureImage.pngData(finalImage) {
+                    let pbItem = NSPasteboardItem()
+                    pbItem.setData(png, forType: .png)
+                    let provider = LazyTIFFProvider(png: png)
+                    pbItem.setDataProvider(provider, forTypes: [.tiff])
+                    _ = self.replacePasteboard(with: [pbItem], tiffProvider: provider)
+                    let cfg = self.configStore.config.clipboard
+                    if cfg.enabled && cfg.recordImages {
+                        let capture = ClipboardCapture(
+                            kind: .image,
+                            png: png,
+                            imageSize: CGSize(width: finalImage.width, height: finalImage.height),
+                            fingerprint: ClipboardStore.fingerprint([Data("image".utf8), png]),
+                            sourceApp: Bundle.main.bundleIdentifier
+                        )
+                        self.store.add(capture, maxItems: cfg.maxItems, maxDays: cfg.maxDays, keepDuplicates: cfg.keepDuplicates)
+                    }
+                }
+                editorPanel?.close()
+                self.imageEditorPanel = nil
+            },
+            onBack: { [weak self, weak editorPanel] in
+                editorPanel?.close()
+                self?.imageEditorPanel = nil
+            }
+        )
+        editor.autoresizingMask = [.width, .height]
+        editorPanel.contentView = editor
+        imageEditorPanel = editorPanel
+        NSApp.activate()
+        editorPanel.makeKeyAndOrderFront(nil)
+    }
+
+    /// 把文字条目渲染成清晰的悬浮便签图片并贴到屏幕。
+    private func floatText(_ item: ClipboardItem) {
+        guard item.kind == .text, !item.isMasked, let text = item.text, !text.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        guard let picture = Self.renderTextCard(text, appearance: panelLoaded ? panel.effectiveAppearance : NSApp.effectiveAppearance) else {
+            NSSound.beep()
+            return
+        }
+        if !model.isWindowPinned { hide() }
+        ScreenPins.shared.show(picture)
+    }
+
+    private static func renderTextCard(_ rawText: String, appearance: NSAppearance) -> PinPicture? {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let clipped = String(rawText.prefix(2400))
+        let font = NSFont.systemFont(ofSize: 14)
+        let textColor: NSColor = isDark ? .white : NSColor(white: 0.1, alpha: 1)
+        let bgColor: NSColor = isDark ? NSColor(calibratedWhite: 0.14, alpha: 0.96) : NSColor(calibratedWhite: 0.99, alpha: 0.98)
+        let borderColor: NSColor = isDark ? NSColor(white: 1, alpha: 0.14) : NSColor(white: 0, alpha: 0.12)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        paragraph.lineBreakMode = .byWordWrapping
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: paragraph,
+        ]
+        let attributed = NSAttributedString(string: clipped, attributes: attrs)
+        let padding: CGFloat = 18
+        let maxTextW: CGFloat = 420
+        let maxTextH: CGFloat = 520
+        let bounds = attributed.boundingRect(
+            with: NSSize(width: maxTextW, height: maxTextH),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        let width = min(max(ceil(bounds.width) + padding * 2, 160), maxTextW + padding * 2)
+        let height = min(max(ceil(bounds.height) + padding * 2, 64), maxTextH + padding * 2)
+        let scale: CGFloat = 2
+        let pxW = Int(width * scale)
+        let pxH = Int(height * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pxW, pixelsHigh: pxH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: width, height: height)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let rect = NSRect(x: 0, y: 0, width: width, height: height)
+        let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+        bgColor.setFill()
+        path.fill()
+        borderColor.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        attributed.draw(in: NSRect(x: padding, y: padding, width: width - padding * 2, height: height - padding * 2))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cg = rep.cgImage, let png = CaptureImage.pngData(cg) else { return nil }
+        return PinPicture(cgImage: cg, png: png)
+    }
+
+    private func floatImage(_ item: ClipboardItem) {
+        if item.kind == .image {
+            guard let url = store.imageURL(for: item),
+                  let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+                NSSound.beep()
+                return
+            }
+            let ext = url.pathExtension.lowercased()
+            let png = (ext == "png") ? data : ClipboardImage.firstFramePNG(from: data)
+            guard let png, let picture = PinPicture(png: png) else {
+                NSSound.beep()
+                return
+            }
+            if !model.isWindowPinned { hide() }
+            ScreenPins.shared.show(picture)
+            return
+        }
+        if item.isImageFilesOnly, let urls = item.fileURLs {
+            var shown = 0
+            for url in urls.prefix(6) {
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                      let png = CaptureImage.pngData(cg),
+                      let picture = PinPicture(cgImage: cg, png: png) else { continue }
+                if shown == 0 && !model.isWindowPinned { hide() }
+                ScreenPins.shared.show(picture)
+                shown += 1
+            }
+            if shown == 0 { NSSound.beep() }
+        }
+    }
+
+    private func openLightbox(for item: ClipboardItem) {
+        guard panelLoaded, panel.isVisible else { return }
+        if item.kind == .image, let url = store.imageURL(for: item) {
+            let dims = (item.imageWidth != nil && item.imageHeight != nil)
+                ? "\(item.imageWidth!)×\(item.imageHeight!)"
+                : ""
+            let title = dims.isEmpty ? L("图片") : L("图片 %@", dims)
+            lightbox.show(url: url, title: title, beside: panel)
+        } else if item.isImageFilesOnly, let url = item.fileURLs?.first, FileManager.default.fileExists(atPath: url.path) {
+            lightbox.show(url: url, title: url.lastPathComponent, beside: panel)
+        }
+    }
+
+    private func syncLightbox(with item: ClipboardItem?) {
+        guard lightboxLoaded, lightbox.isVisible, panelLoaded, panel.isVisible else { return }
+        guard let item, !item.isMasked else {
+            if lightboxLoaded { lightbox.close() }
+            return
+        }
+        if item.kind == .image, let url = store.imageURL(for: item) {
+            let dims = (item.imageWidth != nil && item.imageHeight != nil)
+                ? "\(item.imageWidth!)×\(item.imageHeight!)"
+                : ""
+            let title = dims.isEmpty ? L("图片") : L("图片 %@", dims)
+            lightbox.update(url: url, title: title, beside: panel)
+        } else if item.isImageFilesOnly, let url = item.fileURLs?.first, FileManager.default.fileExists(atPath: url.path) {
+            lightbox.update(url: url, title: url.lastPathComponent, beside: panel)
+        } else {
+            if lightboxLoaded { lightbox.close() }
+        }
+    }
+
     /// 将敏感文本（如群组邀请码）写入本机剪贴板，不记入剪贴板历史，也不向其他设备广播。
     func copySensitiveTextLocally(_ text: String) {
         let pbItem = NSPasteboardItem()
@@ -220,7 +544,7 @@ final class ClipboardController {
                 sourceDeviceName: deviceName,
                 sourcePlatform: platform
             )
-            store.add(capture, maxItems: cfg.maxItems)
+            store.add(capture, maxItems: cfg.maxItems, maxDays: cfg.maxDays, keepDuplicates: cfg.keepDuplicates)
             if shouldWrite {
                 let pbItem = NSPasteboardItem()
                 pbItem.setString(text, forType: .string)
@@ -237,7 +561,7 @@ final class ClipboardController {
                 sourceDeviceName: deviceName,
                 sourcePlatform: platform
             )
-            store.add(capture, maxItems: cfg.maxItems)
+            store.add(capture, maxItems: cfg.maxItems, maxDays: cfg.maxDays, keepDuplicates: cfg.keepDuplicates)
             if shouldWrite {
                 let pbItem = NSPasteboardItem()
                 pbItem.setData(png, forType: .png)
@@ -255,7 +579,7 @@ final class ClipboardController {
                 sourcePlatform: platform,
                 remoteFiles: info
             )
-            store.add(capture, maxItems: cfg.maxItems)
+            store.add(capture, maxItems: cfg.maxItems, maxDays: cfg.maxDays, keepDuplicates: cfg.keepDuplicates)
             if !SelfTest.isRequested && sync.shouldNotifyIncomingFiles(for: info) {
                 fileToast.show(info: info, platform: platform)
             }
@@ -307,33 +631,72 @@ final class ClipboardController {
         let resigned: () -> Void
     }
 
+    private func savedPanelSize() -> NSSize {
+        guard !SelfTest.isRequested else { return ClipboardPanel.size }
+        let defaults = UserDefaults.standard
+        let w = defaults.double(forKey: Self.panelWidthKey)
+        let h = defaults.double(forKey: Self.panelHeightKey)
+        let width = w >= 340 && w <= 640 ? CGFloat(w) : ClipboardPanel.size.width
+        let height = h >= 280 && h <= 780 ? CGFloat(h) : ClipboardPanel.size.height
+        return NSSize(width: width, height: height)
+    }
+
+    private func persistPanelSize(_ size: NSSize) {
+        guard !SelfTest.isRequested else { return }
+        let listWidth = model.isPreviewOpen ? max(340, size.width - ClipboardPanel.previewWidth) : size.width
+        let clampedW = min(max(listWidth, 340), 640)
+        let clampedH = min(max(size.height, 280), 780)
+        UserDefaults.standard.set(Double(clampedW), forKey: Self.panelWidthKey)
+        UserDefaults.standard.set(Double(clampedH), forKey: Self.panelHeightKey)
+    }
+
     func show(in host: Host? = nil, at pointer: CGPoint = NSEvent.mouseLocation) {
-        guard configStore.config.clipboard.enabled else { return }
+        let cfg = configStore.config.clipboard
+        guard cfg.enabled else { return }
         pendingPaste = nil
         // 已经开着：放到前面就行，保留正在输入的查询
         if panelLoaded && panel.isVisible {
+            panel.allowKey = true
             panel.makeKeyAndOrderFront(nil)
             return
         }
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        if let pid = frontApp?.processIdentifier, pid != ProcessInfo.processInfo.processIdentifier {
+            lastExternalPID = pid
+        }
         let target = host == nil
-            ? NSWorkspace.shared.frontmostApplication.map { ClipboardPasteTarget(pid: $0.processIdentifier) }
+            ? frontApp.map { ClipboardPasteTarget(pid: $0.processIdentifier) }
             : nil
         pasteTarget = target
         let placement = placement(at: pointer, beside: host?.anchor, pasteTarget: target)
         watcher.recordPendingChange()
+        syncModelPreferences(from: cfg)
         model.setActive(true)
-        model.prepareForShow(opensAbove: placement.opensAbove)
+        let shouldPin = host == nil && cfg.openPinned
+        let shouldRestorePreview = cfg.restorePreview && lastPreviewWasOpen
+        model.prepareForShow(
+            opensAbove: placement.opensAbove,
+            restorePreview: shouldRestorePreview,
+            wasPreviewOpen: lastPreviewWasOpen,
+            openPinned: shouldPin,
+            initialTabKey: cfg.defaultOpenFilter
+        )
         model.showsQuickPasteNumbers = NSEvent.modifierFlags.contains(.option)
         self.host = host
         previewOffset = nil
+        panel.allowKey = true
         panel.setFrame(placement.frame, display: false)
         FrontAppTracker.shared.clipboardPanelActive.set(true)
         panel.makeKeyAndOrderFront(nil)
+        if model.isPreviewOpen {
+            resizeForPreview(true)
+        }
         installKeyMonitor()
     }
 
     /// Esc、再按一次 Win+V：关掉；从搜索框打开的回到搜索框
     func close() {
+        if modelLoaded { model.isWindowPinned = false }
         let host = self.host
         self.host = nil
         hide()
@@ -349,13 +712,18 @@ final class ClipboardController {
         pasteTarget = nil
         removeKeyMonitor()
         FrontAppTracker.shared.clipboardPanelActive.set(false)
+        if lightboxLoaded { lightbox.close() }
         if modelLoaded {
+            lastPreviewWasOpen = model.isPreviewOpen
+            model.rememberCurrentTab()
+            model.isWindowPinned = false
             model.hoveredID = nil
             hoverPreview.cancel()
         }
         if panelLoaded && panel.isVisible {
             pendingPaste = nil
             model.cancelTextCopy()
+            panel.allowKey = true
             panel.endEditing(for: nil)
             panel.orderOut(nil)
             model.setPreviewOpen(false)
@@ -381,7 +749,7 @@ final class ClipboardController {
             }
             self.host = nil
             hide()
-            store.markUsed(usedIDs)
+            store.markUsed(usedIDs, keepPlace: configStore.config.clipboard.keepPlaceOnPaste)
             host.insert(text)
             return
         }
@@ -389,10 +757,58 @@ final class ClipboardController {
     }
 
     private func pasteWrittenItems(_ usedIDs: [UUID]) {
-        let target = pasteTarget
+        let keepPlace = configStore.config.clipboard.keepPlaceOnPaste
         let count = pasteboard.changeCount
+        let pinned = modelLoaded && model.isWindowPinned
+
+        if pinned {
+            // 钉住窗口连续粘贴：不关闭面板，短暂将焦点交还目标应用后发送 ⌘V。
+            store.markUsed(usedIDs, keepPlace: keepPlace)
+            guard pasteboard.name == .general, Permissions.accessibility else { return }
+            let targetPID: pid_t? = {
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    return front.processIdentifier
+                }
+                if let saved = pasteTarget?.pid, saved != ProcessInfo.processInfo.processIdentifier {
+                    return saved
+                }
+                return lastExternalPID
+            }()
+            guard let pid = targetPID,
+                  let targetApp = NSRunningApplication(processIdentifier: pid) else { return }
+            let request = UUID()
+            pendingPaste = request
+            hoverPreview.cancel()
+            if lightboxLoaded { lightbox.close() }
+            FrontAppTracker.shared.clipboardPanelActive.set(false)
+            panel.allowKey = false
+            panel.endEditing(for: nil)
+            if panel.isKeyWindow {
+                // 非激活面板成为 key 后，orderOut 会让窗口服务立刻把键盘焦点交回前台应用，再以非 key 浮在最前。
+                panel.orderOut(nil)
+                panel.orderFront(nil)
+            }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                targetApp.activate()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                Synthetic.afterModifiersReleased {
+                    guard let self, self.pendingPaste == request else { return }
+                    self.pendingPaste = nil
+                    defer { self.panel.allowKey = true }
+                    guard self.pasteboard.changeCount == count,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                          self.pasteboard.changeCount == count else { return }
+                    Synthetic.tap(KeyStroke(KeyCode.v, .maskCommand))
+                }
+            }
+            return
+        }
+
+        let target = pasteTarget
         hide()
-        store.markUsed(usedIDs)
+        store.markUsed(usedIDs, keepPlace: keepPlace)
         guard pasteboard.name == .general, let target, Permissions.accessibility else { return }
         let request = UUID()
         pendingPaste = request
@@ -410,6 +826,16 @@ final class ClipboardController {
 
     private func copy(_ item: ClipboardItem) {
         prepareWrite(item) { [weak self] in self?.model.showFeedback(L("已复制")) }
+    }
+
+    private func copyRawText(_ text: String) {
+        let pbItem = NSPasteboardItem()
+        pbItem.setString(text, forType: .string)
+        if replacePasteboard(with: [pbItem]) {
+            model.showFeedback(L("已复制 %@", String(text.prefix(24))))
+        } else {
+            model.showFeedback(L("未能写入剪贴板"))
+        }
     }
 
     /// 文件引用可能指向慢速磁盘、断开的卷或尚未拉取的远端设备。等待时保留面板和现有剪贴板。
@@ -511,7 +937,16 @@ final class ClipboardController {
                 Log.clipboard.error("找不到图片文件，无法写入剪贴板")
                 return false
             }
-            if url.pathExtension == "tiff" {
+            let ext = url.pathExtension.lowercased()
+            if ext == "gif" {
+                pbItem.setData(data, forType: ClipboardWatcher.gifPasteboardType)
+                if let png = ClipboardImage.firstFramePNG(from: data) {
+                    pbItem.setData(png, forType: .png)
+                    let provider = LazyTIFFProvider(png: png)
+                    pendingProvider = provider
+                    pbItem.setDataProvider(provider, forTypes: [.tiff])
+                }
+            } else if ext == "tiff" {
                 pbItem.setData(data, forType: .tiff)
                 if let png = ClipboardImage.png(fromTIFF: data) { pbItem.setData(png, forType: .png) }
             } else {
@@ -544,11 +979,31 @@ final class ClipboardController {
         modelLoaded = true
         let model = ClipboardPanelModel(store: store, pasteboard: pasteboard, sync: sync)
         model.recordingPaused = isRecordingPaused
+        syncModelPreferences(from: configStore.config.clipboard, on: model)
         model.setActive(false)
         model.onPaste = { [weak self] item in self?.paste(item) }
         model.onPasteBatch = { [weak self] items in self?.pasteBatch(items) }
+        model.onPasteFilesBatch = { [weak self] items in self?.pasteFilesBatch(items) }
         model.onCopy = { [weak self] item in self?.copy(item) }
+        model.onCopyRawText = { [weak self] text in self?.copyRawText(text) }
         model.onSaveToDownloads = { [weak self] item in self?.saveToDownloads(item) }
+        model.onSaveFiles = { [weak self] items, merged in self?.saveAsFiles(items, merged: merged) }
+        model.onOpenExternal = { [weak self] item in self?.openExternal(item) }
+        model.onEditImage = { [weak self] item in self?.editImage(item) }
+        model.onOpenLightbox = { [weak self] item in self?.openLightbox(for: item) }
+        model.onSelectionChanged = { [weak self] item in self?.syncLightbox(with: item) }
+        model.onWindowPinChanged = { [weak self] pinned in
+            guard let self else { return }
+            if pinned {
+                self.hoverPreview.cancel()
+            }
+        }
+        model.onBatchSeparatorChanged = { [weak self] sep in
+            self?.configStore.config.clipboard.batchSeparator = sep
+        }
+        model.onDefaultOpenFilterChanged = { [weak self] key in
+            self?.configStore.config.clipboard.defaultOpenFilter = key
+        }
         model.onSendToDevice = { [weak self] item, targetDeviceID in
             guard let self else { return }
             self.sync.sendHistoryItem(item, store: self.store, targetDeviceID: targetDeviceID)
@@ -568,25 +1023,24 @@ final class ClipboardController {
                 model?.previews.remove(url)
             }
         }
-        model.onFloat = { [weak self] item in
-            guard let self, let url = store.imageURL(for: item),
-                  let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-                  let png = url.pathExtension == "tiff" ? ClipboardImage.png(fromTIFF: data) : data,
-                  let picture = PinPicture(png: png) else {
-                NSSound.beep()
-                return
-            }
-            hide()
-            ScreenPins.shared.show(picture)
-        }
+        model.onFloat = { [weak self] item in self?.floatImage(item) }
+        model.onFloatText = { [weak self] item in self?.floatText(item) }
         model.onClose = { [weak self] in self?.close() }
         return model
     }
 
     func pasteBatch(_ items: [ClipboardItem]) {
         guard var combined = items.first else { return }
-        let parts = items.compactMap(\.text)
-        var remaining = ClipboardWatcher.maxTextBytes - (parts.count - 1)
+        let sep = configStore.config.clipboard.batchSeparator.value
+        let parts: [String] = items.compactMap { item in
+            if item.kind == .text { return item.text }
+            if item.kind == .files, let urls = item.fileURLs, !urls.isEmpty {
+                return urls.map(\.path).joined(separator: sep)
+            }
+            return nil
+        }
+        guard !parts.isEmpty else { return }
+        var remaining = ClipboardWatcher.maxTextBytes - max(0, parts.count - 1) * sep.utf8.count
         for part in parts {
             remaining -= part.utf8.count
             if remaining < 0 {
@@ -594,9 +1048,37 @@ final class ClipboardController {
                 return
             }
         }
-        combined.text = parts.joined(separator: "\n")
+        combined.kind = .text
+        combined.text = parts.joined(separator: sep)
         combined.extraFiles = [:]
         paste(combined, usedIDs: items.map(\.id))
+    }
+
+    private func pasteFilesBatch(_ items: [ClipboardItem]) {
+        let urls = items.flatMap { $0.fileURLs ?? [] }
+        guard !urls.isEmpty else { return }
+        fileAction?.cancel()
+        fileAction = nil
+        let usedIDs = items.map(\.id)
+        let changeCount = pasteboard.changeCount
+        let checkingMessage = L("正在检查文件…")
+        model.showFeedback(checkingMessage, autoDismiss: false)
+        fileAction = Task { [weak self] in
+            let available = await Self.filesAvailable(urls)
+            guard let self, !Task.isCancelled else { return }
+            self.fileAction = nil
+            guard available else { self.model.showFeedback(L("部分文件已移动、删除或暂不可用")); return }
+            guard self.pasteboard.changeCount == changeCount else {
+                self.model.showFeedback(L("剪贴板已更改，请重试"))
+                return
+            }
+            if self.replacePasteboard(with: urls.map { $0 as NSURL }) {
+                self.model.clearFeedbackIf(checkingMessage)
+                self.pasteWrittenItems(usedIDs)
+            } else {
+                self.model.showFeedback(L("未能写入剪贴板"))
+            }
+        }
     }
 
     private func makePanel() -> ClipboardPanel {
@@ -607,7 +1089,40 @@ final class ClipboardController {
         host.safeAreaRegions = []
         host.sizingOptions = []
         panel.contentView = host
-        panel.onResignKey = { [weak self] in self?.hide() }
+        panel.onBecomeKey = { [weak self] in
+            guard let self, self.panelLoaded, self.panel.isVisible else { return }
+            FrontAppTracker.shared.clipboardPanelActive.set(true)
+        }
+        panel.onResignKey = { [weak self] in
+            guard let self else { return }
+            FrontAppTracker.shared.clipboardPanelActive.set(false)
+            if self.modelLoaded && self.model.isWindowPinned {
+                self.hoverPreview.cancel()
+                return
+            }
+            self.hide()
+        }
+        resizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEndLiveResizeNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self, weak panel] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel, panel.isVisible else { return }
+                self.persistPanelSize(panel.frame.size)
+            }
+        }
+        activeAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+                self?.lastExternalPID = app.processIdentifier
+            }
+        }
         return panel
     }
 
@@ -624,11 +1139,56 @@ final class ClipboardController {
                     self.model.showsQuickPasteNumbers = want
                 }
             }
-            guard event.window === self.panel else { return event }
-            self.hoverPreview.cancel()
+            // 允许在悬停预览浮窗中滚动或划词不立刻销毁悬停卡片。
+            if event.window !== self.panel {
+                if event.type == .keyDown, event.keyCode == KeyCode.escape, self.lightboxLoaded, self.lightbox.isVisible {
+                    self.lightbox.close()
+                    return nil
+                }
+                return event
+            }
+            if event.type != .flagsChanged && !self.hoverPreview.isPointerInside {
+                self.hoverPreview.cancel()
+            }
             guard event.type == .keyDown else { return event }
             let key = CGKeyCode(event.keyCode)
             if let editor = self.panel.firstResponder as? NSTextView, editor.hasMarkedText() { return event }
+
+            // 悬停预览划词后直接 ⌘C 复制或 Enter 粘贴选中片段。
+            if let hoverExcerpt = self.hoverPreview.selectedText, !hoverExcerpt.isEmpty {
+                if mods == .command && key == KeyCode.c {
+                    if !event.isARepeat {
+                        self.copyRawText(hoverExcerpt)
+                        self.hoverPreview.cancel()
+                    }
+                    return nil
+                }
+                if mods.isEmpty && (key == KeyCode.returnKey || key == KeyCode.keypadEnter) {
+                    if !event.isARepeat {
+                        self.hoverPreview.cancel()
+                        self.model.pasteTextSnippet(hoverExcerpt)
+                    }
+                    return nil
+                }
+            }
+
+            if self.lightboxLoaded, self.lightbox.isVisible, key == KeyCode.escape, mods.isEmpty {
+                self.lightbox.close()
+                return nil
+            }
+            if self.model.isEditingText {
+                if key == KeyCode.escape && mods.isEmpty {
+                    self.model.cancelEditText()
+                    return nil
+                }
+                if (key == KeyCode.returnKey || key == KeyCode.keypadEnter) && (mods == .command || mods == .control) {
+                    if !event.isARepeat {
+                        self.model.saveEditedText(allowDuplicate: self.configStore.config.clipboard.keepDuplicates)
+                    }
+                    return nil
+                }
+                return event
+            }
             if self.model.isEditingNote {
                 if key == KeyCode.escape, mods.isEmpty {
                     self.model.cancelNote()
@@ -636,6 +1196,14 @@ final class ClipboardController {
                 }
                 return event
             }
+            if self.model.isEditingGroup {
+                if key == KeyCode.escape, mods.isEmpty {
+                    self.model.cancelGroupEditor()
+                    return nil
+                }
+                return event
+            }
+
             if mods == .option, let index = Self.quickPasteKeys.firstIndex(of: key) {
                 if !event.isARepeat { self.model.pasteVisibleRow(index + 1) }
                 return nil
@@ -656,6 +1224,59 @@ final class ClipboardController {
                 }
                 return nil
             }
+            if key == KeyCode.t, mods == .command || mods == .control {
+                if !event.isARepeat { self.model.toggleWindowPin() }
+                return nil
+            }
+            if key == KeyCode.g, mods == .command || mods == .control {
+                if !event.isARepeat { self.model.beginFindGroup() }
+                return nil
+            }
+            if key == KeyCode.z, mods == .command, self.model.query.isEmpty, self.store.canUndo {
+                if !event.isARepeat { self.model.undoDelete() }
+                return nil
+            }
+            if key == KeyCode.a, mods == .command, self.model.query.isEmpty {
+                if !event.isARepeat { self.model.selectAllVisible() }
+                return nil
+            }
+            if key == KeyCode.e, mods == .command || mods == .control, let item = self.model.selectedItem {
+                if !event.isARepeat {
+                    if item.kind == .text && !item.isMasked {
+                        self.model.beginEditText(item)
+                    } else if item.kind == .image || (item.isImageFilesOnly && item.fileCount == 1) {
+                        self.editImage(item)
+                    }
+                }
+                return nil
+            }
+            if key == KeyCode.s, mods == .command || mods == .control {
+                let targets = self.model.activeItemsForAction
+                if !targets.isEmpty, !event.isARepeat {
+                    self.saveAsFiles(targets, merged: false)
+                }
+                return nil
+            }
+            if (key == KeyCode.upArrow || key == KeyCode.downArrow), mods == .shift {
+                let delta = key == KeyCode.upArrow ? -1 : 1
+                self.model.extendSelection(delta)
+                return nil
+            }
+            if (key == KeyCode.upArrow || key == KeyCode.downArrow), mods == .command,
+               self.model.canReorderCurrentList(), let item = self.model.selectedItem {
+                if !event.isARepeat {
+                    let visualDelta = key == KeyCode.upArrow ? -1 : 1
+                    let logicalDelta = self.model.opensAbove ? -visualDelta : visualDelta
+                    self.model.moveItemInCurrentList(item, delta: logicalDelta)
+                }
+                return nil
+            }
+            if key == KeyCode.space, mods.isEmpty, self.model.isPreviewOpen, self.model.query.isEmpty,
+               let item = self.model.selectedItem,
+               (item.kind == .image || item.isImageFilesOnly), !item.isMasked {
+                if !event.isARepeat { self.openLightbox(for: item) }
+                return nil
+            }
             if key == KeyCode.c, mods == [.command, .shift] || mods == [.control, .shift],
                let item = self.model.selectedItem {
                 if !event.isARepeat { self.model.onCopy(item) }
@@ -663,11 +1284,17 @@ final class ClipboardController {
             }
             if (key == KeyCode.returnKey || key == KeyCode.keypadEnter), mods == .shift,
                let item = self.model.selectedItem, item.kind == .text {
-                if !event.isARepeat { self.model.pasteAsPlainText(item) }
+                if !event.isARepeat { self.model.pasteAlternate(item) }
                 return nil
             }
-            if key == KeyCode.f3, mods.isEmpty, let item = self.model.selectedItem, item.kind == .image {
-                if !event.isARepeat { self.model.onFloat(item) }
+            if key == KeyCode.f3, mods.isEmpty, let item = self.model.selectedItem {
+                if !event.isARepeat {
+                    if item.kind == .image || item.isImageFilesOnly {
+                        self.floatImage(item)
+                    } else if item.kind == .text && !item.isMasked {
+                        self.floatText(item)
+                    }
+                }
                 return nil
             }
             if key == KeyCode.p, mods == .command || mods == .control {
@@ -682,12 +1309,24 @@ final class ClipboardController {
     }
 
     private func updateHoverPreview(_ id: UUID?) {
-        hoverPreview.cancel()
-        guard panel.isVisible, !model.isPreviewOpen, !model.isEditingNote, let id else { return }
+        guard panelLoaded, panel.isVisible, !model.isPreviewOpen, !model.isModalInputActive else {
+            hoverPreview.cancel()
+            return
+        }
+        guard let id else {
+            hoverPreview.scheduleDismissIfOutside(owner: panel)
+            return
+        }
         hoverPreview.schedule(owner: panel) { [weak self] in
             guard let self, self.model.hoveredID == id, !self.model.isPreviewOpen,
                   let item = self.model.results.first(where: { $0.id == id }) else { return nil }
-            return ClipboardHoverCard(item: item, imageURL: self.store.imageURL(for: item), cache: self.model.previews)
+            let snippet = ClipboardHoverPayload.readTextFileSnippet(for: item)
+            return ClipboardHoverPayload(
+                item: item,
+                imageURL: self.store.imageURL(for: item),
+                cache: self.model.previews,
+                fileTextSnippet: snippet
+            )
         }
     }
 
@@ -698,20 +1337,23 @@ final class ClipboardController {
 
     /// 展开预览时优先留住列表的位置。右侧空间不够时向左移动，收起时回到展开前的位置。
     private func resizeForPreview(_ open: Bool) {
-        guard panel.isVisible, let screen = panel.screen else { return }
+        guard panelLoaded, panel.isVisible, let screen = panel.screen else { return }
         let inset = ClipboardPanelPlacement.screenInset
         let area = screen.visibleFrame.insetBy(dx: inset, dy: inset)
         var frame = panel.frame
+        let baseWidth = savedPanelSize().width
+        let targetExpandedWidth = baseWidth + ClipboardPanel.previewWidth
         if open {
             guard area.width >= ClipboardPanel.expandedWidth else { return }
-            frame.size.width = ClipboardPanel.expandedWidth
+            frame.size.width = min(targetExpandedWidth, area.width)
             frame = WindowPlacement.fittedFrame(frame, in: area, centered: false)
             previewOffset = panel.frame.minX - frame.minX
         } else {
+            if lightboxLoaded { lightbox.close() }
             guard let offset = previewOffset else { return }
             previewOffset = nil
             frame.origin.x += offset
-            frame.size.width = ClipboardPanel.size.width
+            frame.size.width = min(baseWidth, area.width)
             frame = WindowPlacement.fittedFrame(frame, in: area, centered: false)
         }
         panel.setFrame(frame, display: true)
@@ -719,8 +1361,9 @@ final class ClipboardController {
 
     /// 优先贴着本程序的搜索框或正在输入的文字光标，其次跟随鼠标。
     private func placement(at pointer: CGPoint, beside given: NSRect?, pasteTarget: ClipboardPasteTarget?) -> ClipboardPanelPlacement {
+        let size = savedPanelSize()
         if let given, let hostScreen = WindowPlacement.screen(containing: CGPoint(x: given.midX, y: given.midY)) {
-            return .init(anchor: given, gap: 4, visibleFrame: hostScreen.visibleFrame)
+            return .init(anchor: given, gap: 4, visibleFrame: hostScreen.visibleFrame, panelSize: size)
         }
         let caret: NSRect?
         if let element = pasteTarget?.focusedTextElement {
@@ -731,10 +1374,10 @@ final class ClipboardController {
         if let caret,
            let screen = WindowPlacement.screen(containing: CGPoint(x: caret.minX, y: caret.midY)),
            caret.height <= screen.visibleFrame.height / 4 {
-            return .init(anchor: caret, gap: 12, visibleFrame: screen.visibleFrame)
+            return .init(anchor: caret, gap: 12, visibleFrame: screen.visibleFrame, panelSize: size)
         }
         let visible = WindowPlacement.pointerScreen(at: pointer)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        return .init(anchor: NSRect(origin: pointer, size: .zero), gap: 4, visibleFrame: visible)
+        return .init(anchor: NSRect(origin: pointer, size: .zero), gap: 4, visibleFrame: visible, panelSize: size)
     }
 }
 
@@ -799,16 +1442,12 @@ enum CaretLocator {
 private final class LazyTIFFProvider: NSObject, NSPasteboardItemDataProvider {
     private var png: Data?
 
-    init(png: Data) {
-        self.png = png
-    }
+    init(png: Data) { self.png = png }
 
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         guard type == .tiff, let png, let tiff = NSImage(data: png)?.tiffRepresentation else { return }
         item.setData(tiff, forType: .tiff)
     }
 
-    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
-        png = nil
-    }
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) { png = nil }
 }

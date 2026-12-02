@@ -18,6 +18,7 @@ enum SystemCommand: Equatable {
     case lockScreen
     case spotlight
     case clipboardHistory
+    case pastePlainText
     case capture(CaptureMode)
     case finishScrollingCapture, cancelScrollingCapture
     /// Win+Space：切换输入法
@@ -51,6 +52,8 @@ struct KeyContext {
     var appKind: AppKind
     var isBrowser = false
     var clipboardEnabled: Bool
+    var clipboardOpenShortcut: WinShortcut? = nil
+    var clipboardPastePlainShortcut: WinShortcut? = nil
     var inputSourceID: String? = nil
     var searchPanelActive = false
     var fileSearchPanelActive = false
@@ -90,6 +93,14 @@ struct KeyMapper {
         if config.captureShortcut == shortcut || config.captureTextShortcut == shortcut,
            shortcut.canStartCapture(layout: config.layout) {
             return .command(.capture(config.captureShortcut == shortcut ? .image : .text))
+        }
+        if context.clipboardEnabled, let open = context.clipboardOpenShortcut,
+           open == shortcut, open.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.clipboardHistory)
+        }
+        if !context.searchPanelActive, let plain = context.clipboardPastePlainShortcut,
+           plain == shortcut, plain.canBeGlobalHotkey(layout: config.layout) {
+            return .command(.pastePlainText)
         }
         // W1：Win+方向键分屏。分屏有自己的开关，不跟着键盘改写的总开关走。
         // 只认当前布局的 Win 键：Windows 键盘上是 ⌘，Mac 键盘上是 ⌥（和 Win 键在同一个位置）。
@@ -180,7 +191,7 @@ struct KeyMapper {
         let raw = flags.intersection(.modifierKeys)
         let win = mods == [.win] || raw == .maskAlternate
 
-        if keyCode == KeyCode.v, win, context.clipboardEnabled {
+        if keyCode == KeyCode.v, win, context.clipboardEnabled, context.clipboardOpenShortcut == nil {
             return .command(.clipboardHistory)
         }
         guard config.systemShortcuts else { return nil }
@@ -262,6 +273,15 @@ struct KeyMapper {
 }
 
 extension WinShortcut {
+    /// 全局剪贴板/纯文本粘贴热键：必须包含修饰键或是功能键，避免误占普通打字按键。
+    func canBeGlobalHotkey(layout: KeyboardLayoutKind) -> Bool {
+        let flags = SideButtons.flags(for: winModifiers, layout: layout)
+        let functions = [KeyCode.f1, KeyCode.f2, KeyCode.f3, KeyCode.f4, KeyCode.f5, KeyCode.f6,
+                         KeyCode.f7, KeyCode.f8, KeyCode.f9, KeyCode.f10, KeyCode.f11, KeyCode.f12]
+        if flags.subtracting(.maskShift).isEmpty { return functions.contains(keyCode) }
+        return true
+    }
+
     /// 截图是全局热键，不能占用普通打字、聊天应用的截图键或系统截图键。
     func canStartCapture(layout: KeyboardLayoutKind) -> Bool {
         let flags = SideButtons.flags(for: winModifiers, layout: layout)

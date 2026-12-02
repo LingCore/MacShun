@@ -9,9 +9,9 @@ struct ClipboardPanelPlacement {
     let frame: CGRect
     let opensAbove: Bool
 
-    init(anchor: CGRect, gap: CGFloat, visibleFrame: CGRect) {
+    init(anchor: CGRect, gap: CGFloat, visibleFrame: CGRect, panelSize: NSSize = ClipboardPanel.size) {
         let area = visibleFrame.insetBy(dx: Self.screenInset, dy: Self.screenInset)
-        let size = ClipboardPanel.size
+        let size = panelSize
         let below = anchor.minY - gap
         let above = anchor.maxY + gap
         let roomBelow = min(size.height, below - area.minY)
@@ -21,8 +21,9 @@ struct ClipboardPanelPlacement {
         opensAbove = roomAbove > roomBelow
         let room = opensAbove ? roomAbove : roomBelow
         let height = min(max(room, Self.minimumHeight), area.height)
+        let width = min(size.width, area.width)
         let proposed = CGRect(x: anchor.minX, y: opensAbove ? above : below - height,
-                              width: size.width, height: height)
+                              width: width, height: height)
         frame = WindowPlacement.fittedFrame(proposed, in: area, centered: false)
     }
 }

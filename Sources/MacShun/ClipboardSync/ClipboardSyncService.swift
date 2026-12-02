@@ -1535,6 +1535,7 @@ final class ClipboardSyncService: ObservableObject {
             guard isExplicit || config.syncImages else { return }
             let png = capture.png
             let tiff = capture.tiff
+            let gif = capture.gif
             let fallbackSize = capture.imageSize
             Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
@@ -1543,6 +1544,8 @@ final class ClipboardSyncService: ObservableObject {
                     resolvedPNG = png
                 } else if let tiff {
                     resolvedPNG = ClipboardImage.png(fromTIFF: tiff)
+                } else if let gif {
+                    resolvedPNG = ClipboardImage.firstFramePNG(from: gif)
                 } else {
                     resolvedPNG = nil
                 }
@@ -1610,14 +1613,17 @@ final class ClipboardSyncService: ObservableObject {
             broadcastLocalCapture(capture, targetDeviceID: targetDeviceID, explicitSend: true)
         case .image:
             guard let url = store.imageURL(for: item), let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
-            let isTIFF = url.pathExtension.lowercased() == "tiff"
+            let ext = url.pathExtension.lowercased()
+            let isTIFF = ext == "tiff"
+            let isGIF = ext == "gif"
             let size = (item.imageWidth != nil && item.imageHeight != nil)
                 ? CGSize(width: item.imageWidth!, height: item.imageHeight!)
                 : nil
             let capture = ClipboardCapture(
                 kind: .image,
-                png: isTIFF ? nil : data,
+                png: (!isTIFF && !isGIF) ? data : nil,
                 tiff: isTIFF ? data : nil,
+                gif: isGIF ? data : nil,
                 imageSize: size,
                 fingerprint: item.fingerprint
             )

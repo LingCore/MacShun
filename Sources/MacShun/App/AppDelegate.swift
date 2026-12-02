@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         handleTerminationSignal()
         CapsLockLeftovers.restore()
+        ClipboardFileExport.cleanDragCache()
         MainMenu.install()
         environment.onApplicationWillSwitch = { [weak self] previous in
             MainActor.assumeIsolated {
@@ -210,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ContentIndex.shared.prepareForQuit()
         ContentExtractor.terminateAllHelpers()
         clipboard.stopSync()
+        ClipboardFileExport.cleanDragCache()
         if !SelfTest.isRequested { clipboard.store.saveNow() }
     }
 
@@ -261,6 +263,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func run(_ command: SystemCommand) {
         if command == .clipboardHistory {
             if clipboard.isVisible { clipboard.close() } else { showClipboard() }
+        } else if command == .pastePlainText {
+            clipboard.pastePlainTextNow()
         } else if command == .fileSearch {
             clipboard.hide()
             fileSearch.summon()

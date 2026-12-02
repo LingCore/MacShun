@@ -201,11 +201,65 @@ struct ClipboardSyncConfig: Codable, Equatable {
     }
 }
 
+enum ClipboardBatchSeparator: String, Codable, CaseIterable {
+    case newline, space, comma, tab, none
+
+    var value: String {
+        switch self {
+        case .newline: "\n"
+        case .space: " "
+        case .comma: ", "
+        case .tab: "\t"
+        case .none: ""
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .newline: L("换行")
+        case .space: L("空格")
+        case .comma: L("逗号")
+        case .tab: "Tab"
+        case .none: L("不分隔")
+        }
+    }
+
+    var next: Self {
+        let all = Self.allCases
+        let idx = all.firstIndex(of: self) ?? 0
+        return all[(idx + 1) % all.count]
+    }
+}
+
 struct ClipboardConfig: Codable, Equatable {
     var enabled = true
-    /// 最多保存多少条（固定的条目不算在内）。
+    /// 最多保存多少条（固定与分组内的条目不算在内）。
     var maxItems = 200
+    /// 最多保留多少天（0 表示不限；固定与分组内的条目不过期）。
+    var maxDays = 0
     var recordImages = true
+    /// 开启后每次复制单独成条（0.5 秒内的连续同内容写操作仍自动去抖）。
+    var keepDuplicates = false
+    /// 默认以纯文本粘贴（Shift+Enter 反过来保留格式粘贴）。
+    var pastePlainByDefault = false
+    /// 单击条目即粘贴（类似 Windows 原生剪贴板）。
+    var clickToPaste = false
+    /// 从历史粘贴后不将条目移到最前，并在条目上显示已粘贴标记。
+    var keepPlaceOnPaste = false
+    /// 打开剪贴板面板时默认钉住窗口，方便连续粘贴。
+    var openPinned = false
+    /// 再次打开剪贴板面板时恢复上次侧边预览状态。
+    var restorePreview = false
+    /// 自定义呼出剪贴板快捷键（留空时沿用默认 ⌥V / Win+V）。
+    var openShortcut: WinShortcut?
+    /// 全局纯文本粘贴快捷键（任意应用直接去除当前剪贴板格式并粘贴）。
+    var pastePlainShortcut: WinShortcut?
+    /// 不记录这些应用复制的内容（bundleID 列表）。
+    var excludedApps: [String] = []
+    /// 多选文字合并粘贴时的分隔符。
+    var batchSeparator: ClipboardBatchSeparator = .newline
+    /// 打开面板时默认显示的分类/分组标识（"all" / "text" / "links" / "images" / "files" / "pinned" / "last" / "group:<uuid>"）。
+    var defaultOpenFilter = "all"
     var sync = ClipboardSyncConfig()
 
     init() {}
@@ -215,7 +269,19 @@ struct ClipboardConfig: Codable, Equatable {
         let d = ClipboardConfig()
         enabled = c.value(.enabled, default: d.enabled)
         maxItems = min(max(c.value(.maxItems, default: d.maxItems), 10), 1000)
+        maxDays = min(max(c.value(.maxDays, default: d.maxDays), 0), 3650)
         recordImages = c.value(.recordImages, default: d.recordImages)
+        keepDuplicates = c.value(.keepDuplicates, default: d.keepDuplicates)
+        pastePlainByDefault = c.value(.pastePlainByDefault, default: d.pastePlainByDefault)
+        clickToPaste = c.value(.clickToPaste, default: d.clickToPaste)
+        keepPlaceOnPaste = c.value(.keepPlaceOnPaste, default: d.keepPlaceOnPaste)
+        openPinned = c.value(.openPinned, default: d.openPinned)
+        restorePreview = c.value(.restorePreview, default: d.restorePreview)
+        openShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .openShortcut)
+        pastePlainShortcut = try? c.decodeIfPresent(WinShortcut.self, forKey: .pastePlainShortcut)
+        excludedApps = c.value(.excludedApps, default: d.excludedApps)
+        batchSeparator = c.value(.batchSeparator, default: d.batchSeparator)
+        defaultOpenFilter = c.value(.defaultOpenFilter, default: d.defaultOpenFilter)
         sync = c.value(.sync, default: d.sync)
     }
 }
