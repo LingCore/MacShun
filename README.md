@@ -45,17 +45,15 @@
 
 #### 📋 剪贴板历史（Option+V / Win+V）
 
-- Mac 键盘按 **⌥ Option+V**，Windows 键盘按 **Win+V**，也可以点菜单栏的 Mac顺 图标，选择 **打开剪贴板历史**。单击选中，双击或按 **Enter** 粘贴。在文件搜索框里打开时，选中的文字会填进搜索框。
-- 面板优先贴着文字光标或 Mac顺 的文件搜索框打开，找不到文字光标时跟随鼠标。面板可以向上或向下展开，搜索框始终在靠近打开位置的一侧。
-- **分类、预览和粘贴**。按文字、链接、图片、文件或已固定筛选。悬停可快速看内容，点眼睛或按 **⌘Y** 打开侧边预览。预览里选中文字后，按 **Enter** 可直接粘贴选段。点列表里的回车箭头可粘贴整条。
-- **数字键快贴**。按住 **Option** 查看可见条目的编号，按 **Option+1～9** 直接粘贴对应项。按 **⇧Enter** 粘贴纯文本，按 **⌘⇧C** 只复制。
-- **备注和来源筛选**。右键条目可添加或编辑备注，备注也能用拼音搜。用搜索栏的来源筛选按钮，可把搜索限定到某个应用。
-- **合并粘贴**。按住 **⌘** 依次点选多条文字，或从条目菜单加入，按 **Enter** 或点击「合并粘贴」按选择顺序换行贴出。
-- **支持拼音搜索**：输入全拼或首字母都能找到，比如输入 `jtb` 就能搜到“剪贴板”。
-- 记录文字、图片和 Finder 复制的文件。可按文件名搜索并重新粘贴一组文件，文件移动、删除或暂时不可用时会提示。常用内容可以固定并优先显示。在搜索栏右侧点「全部清除」并确认，即可清除未固定的记录。
+- Mac 键盘按 **⌥ Option+V**，Windows 键盘按 **Win+V**（可在 **设置 › 剪贴板** 自定义呼出键，并单独设置全局「粘贴为纯文本」快捷键），也可以点菜单栏的 Mac顺 图标打开。支持单击选中 / 双击或 **Enter** 粘贴，也可开启「单击直接粘贴」「默认粘贴为纯文本」「粘贴后保留原位置」与「钉住窗口连续粘贴（**⌘T**）」。在文件搜索框里打开时，选中的文字会填进搜索框。
+- 面板优先贴着文字光标或 Mac顺 的文件搜索框打开，找不到文字光标时跟随鼠标；支持拖拽调整大小并记忆尺寸与预览开关状态。面板可以向上或向下展开，搜索框始终在靠近打开位置的一侧。
+- **分类、预览、大图与色彩**。按文字、链接、图片、文件、已固定或自定义分组筛选，并可设置打开面板时的默认页面。鼠标悬停弹出可交互预览卡（可移入滚动长文并划词 **⌘C** 复制 / **Enter** 粘贴）；点眼睛或按 **⌘Y** 打开侧边预览，支持单文件 Quick Look 预览、文本/代码片段预览、GIF 动图播放与暂停、**Space** 打开可缩放平移的大图浮窗，以及颜色文本（HEX / RGB / HSL）色块展示与多格式一键复制。
+- **数字键快贴、编辑与贴图**。按住 **Option** 查看可见条目的编号，按 **Option+1～9** 直接粘贴对应项；**⇧Enter** 反向切换纯文本/保留格式粘贴，**⌘⇧C** 只复制；按 **⌘E** 就地修改文字或对图片二次标注编辑；按 **F3** 将图片或文字渲染为便签贴到屏幕。
+- **分组、7 色备注、遮罩与撤销**。支持新建/重命名/搜索分组（**⌘G**），分组内和已固定页支持 **⌘↑/↓** 手动排序且不被自动清理或全部清除；支持 7 色备注、隐私内容遮罩（列表与搜索脱敏，粘贴不受影响）以及 **⌘Z** 撤销误删（可完整恢复文字、原图与分组）。输入 `@应用名` 可直接在搜索框内按来源应用筛选，支持空格多词组合与拼音搜索（例如 `jtb` 找到“剪贴板”）。
+- **合并粘贴、智能导出、拖出与备份**。支持 **⌘** 逐条点选、**Shift** 区间连选或 **⌘A** 全选，可自定义合并粘贴分隔符，多选文件可一次批量粘贴；支持智能识别内容类型（JSON / CSV / HTML / SVG / 代码 / 网页快捷方式等）单条或合并保存为文件（**⌘S**）、直接拖拽条目到访达或聊天框，以及在设置里通过 ZIP 完整备份和恢复历史。
+- 记录文字、图片（含保留动画帧的 GIF 动图）和 Finder 复制的文件。可在设置里配置排除应用、保留天数和允许保留重复记录；自动跳过密码管理器标记为隐藏的内容，默认不联网，内容只存在你自己的电脑上。
 - 历史图片上右键选 **复制图中文字**，即可复制完整识别结果；按 Enter 仍粘贴图片。
 - **按图中文字找图片**：已记录的截图和图片会在本机后台识别，旧历史也会补上。按 Win+V 输入图里的文字或拼音，按 Enter 粘贴原图，按 F3 将它贴到屏幕。
-- 自动跳过密码管理器标记为隐藏的内容。默认不联网，内容只存在你自己的电脑上。
 - **跨设备剪贴板共享（ShunSync v1）**：可在 **设置 › 剪贴板** 按需开启，在局域网或虚拟局域网（如 Tailscale）内与多台 Mac顺 和 Win顺 端到端加密共享文字、图片、文件与文件夹，不需要账号或云端服务器。支持局域网自动发现、6 位确认码配对或群组邀请码加入；文件默认只同步清单并在角落弹出提示卡片，可一键「接收并复制」或「存到下载」按需流式传输，隐藏密码条目永不同步。菜单栏可一键暂停或恢复共享。
 - 从菜单栏「暂停剪贴板记录」可暂时停止收录，已有历史仍能搜索和粘贴。恢复后从下一次复制开始记录。
 
@@ -101,7 +99,7 @@
 - **常用项目夹**。右键点击文件夹结果，选“固定到常用项目夹”。再次连按两下 Ctrl，空白搜索页会列出这些项目。点击一项或按 Enter 进入文件夹搜索，按 Esc 回到列表。选中项目后可点“取消固定”。
 - **在“打开”和“存储”窗口里找位置**。原生文件对话框打开时连按两下 **Ctrl**，可直接按 **Enter** 前往访达当前打开的文件夹。空搜索框依次列出访达当前目录、常用项目夹和最近前往的目录。也可输入关键词搜索文件或目录，再按 **Enter** 跳到对应文件夹。存储时保留已输入的文件名。
 - **可以直接粘贴路径**：`art/gpt/style_reference.png` 这样的相对路径、`桌面/塔防游戏/…` 这样用访达里显示的名字写的、`~/Desktop/…` 和完整路径都行，Windows 的 `D:\资料\合同.docx`（带不带引号都行）也认，盘符不管。文件夹写得不全或不对也没关系，名字对上的文件照样列出来，路径对上得越多排得越前。输入本机目录的完整路径并在末尾加 `/` 会列出直接子项，继续打字可在这一层筛选，包括可读取但未收录的目录。普通搜索也可以混合文件夹和文件名，例如 `春季 报价单` 能找到 `春季项目/报价单.xlsx`。完整名称优先，同名时优先当前访达文件夹。
-- 搜索个人文件夹、应用程序和外接硬盘（外接硬盘在后台扫描，跳过 Windows 系统文件夹）。点号开头的文件和文件夹也能按名称找到，例如 `.gitignore` 和 `.config`。这些文件及点号目录里的文件只收录名称。文件名索引只放在内存里，内容索引只存在这台电脑上，都不联网。
+- 搜索个人文件夹、应用程序和外接硬盘（外接硬盘在后台扫描、索引持久化缓存到本地以便重连秒恢复并增量补追，跳过 Windows 系统文件夹）。点号开头的文件和文件夹也能按名称找到，例如 `.gitignore` 和 `.config`。这些文件及点号目录里的文件只收录名称。文件名索引只放在内存与本机缓存里，内容索引只存在这台电脑上，都不联网。
 
 <p align="center">
   <picture>
@@ -278,17 +276,15 @@ When you open Settings, Software Update, or File Search, the window opens on the
 
 #### 📋 Clipboard history (Option+V / Win+V)
 
-- Press **Option+V** on a Mac keyboard or **Win+V** on a Windows keyboard. You can also choose **Open Clipboard History** from the MacShun menu bar icon. Click to select, then double-click or press **Return** to paste. In the file search bar, the selected text goes into the query.
-- The panel opens next to the text caret or the MacShun file search bar, with the pointer as a fallback. It can open above or below, and its search field stays closest to where it opened.
-- **Filter, preview, and paste.** Filter by text, links, images, files, or pinned items. Hover for a quick look, or click the eye or press **⌘Y** to open the side preview. Select text in the preview and press **Return** to paste the selection. Click the return arrow on a row to paste the whole entry.
-- **Quick paste.** Hold **Option** to see the numbers for visible entries, then press **Option+1–9** to paste one. Press **Shift+Return** to paste plain text or **⌘⇧C** to copy.
-- **Notes and source filters.** Right-click an entry to add or edit a note. Notes are searchable by text and pinyin. Use the source filter in the search bar to narrow results to one app.
-- **Paste together.** Hold **⌘** and click text entries in the order you want, or add them from their menus. Press **Return** or choose **Paste Together** to paste them in that order, separated by newlines.
-- **Pinyin search** for Chinese text (full pinyin or initials, e.g. `jtb` finds 剪贴板).
-- Stores text, images, and files copied in Finder. Find files by name and paste them together again. MacShun reports files that have moved, been deleted, or are temporarily unavailable. Pin frequently used items to show them first. Choose **Clear All** on the right side of the search bar and confirm to clear unpinned history.
+- Press **Option+V** on a Mac keyboard or **Win+V** on a Windows keyboard (customizable in **Settings › Clipboard**, alongside a standalone global **Paste as Plain Text** shortcut), or open it from the MacShun menu bar icon. Click to select and double-click or press **Return** to paste, or enable **Click to paste**, **Paste plain text by default**, **Keep item place on paste**, and **Pin panel for continuous pasting (⌘T)**. In the file search bar, selected text goes into the query.
+- The panel opens next to the text caret or the MacShun file search bar, falling back to the pointer. It can be resized by dragging its edges and remembers its size and preview state. It opens above or below while keeping the search field closest to where it opened.
+- **Filters, preview, lightbox, and colors.** Filter by text, links, images, files, pinned items, or custom groups, and choose a default tab on open. Hover opens an interactive preview card you can move into to scroll or drag-select text (**⌘C** to copy / **Return** to paste). Click the eye or press **⌘Y** for the side preview with native Quick Look for single files, text/code snippets, animated GIF play/pause, a zoomable/pannable image lightbox (**Space**), and color swatches (HEX / RGB / HSL) with one-click multi-format copy.
+- **Quick paste, editing, and floating cards.** Hold **Option** to show numbers on visible rows and press **Option+1–9** to paste. Press **Shift+Return** for the alternate plain/formatted paste, **⌘⇧C** to copy, **⌘E** to edit text inline or re-annotate an image, and **F3** to float an image or render text as a floating card on screen.
+- **Groups, 7-color notes, masking, and undo.** Create, rename, and jump to custom groups (**⌘G**); reorder pinned or grouped items with **⌘↑/↓** (protected from trim limits and Clear All). Add 7-color notes, mask sensitive items (hidden in list, preview, and search while still pasteable), and undo deletions with **⌘Z** (restoring text, images, and groups). Search with multi-word AND queries, inline `@app` source filters, and Chinese pinyin (e.g. `jtb` finds 剪贴板).
+- **Batch paste, smart export, drag-out, and ZIP backup.** Multi-select with **⌘-click**, **Shift-click**, or **⌘A**; customize the batch separator or batch-paste multiple file entries together. Smart-export items to files (**⌘S**, auto-detecting JSON, CSV, HTML, SVG, code, `.webloc`, etc., individually or merged), drag items directly into Finder or chat apps, and back up/restore history via validated ZIP archives in Settings.
+- Stores text, images (including animated GIFs), and files copied in Finder. Configure excluded apps, retention days, and duplicate-keeping in Settings. Automatically skips concealed password-manager entries and stays local to your Mac by default.
 - Right-click an image and choose **Copy Text from Image** for the full recognized text. Enter pastes the image.
 - **Find pictures by their text.** MacShun recognizes saved clipboard images locally, including older entries. Search for a word or its pinyin, then press Enter to paste the original image or F3 to float it on screen.
-- Skips content that password managers mark as concealed. Stays offline and local to your Mac by default.
 - **Cross-device clipboard sharing (ShunSync v1).** Optionally enable in **Settings › Clipboard** to sync text, images, files, and folders end-to-end encrypted with other MacShun and WinShun computers on your LAN or virtual LAN (such as Tailscale), with no account or cloud server. Supports LAN auto-discovery, 6-digit pairing, and group invite codes; files sync as manifests with a lightweight corner toast offering one-click **Receive & Copy** or **Save to Downloads** streaming transfer, and concealed password entries are never synced. Pause or resume sharing anytime from the menu bar.
 - Choose **Pause Clipboard Recording** from the menu bar to pause new entries. Existing history stays available for search and paste. After resuming, recording starts with the next copy.
 
@@ -334,7 +330,7 @@ When you open Settings, Software Update, or File Search, the window opens on the
 - **Pin project folders.** Right-click a folder result and choose **Pin to Project Folders**. Press Ctrl twice to see your pins in the empty search panel. Click a folder or press Enter to search inside it, and press Esc to return to the list. Select a folder and click **Unpin** to remove its shortcut.
 - **Jump to a folder in Open and Save dialogs.** With a native file dialog active, press **Ctrl twice**, then **Enter** to go to the current Finder folder. The empty search field lists the current Finder folder, pinned project folders and recently visited dialog folders in that order. You can also type to find a file or folder and press **Enter** to go to its location. The Save dialog keeps the name you entered.
 - **Paste a path**: relative paths like `art/gpt/style_reference.png`, paths written with Finder's localized folder names, `~/Desktop/…` and full paths all work, and so do Windows paths like `D:\Docs\contract.docx` (quoted or not; the drive letter is ignored). If the folders are partly wrong, files with a matching name still show up, ranked by how much of the path matches. A native folder path ending in `/` lists its immediate children, even outside the index. Keep typing to filter that folder. Words can also match a mix of folder and file names: `spring quote` finds `Spring Project/Quote.xlsx`. Exact names come first, with ties favoring the current Finder folder.
-- Searches your home folder, Applications and external drives (scanned in the background, Windows system folders skipped). The file name index stays in memory and the content index stays on your Mac; nothing goes online.
+- Searches your home folder, Applications and external drives (scanned in the background with a local persistent cache for fast reconnects and FSEvents catch-up; Windows system folders skipped). File name and content indexes stay on your Mac; nothing goes online.
 
 <p align="center">
   <picture>
