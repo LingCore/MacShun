@@ -35,7 +35,7 @@ private final class CaptureToolbarCard: NSView {
 /// 截图的两组工具各有一张卡片，宽度不足时在各自卡片内换行。
 @MainActor
 final class CaptureToolbar: NSView {
-    enum Action { case select, anchors, tool(CaptureMark.Kind), style, lineEnds, arrowHead, ocr, redact, undo, redo, scroll, pin, save, cancel, copy }
+    enum Action { case select, anchors, tool(CaptureMark.Kind), eraser, clearAllMarks, roundCorners, resetRoundCorners, cursor, style, lineEnds, arrowHead, ocr, redact, undo, redo, scroll, pin, save, cancel, copy }
 
     private let document: Bool
     private let cards = [CaptureToolbarCard(), CaptureToolbarCard()]
@@ -55,6 +55,7 @@ final class CaptureToolbar: NSView {
     private var lineStyle: AnnotationLineStyle?
     private var lineMode: AnnotationLineMode?
     private var allowsPolyline = false
+    private var hasCursor = false
     var perform: ((Action) -> Void)?
     var changeStyle: ((AnnotationStyle) -> Void)?
     var changeLineStyle: ((AnnotationLineStyle) -> Void)?
@@ -97,9 +98,19 @@ final class CaptureToolbar: NSView {
         func toolButton(_ kind: CaptureMark.Kind) -> CaptureToolButton {
             button(.tool(kind), kind.title, kind.symbol, keys: kind.shortcutHint)
         }
+        let eraserButton = button(.eraser, L("橡皮擦"), "eraser", keys: "X")
+        eraserButton.onRightClick = { [weak self, weak eraserButton] in
+            guard let self, let eraserButton else { return }
+            let menu = NSMenu()
+            let item = NSMenuItem(title: L("清除全部标注"), action: #selector(self.clearAllMarksClicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+            menu.addItem(item)
+            menu.popUp(positioning: nil, at: CGPoint(x: eraserButton.frame.minX, y: eraserButton.frame.maxY + 4), in: self)
+        }
         let primaryOrder: [CaptureMark.Kind] = [.rectangle, .arrow, .pen, .mosaic, .text, .number]
         let tools = document
-            ? CaptureMark.Kind.allCases.map(toolButton)
+            ? CaptureMark.Kind.allCases.map(toolButton) + [eraserButton]
             : primaryOrder.map(toolButton)
         groups.append(document ? [select] + tools : tools)
         if document { groups.append(styleButtons) }
@@ -113,9 +124,14 @@ final class CaptureToolbar: NSView {
             groups.append([button(.cancel, L("取消（Esc）"), "xmark"),
                            button(.copy, L("复制图片（Enter）"), "checkmark")])
             secondaryStart = groups.count
-            groups.append(secondaryTools.map(toolButton) + styleButtons)
+            groups.append(secondaryTools.map(toolButton) + [eraserButton] + styleButtons)
+            let roundButton = button(.roundCorners, L("圆角截图"), "square.dashed")
+            roundButton.onRightClick = { [weak self] in self?.perform?(.resetRoundCorners) }
+            let cursorButton = button(.cursor, L("包含鼠标指针"), "cursorarrow.motionlines", keys: "M")
             groups.append([button(.ocr, L("识别选区文字"), "doc.text.viewfinder", keys: "⇧C"),
                            button(.redact, L("辅助打码"), "text.viewfinder"),
+                           roundButton,
+                           cursorButton,
                            button(.scroll, L("长截图（⌘L）"), "arrow.up.and.down.text.horizontal")])
         }
         for _ in groups.dropFirst() {
@@ -153,6 +169,7 @@ final class CaptureToolbar: NSView {
     private func shows(_ button: CaptureToolButton) -> Bool {
         if button === styleButton { return style != nil }
         if button === endsButton || button === headButton { return lineStyle != nil && !styleOnly }
+        if case .cursor = button.command { return hasCursor && !styleOnly }
         return !styleOnly
     }
 
@@ -252,16 +269,19 @@ final class CaptureToolbar: NSView {
     }
 
     func update(tool: CaptureMark.Kind?, canUndo: Bool, canRedo: Bool, canScroll: Bool, hasMarks: Bool,
+                isErasing: Bool = false, cornerRadius: CGFloat = 0, showsCursor: Bool = false, hasCursor: Bool = false,
                 redactionStatus: String? = nil, hasPolygon: Bool = false,
                 anchorStatus: String? = nil, pathStatus: String? = nil, canRemoveAnchor: Bool = false,
                 style: AnnotationStyle? = nil, lineStyle: AnnotationLineStyle? = nil,
                 lineMode: AnnotationLineMode? = nil, allowsPolyline: Bool = false, styleOnly: Bool = false) {
-        let status = anchorStatus ?? pathStatus ?? redactionStatus
-        let styleVisibilityChanged = (self.style == nil) != (style == nil) || (self.lineStyle == nil) != (lineStyle == nil)
+        let eraserStatus = isErasing ? L("点击或拖动擦除标注 · 右键按钮可清除全部 · Esc 退出") : nil
+        let status = anchorStatus ?? pathStatus ?? redactionStatus ?? eraserStatus
+        let styleVisibilityChanged = (self.style == nil) != (style == nil) || (self.lineStyle == nil) != (lineStyle == nil) || self.hasCursor != hasCursor
         self.style = style
         self.lineStyle = lineStyle
         self.lineMode = lineMode
         self.allowsPolyline = allowsPolyline
+        self.hasCursor = hasCursor
         if self.status != status || self.styleOnly != styleOnly || styleVisibilityChanged {
             self.status = status
             self.styleOnly = styleOnly
@@ -285,11 +305,36 @@ final class CaptureToolbar: NSView {
             let shouldHide = !shows(button)
             if button.isHidden != shouldHide { button.isHidden = shouldHide }
             switch button.command {
-            case .select: button.select(tool == nil && redactionStatus == nil)
+            case .select: button.select(tool == nil && !isErasing && redactionStatus == nil)
             case .anchors:
                 let enabled = !hasMarks && anchorStatus == nil && pathStatus == nil
                 if button.isEnabled != enabled { button.isEnabled = enabled }
-            case .tool(let kind): button.select(tool == kind)
+            case .tool(let kind): button.select(!isErasing && tool == kind)
+            case .eraser:
+                button.select(isErasing)
+                let enabled = hasMarks || isErasing
+                if button.isEnabled != enabled { button.isEnabled = enabled }
+            case .roundCorners:
+                let enabled = !hasPolygon && anchorStatus == nil
+                if button.isEnabled != enabled { button.isEnabled = enabled }
+                button.select(enabled && cornerRadius > 0)
+                let tip = cornerRadius > 0
+                    ? L("圆角 %ld px · 点击切换 · 右键关闭", Int(cornerRadius.rounded()))
+                    : L("圆角截图 · 点击切换 6 / 12 / 20 px")
+                if button.toolTip != tip {
+                    button.toolTip = tip
+                    button.setAccessibilityValue(cornerRadius > 0 ? "\(Int(cornerRadius.rounded())) px" : L("关闭"))
+                }
+            case .cursor:
+                let enabled = hasCursor && anchorStatus == nil
+                if button.isEnabled != enabled { button.isEnabled = enabled }
+                button.select(enabled && showsCursor)
+                let tip = showsCursor ? L("包含鼠标指针：开  M") : L("包含鼠标指针：关  M")
+                if button.toolTip != tip {
+                    button.toolTip = tip
+                    button.setAccessibilityValue(showsCursor ? L("开") : L("关"))
+                }
+            case .clearAllMarks, .resetRoundCorners: break
             case .redact:
                 button.select(redactionStatus != nil)
                 let tip = redactionStatus == nil ? L("辅助打码") : L("退出辅助打码")
@@ -340,6 +385,10 @@ final class CaptureToolbar: NSView {
         default: perform?(sender.command); return
         }
         menu.popUp(positioning: nil, at: CGPoint(x: sender.frame.minX, y: sender.frame.maxY + 4), in: self)
+    }
+
+    @objc private func clearAllMarksClicked(_ sender: NSMenuItem) {
+        perform?(.clearAllMarks)
     }
 
     func makeLineEndsMenu() -> NSMenu {
@@ -614,6 +663,7 @@ private final class CaptureToolButton: CaptureHoverButton {
     let command: CaptureToolbar.Action
     private let primary: Bool
     private var glyph: String?
+    var onRightClick: (() -> Void)?
     var stylePreview: AnnotationStyle? {
         didSet { if oldValue != stylePreview { needsDisplay = true } }
     }
@@ -622,7 +672,7 @@ private final class CaptureToolButton: CaptureHoverButton {
         if case .copy = action { primary = true } else { primary = false }
         super.init(frame: .zero)
         switch action {
-        case .select, .tool, .redact: setButtonType(.pushOnPushOff)
+        case .select, .tool, .redact, .eraser, .roundCorners, .cursor: setButtonType(.pushOnPushOff)
         default: setButtonType(.momentaryPushIn)
         }
         isBordered = false
@@ -631,6 +681,15 @@ private final class CaptureToolButton: CaptureHoverButton {
         toolTip = name
         setAccessibilityLabel(name)
         focusRingType = .exterior
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        if let onRightClick {
+            onRightClick()
+            return
+        }
+        super.rightMouseDown(with: event)
     }
 
     @available(*, unavailable)

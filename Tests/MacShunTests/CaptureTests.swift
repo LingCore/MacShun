@@ -160,7 +160,7 @@ struct CaptureTests {
             let toolbar = try #require(canvas.subviews.compactMap { $0 as? CaptureToolbar }.first)
             toolbar.layoutSubtreeIfNeeded()
             let buttons = toolbar.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
-            #expect(buttons.count == CaptureMark.Kind.allCases.count + 11 && canvas.bounds.contains(toolbar.frame))
+            #expect(buttons.count == CaptureMark.Kind.allCases.count + 13 && canvas.bounds.contains(toolbar.frame))
             #expect(buttons.contains { $0.accessibilityLabel() == CaptureMark.Kind.ellipse.title })
             for button in buttons { #expect(button.frame.width >= 26 && button.accessibilityLabel() != nil) }
             let redact = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.cover.title })

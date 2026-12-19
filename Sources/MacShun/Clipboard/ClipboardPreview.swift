@@ -149,7 +149,9 @@ struct ClipboardPreview: View {
                     colorContent(color)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        excerpt(item.text ?? "")
+                        excerpt(item.text ?? "", copyFullAction: {
+                            model.onCopyRawText(item.text ?? "")
+                        })
                         if item.hasFormattedExtras {
                             Text(model.pastePlainByDefault
                                  ? L("带格式，Shift+Enter 保留格式粘贴")
@@ -302,6 +304,14 @@ struct ClipboardPreview: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
+                    if state.fileSnippet != nil {
+                        Button(L("复制全部内容")) {
+                            copyFullFileText()
+                        }
+                        .font(.caption)
+                        .buttonStyle(.chip())
+                        .help(L("读取并复制该文本文件的全部内容"))
+                    }
                     if item.isImageFilesOnly {
                         Button { model.onOpenLightbox(item) } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -359,16 +369,39 @@ struct ClipboardPreview: View {
     }
 
     @ViewBuilder
-    private func excerpt(_ text: String) -> some View {
+    private func excerpt(_ text: String, copyFullAction: (() -> Void)? = nil) -> some View {
         let end = text.index(text.startIndex, offsetBy: 12_000, limitedBy: text.endIndex) ?? text.endIndex
         VStack(alignment: .leading, spacing: 4) {
             ClipboardPreviewText(text: String(text[..<end])) { selection in
                 model.selectPreviewText(selection, for: item.id)
             }
             if end < text.endIndex {
-                Text(L("预览仅显示开头，仍可粘贴完整内容"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(L("预览仅显示开头，仍可粘贴完整内容"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let copyFullAction {
+                        Button(L("复制全部内容"), action: copyFullAction)
+                            .font(.caption)
+                            .buttonStyle(.chip())
+                    }
+                }
+            }
+        }
+    }
+
+    private func copyFullFileText() {
+        let targetItem = item
+        Task {
+            let full = await Task.detached(priority: .userInitiated) {
+                ClipboardHoverPayload.readFullTextFile(for: targetItem)
+            }.value
+            if let full {
+                model.onCopyRawText(full)
+            } else {
+                model.showFeedback(L("文件过大或无法读取内容"))
             }
         }
     }

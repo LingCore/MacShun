@@ -117,6 +117,12 @@ private final class LightboxModel: ObservableObject {
         zoom = 1
         offset = .zero
         isAnimated = url.pathExtension.lowercased() == "gif"
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              ClipboardImage.withinPixelLimit(source) else {
+            image = nil
+            naturalSize = CGSize(width: 400, height: 300)
+            return
+        }
         if let loaded = NSImage(contentsOf: url) {
             image = loaded
             let rep = loaded.representations.first

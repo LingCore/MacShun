@@ -14,6 +14,9 @@ final class ClipboardController {
     ]
     private static let panelWidthKey = "clipboard.panelListWidth"
     private static let panelHeightKey = "clipboard.panelHeight"
+    private static let panelPosXFracKey = "clipboard.panelPosXFrac"
+    private static let panelPosYFracKey = "clipboard.panelPosYFrac"
+    private static let rememberPosPromptCountKey = "clipboard.rememberPosPromptCount"
 
     let store: ClipboardStore
     let sync: ClipboardSyncService
@@ -26,7 +29,12 @@ final class ClipboardController {
     private var panelLoaded = false
     private var keyMonitor: Any?
     private var resizeObserver: NSObjectProtocol?
+    private var moveObserver: NSObjectProtocol?
     private var activeAppObserver: NSObjectProtocol?
+    private var isProgrammaticMove = false
+    private var isRestoringBackup = false
+    private var pendingDraggedFractionalOrigin: CGPoint?
+    private var offeredRememberThisSession = false
     private var lastExternalPID: pid_t?
     private var pasteTarget: ClipboardPasteTarget?
     private var pendingPaste: UUID?
@@ -71,6 +79,7 @@ final class ClipboardController {
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        if let moveObserver { NotificationCenter.default.removeObserver(moveObserver) }
         if let activeAppObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeAppObserver) }
         fileAction?.cancel()
     }
@@ -88,6 +97,7 @@ final class ClipboardController {
     /// 按配置开始或停止记录与跨设备共享。
     func applyConfig() {
         let cfg = configStore.config.clipboard
+        store.setKeepDuplicates(cfg.keepDuplicates)
         store.setImageRecognition(enabled: cfg.enabled && cfg.recordImages)
         if modelLoaded {
             syncModelPreferences(from: cfg)
@@ -104,10 +114,47 @@ final class ClipboardController {
         }
     }
 
+    /// 暂停剪贴板监听、跨设备同步与后台存储任务，刷盘后再执行备份还原，防止并发写盘或图像缓存残留。
+    func restoreBackup(from zipURL: URL) async throws -> ClipboardBackup.Summary {
+        guard !isRestoringBackup else {
+            throw ClipboardBackup.BackupError.ioFailed(L("正在还原备份，请稍候"))
+        }
+        isRestoringBackup = true
+        let cfg = configStore.config.clipboard
+        let wasRunning = cfg.enabled && !isRecordingPaused
+        watcher.stop()
+        var disabledSync = cfg.sync
+        disabledSync.enabled = false
+        sync.apply(config: disabledSync)
+        hide()
+        store.setBackgroundWorkSuspended(true)
+        store.saveNow()
+        let dir = store.directory
+        defer {
+            store.setBackgroundWorkSuspended(false)
+            isRestoringBackup = false
+            if configStore.config.clipboard.enabled {
+                sync.apply(config: configStore.config.clipboard.sync)
+            }
+            if wasRunning { updateRecording() }
+        }
+        let summary = try await Task.detached(priority: .userInitiated) {
+            try ClipboardBackup.restoreBackup(from: zipURL, to: dir)
+        }.value
+        store.reloadFromDisk()
+        if modelLoaded {
+            model.thumbnails.removeAll()
+            model.previews.removeAll()
+        }
+        return summary
+    }
+
     private func syncModelPreferences(from cfg: ClipboardConfig, on target: ClipboardPanelModel? = nil) {
         let m = target ?? model
         m.pastePlainByDefault = cfg.pastePlainByDefault
-        m.clickToPaste = cfg.clickToPaste
+        m.clickAction = cfg.clickAction
+        m.showsRowButtons = cfg.rowButtons
+        m.pinnedFirst = cfg.pinnedFirst
         m.keepPlaceOnPaste = cfg.keepPlaceOnPaste
         m.keepDuplicates = cfg.keepDuplicates
         m.batchSeparator = cfg.batchSeparator
@@ -329,6 +376,7 @@ final class ClipboardController {
         }
         guard let url = imageURL,
               let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              ClipboardImage.withinPixelLimit(source),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             NSSound.beep()
             return
@@ -533,7 +581,7 @@ final class ClipboardController {
 
     private func handleRemoteEvent(_ event: RemoteClipboardEvent) {
         let cfg = configStore.config.clipboard
-        guard cfg.enabled else { return }
+        guard cfg.enabled, !isRestoringBackup else { return }
         switch event {
         case .text(let text, let fingerprint, let deviceID, let deviceName, let platform, let shouldWrite):
             let capture = ClipboardCapture(
@@ -684,8 +732,10 @@ final class ClipboardController {
         model.showsQuickPasteNumbers = NSEvent.modifierFlags.contains(.option)
         self.host = host
         previewOffset = nil
+        pendingDraggedFractionalOrigin = nil
+        offeredRememberThisSession = false
         panel.allowKey = true
-        panel.setFrame(placement.frame, display: false)
+        setPanelFrameProgrammatically(placement.frame, display: false)
         FrontAppTracker.shared.clipboardPanelActive.set(true)
         panel.makeKeyAndOrderFront(nil)
         if model.isPreviewOpen {
@@ -716,6 +766,8 @@ final class ClipboardController {
         if modelLoaded {
             lastPreviewWasOpen = model.isPreviewOpen
             model.rememberCurrentTab()
+            model.cancelPendingClick()
+            model.canRememberMovedPosition = false
             model.isWindowPinned = false
             model.hoveredID = nil
             hoverPreview.cancel()
@@ -826,6 +878,17 @@ final class ClipboardController {
 
     private func copy(_ item: ClipboardItem) {
         prepareWrite(item) { [weak self] in self?.model.showFeedback(L("已复制")) }
+    }
+
+    private func copyAndMaybeClose(_ item: ClipboardItem) {
+        prepareWrite(item) { [weak self] in
+            guard let self else { return }
+            if self.modelLoaded && self.model.isWindowPinned {
+                self.model.showFeedback(L("已复制"))
+            } else {
+                self.hide()
+            }
+        }
     }
 
     private func copyRawText(_ text: String) {
@@ -985,6 +1048,7 @@ final class ClipboardController {
         model.onPasteBatch = { [weak self] items in self?.pasteBatch(items) }
         model.onPasteFilesBatch = { [weak self] items in self?.pasteFilesBatch(items) }
         model.onCopy = { [weak self] item in self?.copy(item) }
+        model.onCopyAndClose = { [weak self] item in self?.copyAndMaybeClose(item) }
         model.onCopyRawText = { [weak self] text in self?.copyRawText(text) }
         model.onSaveToDownloads = { [weak self] item in self?.saveToDownloads(item) }
         model.onSaveFiles = { [weak self] items, merged in self?.saveAsFiles(items, merged: merged) }
@@ -997,6 +1061,18 @@ final class ClipboardController {
             if pinned {
                 self.hoverPreview.cancel()
             }
+        }
+        model.onPinnedFirstChanged = { [weak self] value in
+            self?.configStore.config.clipboard.pinnedFirst = value
+        }
+        model.onRememberMovedPosition = { [weak self] in
+            self?.commitRememberedPosition()
+        }
+        model.recordHoverMotion = { [weak self] screenPoint in
+            self?.hoverPreview.recordHoverMotion(at: screenPoint)
+        }
+        model.shouldHoldHover = { [weak self] screenPoint in
+            self?.hoverPreview.shouldHoldHover(at: screenPoint) ?? false
         }
         model.onBatchSeparatorChanged = { [weak self] sep in
             self?.configStore.config.clipboard.batchSeparator = sep
@@ -1110,6 +1186,16 @@ final class ClipboardController {
             MainActor.assumeIsolated {
                 guard let self, let panel, panel.isVisible else { return }
                 self.persistPanelSize(panel.frame.size)
+            }
+        }
+        moveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self, weak panel] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel, panel.isVisible else { return }
+                self.handlePanelMoved(panel)
             }
         }
         activeAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -1236,7 +1322,8 @@ final class ClipboardController {
                 if !event.isARepeat { self.model.undoDelete() }
                 return nil
             }
-            if key == KeyCode.a, mods == .command, self.model.query.isEmpty {
+            if key == KeyCode.a, mods == .command, self.model.query.isEmpty,
+               !(self.panel.firstResponder is ClipboardPreviewTextView) {
                 if !event.isARepeat { self.model.selectAllVisible() }
                 return nil
             }
@@ -1309,7 +1396,8 @@ final class ClipboardController {
     }
 
     private func updateHoverPreview(_ id: UUID?) {
-        guard panelLoaded, panel.isVisible, !model.isPreviewOpen, !model.isModalInputActive else {
+        guard configStore.config.clipboard.hoverPreview,
+              panelLoaded, panel.isVisible, !model.isPreviewOpen, !model.isModalInputActive else {
             hoverPreview.cancel()
             return
         }
@@ -1356,28 +1444,96 @@ final class ClipboardController {
             frame.size.width = min(baseWidth, area.width)
             frame = WindowPlacement.fittedFrame(frame, in: area, centered: false)
         }
-        panel.setFrame(frame, display: true)
+        setPanelFrameProgrammatically(frame, display: true)
     }
 
-    /// 优先贴着本程序的搜索框或正在输入的文字光标，其次跟随鼠标。
+    private func setPanelFrameProgrammatically(_ frame: CGRect, display: Bool) {
+        isProgrammaticMove = true
+        panel.setFrame(frame, display: display)
+        isProgrammaticMove = false
+    }
+
+    private func savedFractionalOrigin() -> CGPoint? {
+        guard !SelfTest.isRequested else { return nil }
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: Self.panelPosXFracKey) != nil,
+              defaults.object(forKey: Self.panelPosYFracKey) != nil else { return nil }
+        let fx = min(max(defaults.double(forKey: Self.panelPosXFracKey), 0), 1)
+        let fy = min(max(defaults.double(forKey: Self.panelPosYFracKey), 0), 1)
+        return CGPoint(x: fx, y: fy)
+    }
+
+    private func persistFractionalOrigin(_ frac: CGPoint) {
+        guard !SelfTest.isRequested else { return }
+        UserDefaults.standard.set(Double(min(max(frac.x, 0), 1)), forKey: Self.panelPosXFracKey)
+        UserDefaults.standard.set(Double(min(max(frac.y, 0), 1)), forKey: Self.panelPosYFracKey)
+    }
+
+    private func handlePanelMoved(_ panel: ClipboardPanel) {
+        guard !isProgrammaticMove, !SelfTest.isRequested, host == nil, let screen = panel.screen else { return }
+        let area = screen.visibleFrame.insetBy(dx: ClipboardPanelPlacement.screenInset, dy: ClipboardPanelPlacement.screenInset)
+        let spanX = max(1, area.width - panel.frame.width)
+        let spanY = max(1, area.height - panel.frame.height)
+        let frac = CGPoint(
+            x: min(max((panel.frame.minX - area.minX) / spanX, 0), 1),
+            y: min(max((panel.frame.minY - area.minY) / spanY, 0), 1)
+        )
+        pendingDraggedFractionalOrigin = frac
+        if configStore.config.clipboard.openAt == .last {
+            persistFractionalOrigin(frac)
+            return
+        }
+        if !offeredRememberThisSession {
+            let defaults = UserDefaults.standard
+            let shown = defaults.integer(forKey: Self.rememberPosPromptCountKey)
+            if shown < 3 {
+                offeredRememberThisSession = true
+                defaults.set(shown + 1, forKey: Self.rememberPosPromptCountKey)
+                model.canRememberMovedPosition = true
+            }
+        }
+    }
+
+    private func commitRememberedPosition() {
+        model.canRememberMovedPosition = false
+        if let frac = pendingDraggedFractionalOrigin {
+            persistFractionalOrigin(frac)
+        }
+        configStore.config.clipboard.openAt = .last
+        model.showFeedback(L("已记住面板位置，下次打开将恢复此处"))
+    }
+
+    /// 按设置决定面板打开位置：贴着本程序搜索框、上次记住位置、光标旁或鼠标旁。
     private func placement(at pointer: CGPoint, beside given: NSRect?, pasteTarget: ClipboardPasteTarget?) -> ClipboardPanelPlacement {
         let size = savedPanelSize()
+        let cfg = configStore.config.clipboard
         if let given, let hostScreen = WindowPlacement.screen(containing: CGPoint(x: given.midX, y: given.midY)) {
-            return .init(anchor: given, gap: 4, visibleFrame: hostScreen.visibleFrame, panelSize: size)
-        }
-        let caret: NSRect?
-        if let element = pasteTarget?.focusedTextElement {
-            caret = CaretLocator.caretRect(in: element)
-        } else {
-            caret = CaretLocator.caretRect()
-        }
-        if let caret,
-           let screen = WindowPlacement.screen(containing: CGPoint(x: caret.minX, y: caret.midY)),
-           caret.height <= screen.visibleFrame.height / 4 {
-            return .init(anchor: caret, gap: 12, visibleFrame: screen.visibleFrame, panelSize: size)
+            return .init(anchor: given, gap: 4, visibleFrame: hostScreen.visibleFrame, panelSize: size, flipAbove: true)
         }
         let visible = WindowPlacement.pointerScreen(at: pointer)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        return .init(anchor: NSRect(origin: pointer, size: .zero), gap: 4, visibleFrame: visible, panelSize: size)
+        if cfg.openAt == .last, let frac = savedFractionalOrigin() {
+            let area = visible.insetBy(dx: ClipboardPanelPlacement.screenInset, dy: ClipboardPanelPlacement.screenInset)
+            let width = min(size.width, area.width)
+            let height = min(size.height, area.height)
+            let x = area.minX + frac.x * max(0, area.width - width)
+            let y = area.minY + frac.y * max(0, area.height - height)
+            let fitted = WindowPlacement.fittedFrame(CGRect(x: x, y: y, width: width, height: height), in: area, centered: false)
+            return ClipboardPanelPlacement(frame: fitted, opensAbove: false)
+        }
+        if cfg.openAt == .caret {
+            let caret: NSRect?
+            if let element = pasteTarget?.focusedTextElement {
+                caret = CaretLocator.caretRect(in: element)
+            } else {
+                caret = CaretLocator.caretRect()
+            }
+            if let caret,
+               let screen = WindowPlacement.screen(containing: CGPoint(x: caret.minX, y: caret.midY)),
+               caret.height <= screen.visibleFrame.height / 4 {
+                return .init(anchor: caret, gap: 12, visibleFrame: screen.visibleFrame, panelSize: size, flipAbove: cfg.flipAbove)
+            }
+        }
+        return .init(anchor: NSRect(origin: pointer, size: .zero), gap: 4, visibleFrame: visible, panelSize: size, flipAbove: cfg.flipAbove)
     }
 }
 

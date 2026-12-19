@@ -44,6 +44,12 @@ private final class CapturePanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         onInputEvent?(event)
         switch event.type {
+        case .keyDown where event.keyCode == KeyCode.space && !canvas.isEditingText && !canvas.isEditingSize && canvas.isDragging:
+            canvas.setSpaceHeld(true)
+            return
+        case .keyUp where event.keyCode == KeyCode.space:
+            canvas.setSpaceHeld(false)
+            if canvas.isDragging { return }
         case .keyDown where event.keyCode == KeyCode.tab && !canvas.isEditingText && !canvas.isEditingSize:
             if canvas.handleKey(event) { return }
         case .keyUp: canvas.releaseDirectionKey(event)
@@ -57,6 +63,7 @@ private final class CapturePanel: NSPanel {
     }
 
     override func resignKey() {
+        canvas.setSpaceHeld(false)
         canvas.stopDirectionRepeat()
         onResignKey?()
         super.resignKey()
@@ -179,6 +186,7 @@ final class ScreenCaptureController: NSObject {
     private var axAnswers = 0
     private var axFailures = 0
     private let defaultSaveDirectory: @MainActor () -> URL?
+    private let captureConfig: @MainActor () -> CaptureConfig
 
     init(clipboard: CaptureClipboard = .general,
          makeScrollSource: @escaping ScrollCaptureSource.Factory = ScrollCaptureSource.stream,
@@ -188,7 +196,8 @@ final class ScreenCaptureController: NSObject {
          colorDefaults: UserDefaults = .standard,
          detectVisualRegions: @escaping @Sendable (CaptureImage, CGRect) -> [CGRect] = { CaptureVisualRegions.detect(in: $0, windowLocalRect: $1) },
          releaseMenuInput: @escaping @MainActor () async -> Bool = { false },
-         defaultSaveDirectory: @escaping @MainActor () -> URL? = { nil }) {
+         defaultSaveDirectory: @escaping @MainActor () -> URL? = { nil },
+         captureConfig: @escaping @MainActor () -> CaptureConfig = { CaptureConfig() }) {
         self.captureClipboard = clipboard
         self.freeze = freeze ?? {
             let excluded = Self.excludedSurfaceWindowIDs()
@@ -200,6 +209,7 @@ final class ScreenCaptureController: NSObject {
         self.detectVisualRegions = detectVisualRegions
         self.releaseMenuInput = releaseMenuInput
         self.defaultSaveDirectory = defaultSaveDirectory
+        self.captureConfig = captureConfig
         colorFormat = colorDefaults.string(forKey: Self.colorFormatKey).flatMap(CaptureColorFormat.init(rawValue:)) ?? .hex
         windowsOnly = colorDefaults.bool(forKey: Self.windowsOnlyKey)
         let savedPresets = colorDefaults.string(forKey: Self.sizePresetsKey)
@@ -291,6 +301,9 @@ final class ScreenCaptureController: NSObject {
                                    keyboardCursorScale: keyboardCursorScale)
         let panel = CapturePanel(frame: screen.frame, displayID: screen.displayID, axFrame: screen.axFrame, canvas: canvas)
         liveSnapshots[screen.displayID] = (screen.photo, screen.windowTargets)
+        let cfg = captureConfig()
+        canvas.setHoverAnimationEnabled(cfg.hoverAnimation)
+        canvas.setCapturedCursor(screen.capturedCursor, initiallyShown: cfg.includeCursor)
         canvas.setColorFormat(colorFormat)
         canvas.setWindowsOnly(windowsOnly, announce: false)
         canvas.setSizePresets(sizePresets)
@@ -386,7 +399,15 @@ final class ScreenCaptureController: NSObject {
             hidePanels()
             panels.removeAll()
             let token = session
-            let capture = ScrollingCapture(region: region, clipboard: captureClipboard) { [weak self] in
+            let cfg = captureConfig()
+            let capture = ScrollingCapture(
+                region: region,
+                clipboard: captureClipboard,
+                filenameTemplate: cfg.filenameTemplate,
+                sourceAppName: previousApp?.localizedName,
+                defaultSaveDirectory: defaultSaveDirectory(),
+                shutterSound: cfg.shutterSound
+            ) { [weak self] in
                 if self?.session == token { self?.cancel() }
             }
             capture.onExport = { [weak self] in self?.rememberRegion(remembered) }
@@ -549,7 +570,8 @@ final class ScreenCaptureController: NSObject {
                 selection: chosen.snapshot.selection,
                 polygon: chosen.snapshot.polygon,
                 marks: chosen.snapshot.marks,
-                noticeText: L("历史截图 %ld/%ld · , / . 翻看", nextIndex + 1, matching.count)
+                noticeText: L("历史截图 %ld/%ld · , / . 翻看", nextIndex + 1, matching.count),
+                isLive: false
             )
             chosen.panel.makeKeyAndOrderFront(nil)
             chosen.panel.makeFirstResponder(chosen.panel.canvas)
@@ -570,7 +592,8 @@ final class ScreenCaptureController: NSObject {
                 selection: nil,
                 polygon: nil,
                 marks: [],
-                noticeText: showNotice ? L("已回到当前画面") : nil
+                noticeText: showNotice ? L("已回到当前画面") : nil,
+                isLive: true
             )
         }
     }
@@ -643,6 +666,7 @@ final class ScreenCaptureController: NSObject {
         keyboardPointerCanvas = nil
         for panel in panels {
             panel.canvas.stopDirectionRepeat()
+            panel.canvas.stopHoverAnimation()
             panel.orderOut(nil)
         }
     }
@@ -689,7 +713,9 @@ final class ScreenCaptureController: NSObject {
 
     private func output(_ canvas: CaptureCanvas) -> CGImage? {
         guard let selection = canvas.selection else { return nil }
-        let image = canvas.photo.render(selection, marks: canvas.marks, polygon: canvas.polygon)
+        let cursor = canvas.effectiveCapturedCursor
+        let image = canvas.photo.render(selection, marks: canvas.marks, polygon: canvas.polygon,
+                                        cornerRadius: canvas.cornerRadius, cursor: cursor)
         if image == nil { toast(L("无法生成图片，请重新选择区域。")) }
         return image
     }
@@ -702,11 +728,13 @@ final class ScreenCaptureController: NSObject {
         guard let image = output(canvas), session != nil else { return }
         let remembered = regionMemory(canvas)
         let snapshot = historySnapshot(canvas)
+        let playsShutter = captureConfig().shutterSound
         hidePanels()
         panels.removeAll()
         cancel()
         guard let data = png(image) else { toast(L("无法生成图片，请重新选择区域。")); return }
         if captureClipboard.copy(data) {
+            if playsShutter { FeedbackSound.shared.playShutter() }
             rememberRegion(remembered)
             rememberCaptureHistory(snapshot)
         } else {
@@ -844,18 +872,25 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func save(_ canvas: CaptureCanvas, forcePrompt: Bool = false) {
-        guard savePanel == nil, let token = session, let image = output(canvas) else { return }
-        let date = DateFormatter()
-        date.locale = Locale(identifier: "en_US_POSIX")
-        date.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let baseName = L("截图 %@", date.string(from: Date()))
+        guard !isSaving, savePanel == nil, let token = session, let image = output(canvas) else { return }
+        let cfg = captureConfig()
+        let baseName = CaptureFileNameTemplate.formatStem(
+            cfg.filenameTemplate,
+            pixelSize: CGSize(width: image.width, height: image.height),
+            appName: previousApp?.localizedName
+        )
 
-        if !forcePrompt, let directory = defaultSaveDirectory() {
+        let configuredDir = defaultSaveDirectory()
+        if !forcePrompt, let directory = configuredDir {
             var isDir: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir) {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
             if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue {
                 let targetURL = Self.uniqueSaveURL(in: directory, baseName: baseName)
                 let remembered = regionMemory(canvas)
                 let snapshot = historySnapshot(canvas)
+                let playsShutter = cfg.shutterSound
                 hidePanels()
                 isSaving = true
                 Task {
@@ -873,6 +908,7 @@ final class ScreenCaptureController: NSObject {
                         self.showPanels(focusing: canvas)
                         return
                     }
+                    if playsShutter { FeedbackSound.shared.playShutter() }
                     self.rememberRegion(remembered)
                     self.rememberCaptureHistory(snapshot)
                     self.cancel()
@@ -887,10 +923,17 @@ final class ScreenCaptureController: NSObject {
         savePanel = panel
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
+        if let directory = configuredDir {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue {
+                panel.directoryURL = directory
+            }
+        }
         panel.nameFieldStringValue = "\(baseName).png"
         activatedForSave = true
         NSApp.activate()
         let snapshot = historySnapshot(canvas)
+        let playsShutter = cfg.shutterSound
         panel.begin { [weak self, weak canvas] response in
             guard let self, session == token, let canvas else { return }
             savePanel = nil
@@ -912,6 +955,7 @@ final class ScreenCaptureController: NSObject {
                         self.showPanels(focusing: canvas)
                         return
                     }
+                    if playsShutter { FeedbackSound.shared.playShutter() }
                     self.rememberRegion(remembered)
                     self.rememberCaptureHistory(snapshot)
                     self.cancel()

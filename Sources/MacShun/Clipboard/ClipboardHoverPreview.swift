@@ -9,10 +9,32 @@ final class ClipboardHoverPreview {
     private var pending: Task<Void, Never>?
     private var closeTask: Task<Void, Never>?
     private var panel: HoverPreviewPanel?
+    private var aim = PointerAim()
+    private var lastDismissSample: CGPoint?
+    private var dismissAimDeadline: TimeInterval = 0
     private(set) var isPointerInside = false
     private(set) var selectedText: String?
 
     var isVisible: Bool { panel?.isVisible == true }
+    var panelFrame: CGRect? { panel?.isVisible == true ? panel?.frame : nil }
+
+    /// 在悬停列表内持续采样指针轨迹，确保第一次跨越到相邻行时安全三角已有有效起点（#713）。
+    func recordHoverMotion(at screenPoint: CGPoint) {
+        guard let panel, panel.isVisible else {
+            aim.forget()
+            return
+        }
+        _ = aim.heading(at: screenPoint, target: panel.frame)
+    }
+
+    /// 鼠标从列表斜向移往悬停预览浮窗时返回 true，暂不切换到路过的其他行（#713）。
+    func shouldHoldHover(at screenPoint: CGPoint) -> Bool {
+        guard let panel, panel.isVisible else {
+            aim.forget()
+            return false
+        }
+        return aim.heading(at: screenPoint, target: panel.frame)
+    }
 
     func schedule(owner: NSPanel, content: @escaping () -> ClipboardHoverPayload?) {
         pending?.cancel()
@@ -42,6 +64,7 @@ final class ClipboardHoverPreview {
                 }
                 existing.setFrame(frame, display: true)
                 existing.orderFront(nil)
+                self.aim.forget()
                 return
             }
 
@@ -67,20 +90,32 @@ final class ClipboardHoverPreview {
         }
     }
 
-    /// 鼠标离开行时给短暂缓冲，方便移入浮窗阅读；若未移入浮窗则自动收起。
-    func scheduleDismissIfOutside(owner: NSPanel?) {
+    /// 鼠标离开行时给短暂缓冲，方便移入浮窗阅读；若未移入浮窗或指针停止在外部则自动收起（有界超时，避免空转唤醒）。
+    func scheduleDismissIfOutside(owner: NSPanel?, continuing: Bool = false) {
         pending?.cancel()
         pending = nil
         closeTask?.cancel()
+        let now = ProcessInfo.processInfo.systemUptime
+        if !continuing {
+            lastDismissSample = NSEvent.mouseLocation
+            dismissAimDeadline = now + 0.36
+        }
         closeTask = Task { [weak self, weak owner] in
             try? await Task.sleep(for: .milliseconds(160))
             guard !Task.isCancelled, let self else { return }
             let pointer = NSEvent.mouseLocation
-            if self.isPointerInside, let panel = self.panel, panel.frame.contains(pointer) {
-                return
-            }
-            if let owner, owner.isVisible, owner.frame.contains(pointer), let panel = self.panel, panel.frame.contains(pointer) {
-                return
+            if let panel = self.panel, panel.isVisible {
+                if self.isPointerInside || panel.frame.contains(pointer) {
+                    return
+                }
+                let moved = self.lastDismissSample != pointer
+                self.lastDismissSample = pointer
+                if moved,
+                   ProcessInfo.processInfo.systemUptime < self.dismissAimDeadline,
+                   self.aim.heading(at: pointer, target: panel.frame) {
+                    self.scheduleDismissIfOutside(owner: owner, continuing: true)
+                    return
+                }
             }
             self.cancel()
         }
@@ -91,6 +126,9 @@ final class ClipboardHoverPreview {
         pending = nil
         closeTask?.cancel()
         closeTask = nil
+        aim.forget()
+        lastDismissSample = nil
+        dismissAimDeadline = 0
         isPointerInside = false
         selectedText = nil
         if let panel {
@@ -218,24 +256,37 @@ struct ClipboardHoverPayload {
         }
     }
 
-    /// 读取单个本地纯文本/代码文件开头片段（仅限 256 KB 以内的常见文本后缀）。
+    private static let textFileExtensions: Set<String> = [
+        "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv", "log", "ini", "conf",
+        "swift", "py", "js", "ts", "tsx", "jsx", "c", "cc", "cpp", "h", "hpp", "rs", "go", "java",
+        "kt", "rb", "php", "sh", "zsh", "bash", "sql", "html", "css", "scss", "env", "gitignore",
+    ]
+
+    /// 读取单个本地纯文本/代码文件开头片段（支持 UTF-8 / GBK / UTF-16 等常见编码）。
     static func readTextFileSnippet(for item: ClipboardItem) -> String? {
+        readTextFile(for: item, maxFileBytes: 512 * 1024, maxReadBytes: 4096)
+    }
+
+    /// 读取单个本地纯文本/代码文件的完整内容（受 `ClipboardWatcher.maxTextBytes` 上限约束，#755）。
+    static func readFullTextFile(for item: ClipboardItem) -> String? {
+        readTextFile(for: item, maxFileBytes: ClipboardWatcher.maxTextBytes, maxReadBytes: ClipboardWatcher.maxTextBytes)
+    }
+
+    private static func readTextFile(for item: ClipboardItem, maxFileBytes: Int, maxReadBytes: Int) -> String? {
         guard item.kind == .files, !item.isPendingRemoteFiles,
               let urls = item.fileURLs, urls.count == 1,
               let url = urls.first, !url.hasDirectoryPath else { return nil }
-        let ext = url.pathExtension.lowercased()
-        let allowed: Set<String> = [
-            "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv", "log", "ini", "conf",
-            "swift", "py", "js", "ts", "tsx", "jsx", "c", "cc", "cpp", "h", "hpp", "rs", "go", "java",
-            "kt", "rb", "php", "sh", "zsh", "bash", "sql", "html", "css", "scss", "env", "gitignore",
-        ]
-        guard allowed.contains(ext) else { return nil }
+        guard textFileExtensions.contains(url.pathExtension.lowercased()) else { return nil }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber, size.intValue > 0, size.intValue <= 512 * 1024,
+              let size = attrs[.size] as? NSNumber, size.intValue > 0, size.intValue <= maxFileBytes,
               let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        let head = (try? handle.read(upToCount: 4096)) ?? Data()
-        guard let str = String(data: head, encoding: .utf8), !str.isEmpty else { return nil }
+        let data = (try? handle.read(upToCount: maxReadBytes)) ?? Data()
+        guard !data.isEmpty else { return nil }
+        // 若不是带 BOM 的 UTF-16，含 NUL 字节说明可能是伪装后缀的二进制文件。
+        let hasUTF16BOM = data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))
+        if !hasUTF16BOM, data.prefix(4096).contains(0) { return nil }
+        guard let str = ContentExtractor.decodeText(data, truncated: size.intValue > data.count), !str.isEmpty else { return nil }
         return str
     }
 }

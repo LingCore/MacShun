@@ -72,6 +72,7 @@ private struct RowHeightKey: Hashable {
     let groupTitle: String?
     let isFirstRow: Bool
     let matchedImageLine: String?
+    let previewSnippet: String?
     let widthTenths: Int
     let dynamicTypeSize: DynamicTypeSize
 }
@@ -88,7 +89,9 @@ private struct CellPayload: Equatable {
     let badgeNumber: Int?
     let badgeIsQuickPaste: Bool
     let isBatchSelected: Bool
-    let clickToPaste: Bool
+    let clickAction: ClipboardClickAction
+    let showsRowButtons: Bool
+    let highlightTerms: [String]
     let keepPlaceOnPaste: Bool
     let pastePlainByDefault: Bool
     let inGroupView: Bool
@@ -117,7 +120,9 @@ private struct ClipboardCellContainer: View {
                     badgeNumber: payload.badgeNumber,
                     badgeIsQuickPaste: payload.badgeIsQuickPaste,
                     isBatchSelected: payload.isBatchSelected,
-                    clickToPaste: payload.clickToPaste,
+                    clickAction: payload.clickAction,
+                    showsRowButtons: payload.showsRowButtons,
+                    highlightTerms: payload.highlightTerms,
                     keepPlaceOnPaste: payload.keepPlaceOnPaste,
                     pastePlainByDefault: payload.pastePlainByDefault,
                     inGroupView: payload.inGroupView
@@ -345,7 +350,11 @@ extension ClipboardHistoryList {
         private var selectedItemPinned: Bool?
         private var batchIDs: [UUID] = []
         private var showsQuickPasteNumbers = false
-        private var clickToPaste = false
+        private var clickAction: ClipboardClickAction = .selectOnly
+        private var showsRowButtons = true
+        private var pinnedFirst = true
+        private var promotedPinnedCount = 0
+        private var contentSearchTerms: [String] = []
         private var keepPlaceOnPaste = false
         private var pastePlainByDefault = false
         private var hoveredID: UUID?
@@ -374,6 +383,7 @@ extension ClipboardHistoryList {
         private var pendingSelectionScroll = false
         private var userHasScrolled = false
         private var pendingVisibleCommit = false
+        private var hoverHoldSettleWork: DispatchWorkItem?
 
         private final class CellSlot {
             let view: NSHostingView<ClipboardCellContainer>
@@ -421,6 +431,8 @@ extension ClipboardHistoryList {
         }
 
         func detach() {
+            hoverHoldSettleWork?.cancel()
+            hoverHoldSettleWork = nil
             if let boundsObserver {
                 NotificationCenter.default.removeObserver(boundsObserver)
                 self.boundsObserver = nil
@@ -469,7 +481,11 @@ extension ClipboardHistoryList {
             let previousSelectedPinned = self.selectedItemPinned
             let previousBatchIDs = self.batchIDs
             let previousShowsQuick = self.showsQuickPasteNumbers
-            let previousClickToPaste = self.clickToPaste
+            let previousClickAction = self.clickAction
+            let previousShowsRowButtons = self.showsRowButtons
+            let previousPinnedFirst = self.pinnedFirst
+            let previousPromotedPinnedCount = self.promotedPinnedCount
+            let previousContentSearchTerms = self.contentSearchTerms
             let previousKeepPlace = self.keepPlaceOnPaste
             let previousPastePlain = self.pastePlainByDefault
             let previousDisabled = self.isDisabled
@@ -488,7 +504,11 @@ extension ClipboardHistoryList {
             self.selectedItemPinned = model.selectedItem?.pinned
             self.batchIDs = model.batchIDs
             self.showsQuickPasteNumbers = model.showsQuickPasteNumbers
-            self.clickToPaste = model.clickToPaste
+            self.clickAction = model.clickAction
+            self.showsRowButtons = model.showsRowButtons
+            self.pinnedFirst = model.pinnedFirst
+            self.promotedPinnedCount = model.promotedPinnedCount
+            self.contentSearchTerms = model.contentSearchTerms
             self.keepPlaceOnPaste = model.keepPlaceOnPaste
             self.pastePlainByDefault = model.pastePlainByDefault
             self.hoveredID = model.hoveredID
@@ -499,16 +519,22 @@ extension ClipboardHistoryList {
                 || (previousGroupID != activeGroupID)
                 || (previousSourceApp != sourceApp)
                 || (previousQuery != query)
+                || (previousPinnedFirst != pinnedFirst)
             let resultsChanged = previousResults != model.results
                 || previousFilter != filter
                 || previousGroupID != activeGroupID
                 || previousQuery != query
+                || previousPinnedFirst != pinnedFirst
+                || previousPromotedPinnedCount != promotedPinnedCount
+                || previousContentSearchTerms != contentSearchTerms
             let envChanged = previousEnv != environment
             let selectedItemChanged = previousSelectedID != selectedItemID
                 || (previousSelectedID != nil && previousSelectedPinned != selectedItemPinned)
             let decorationChanged = previousBatchIDs != batchIDs
                 || previousShowsQuick != showsQuickPasteNumbers
-                || previousClickToPaste != clickToPaste
+                || previousClickAction != clickAction
+                || previousShowsRowButtons != showsRowButtons
+                || previousContentSearchTerms != contentSearchTerms
                 || previousKeepPlace != keepPlaceOnPaste
                 || previousPastePlain != pastePlainByDefault
                 || previousDisabled != isDisabled
@@ -590,6 +616,8 @@ extension ClipboardHistoryList {
         }
 
         private func handleScrollWheel() {
+            hoverHoldSettleWork?.cancel()
+            hoverHoldSettleWork = nil
             userHasScrolled = true
             needsEdgeSnap = false
             if model.hoveredID != nil {
@@ -610,6 +638,8 @@ extension ClipboardHistoryList {
 
         private func handleHover(at point: CGPoint?) {
             if point == nil, RunLoop.current.currentMode == .eventTracking { return }
+            hoverHoldSettleWork?.cancel()
+            hoverHoldSettleWork = nil
             guard !isDisabled, let scrollView, scrollView.window?.isVisible == true else {
                 if model.hoveredID != nil { model.hoveredID = nil }
                 return
@@ -623,9 +653,35 @@ extension ClipboardHistoryList {
                 return
             }
             let id = descriptor(atDisplay: displayIndex).item.id
-            if model.hoveredID != id {
-                model.hoveredID = id
+            let screenPoint = NSEvent.mouseLocation
+            if model.hoveredID == id {
+                model.recordHoverMotion(screenPoint)
+                return
             }
+            if model.hoveredID != nil, model.shouldHoldHover(screenPoint) {
+                // 若指针停在路过的行上未继续移入浮窗，短暂稳定后切换到当前所在行。
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.isDisabled,
+                              let scrollView = self.scrollView,
+                              let documentView = self.documentView,
+                              let window = scrollView.window, window.isVisible else { return }
+                        let loc = NSEvent.mouseLocation
+                        let winPoint = window.convertPoint(fromScreen: loc)
+                        let docPoint = documentView.convert(winPoint, from: nil)
+                        guard documentView.visibleRect.contains(docPoint),
+                              let idx = self.displayIndex(containingY: docPoint.y) else { return }
+                        let settledID = self.descriptor(atDisplay: idx).item.id
+                        if self.model.hoveredID != settledID {
+                            self.model.hoveredID = settledID
+                        }
+                    }
+                }
+                hoverHoldSettleWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+                return
+            }
+            model.hoveredID = id
         }
 
         private func handleHoverStateChanged(_ newHover: UUID?) {
@@ -644,7 +700,16 @@ extension ClipboardHistoryList {
         // MARK: - 描述符与几何计算
 
         private func rebuildDescriptors(from results: [ClipboardItem]) {
-            let hasPinnedFirst = results.first?.pinned == true
+            let leadingPinnedCount: Int
+            if activeGroupID == nil, filter != .pinned {
+                if pinnedFirst {
+                    leadingPinnedCount = results.prefix(while: \.pinned).count
+                } else {
+                    leadingPinnedCount = min(promotedPinnedCount, results.count)
+                }
+            } else {
+                leadingPinnedCount = 0
+            }
             var newDescriptors: [RowDescriptor] = []
             newDescriptors.reserveCapacity(results.count)
             var activeIDs = Set<UUID>()
@@ -653,10 +718,10 @@ extension ClipboardHistoryList {
             for (index, item) in results.enumerated() {
                 activeIDs.insert(item.id)
                 let title: String?
-                if activeGroupID == nil, filter != .pinned, hasPinnedFirst {
+                if leadingPinnedCount > 0 {
                     if index == 0 {
                         title = L("已固定")
-                    } else if !item.pinned && results[index - 1].pinned {
+                    } else if index == leadingPinnedCount {
                         title = L("最近")
                     } else {
                         title = nil
@@ -668,12 +733,22 @@ extension ClipboardHistoryList {
                 let previewText: String
                 switch item.kind {
                 case .text:
-                    if let cached = previewCache[item.id], cached.fingerprint == item.fingerprint {
+                    if !contentSearchTerms.isEmpty {
+                        let centered = TextHighlight.centeredSnippet(
+                            item.text ?? "",
+                            terms: contentSearchTerms,
+                            maxLength: 260,
+                            leadIn: 24,
+                            includePinyin: true
+                        )
+                        previewText = centered.isEmpty && item.hasFormattedExtras ? L("空白表格") : centered
+                    } else if let cached = previewCache[item.id], cached.fingerprint == item.fingerprint {
                         previewText = cached.text
                     } else {
                         let collapsed = ClipboardRow.preview(item.text ?? "")
-                        previewCache[item.id] = (item.fingerprint, collapsed)
-                        previewText = collapsed
+                        let display = collapsed.isEmpty && item.hasFormattedExtras ? L("空白表格") : collapsed
+                        previewCache[item.id] = (item.fingerprint, display)
+                        previewText = display
                     }
                 case .files:
                     if let cached = previewCache[item.id], cached.fingerprint == item.fingerprint {
@@ -690,11 +765,12 @@ extension ClipboardHistoryList {
                     previewText = ""
                 }
 
-                let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 let matchedLine: String?
-                if item.kind == .image, !trimmedQuery.isEmpty, let text = item.imageText {
-                    let lines = text.split(whereSeparator: \.isNewline)
-                    matchedLine = (lines.first(where: { $0.localizedCaseInsensitiveContains(trimmedQuery) }) ?? lines.first).map(String.init)
+                if item.kind == .image, !contentSearchTerms.isEmpty, let text = item.imageText {
+                    let lines = text.split(whereSeparator: \.isNewline).map(String.init)
+                    matchedLine = lines.first(where: {
+                        !TextHighlight.ranges(in: $0, terms: contentSearchTerms, includePinyin: true).isEmpty
+                    }) ?? lines.first
                 } else {
                     matchedLine = nil
                 }
@@ -746,6 +822,7 @@ extension ClipboardHistoryList {
                 groupTitle: descriptor.groupTitle,
                 isFirstRow: descriptor.logicalIndex == 0,
                 matchedImageLine: descriptor.matchedImageLine,
+                previewSnippet: contentSearchTerms.isEmpty ? nil : descriptor.previewText,
                 widthTenths: Int((rowWidth * 10).rounded()),
                 dynamicTypeSize: environment?.dynamicTypeSize ?? .large
             )
@@ -1191,7 +1268,9 @@ extension ClipboardHistoryList {
                 badgeNumber: badge,
                 badgeIsQuickPaste: quickActive,
                 isBatchSelected: batchIndex != nil,
-                clickToPaste: clickToPaste,
+                clickAction: clickAction,
+                showsRowButtons: showsRowButtons,
+                highlightTerms: contentSearchTerms,
                 keepPlaceOnPaste: keepPlaceOnPaste,
                 pastePlainByDefault: pastePlainByDefault,
                 inGroupView: activeGroupID != nil,

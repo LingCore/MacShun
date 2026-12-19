@@ -8,6 +8,7 @@ struct FileDialogTarget {
     private let owner: NSRunningApplication
     private let application: AXUIElement
     private let panel: AXUIElement
+    let isSavePanel: Bool
 
     private static let axTimeout: Float = 0.15
 
@@ -16,9 +17,9 @@ struct FileDialogTarget {
         return element
     }
 
-    private static func isDialog(_ element: AXUIElement) -> Bool {
+    private static func dialogID(_ element: AXUIElement) -> String? {
         let id = timed(element).string(kAXIdentifierAttribute)
-        return id == "open-panel" || id == "save-panel"
+        return (id == "open-panel" || id == "save-panel") ? id : nil
     }
 
     static func focused() -> Self? {
@@ -27,17 +28,51 @@ struct FileDialogTarget {
         AXUIElementSetMessagingTimeout(application, 0.12)
         guard let window = application.axElement(kAXFocusedWindowAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(window, axTimeout)
-        if isDialog(window) {
-            return Self(owner: owner, application: application, panel: window)
+        if let id = dialogID(window) {
+            return Self(owner: owner, application: application, panel: window, isSavePanel: id == "save-panel")
         }
         // 支持文稿窗口附带的表单式（beginSheetModal）打开/存储面板。
-        for sheet in window.axElements("AXSheets") where isDialog(sheet) {
-            return Self(owner: owner, application: application, panel: sheet)
+        for sheet in window.axElements("AXSheets") {
+            if let id = dialogID(sheet) {
+                return Self(owner: owner, application: application, panel: sheet, isSavePanel: id == "save-panel")
+            }
         }
-        for child in window.axElements(kAXChildrenAttribute) where timed(child).string(kAXRoleAttribute) == kAXSheetRole && isDialog(child) {
-            return Self(owner: owner, application: application, panel: child)
+        for child in window.axElements(kAXChildrenAttribute) where timed(child).string(kAXRoleAttribute) == kAXSheetRole {
+            if let id = dialogID(child) {
+                return Self(owner: owner, application: application, panel: child, isSavePanel: id == "save-panel")
+            }
         }
         return nil
+    }
+
+    /// 如果剪贴板里正好装着一个有效的本机路径（文件取所在目录，目录取本身），在文件对话框首屏提供快捷直达。
+    /// 仅在已取得粘贴板读取权限时检查，绝不在打开搜索时触发系统弹窗。
+    static func clipboardFolderSuggestion(pasteboard: NSPasteboard = .general) -> URL? {
+        guard PasteboardAccess.status == .allowed else { return nil }
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first, first.isFileURL {
+            return folder(for: first, requiresDirectory: false)
+        }
+        guard let raw = pasteboard.string(forType: .string) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 1024, !trimmed.contains("\n"), !trimmed.contains("\r") else { return nil }
+        var unquoted = trimmed
+        if (unquoted.hasPrefix("\"") && unquoted.hasSuffix("\"") && unquoted.count >= 2)
+            || (unquoted.hasPrefix("'") && unquoted.hasSuffix("'") && unquoted.count >= 2) {
+            unquoted = String(unquoted.dropFirst().dropLast())
+        }
+        if unquoted.hasPrefix("file://"), let url = URL(string: unquoted), url.isFileURL {
+            return folder(for: url, requiresDirectory: false)
+        }
+        let expanded: String
+        if unquoted == "~" || unquoted.hasPrefix("~/") {
+            expanded = (unquoted as NSString).expandingTildeInPath
+        } else if unquoted.hasPrefix("/") {
+            expanded = unquoted
+        } else {
+            return nil
+        }
+        return folder(for: URL(fileURLWithPath: expanded), requiresDirectory: false)
     }
 
     nonisolated static func folder(for url: URL, requiresDirectory: Bool = false) -> URL? {

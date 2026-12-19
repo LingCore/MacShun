@@ -18,7 +18,7 @@ import Vision
 enum ContentExtractor {
     enum Kind: Int, Comparable {
         // 按读取的快慢排，建索引时先读快的
-        case text, docx, pptx, xlsx, pdf, image
+        case text, rtf, epub, legacyDoc, docx, pptx, xlsx, pdf, image
 
         static func < (a: Kind, b: Kind) -> Bool { a.rawValue < b.rawValue }
 
@@ -26,7 +26,7 @@ enum ContentExtractor {
         var maxFileSize: Int {
             switch self {
             case .text: 64 << 20
-            case .docx, .pptx, .xlsx: 32 << 20
+            case .rtf, .epub, .legacyDoc, .docx, .pptx, .xlsx: 32 << 20
             case .pdf: 64 << 20
             case .image: 50 << 20
             }
@@ -54,7 +54,10 @@ enum ContentExtractor {
 
     static let kinds: [String: Kind] = Dictionary(uniqueKeysWithValues: textExtensions.map { ($0, Kind.text) })
         .merging(Dictionary(uniqueKeysWithValues: imageExtensions.map { ($0, Kind.image) })) { _, new in new }
-        .merging(["docx": .docx, "pptx": .pptx, "xlsx": .xlsx, "pdf": .pdf]) { _, new in new }
+        .merging([
+            "rtf": .rtf, "epub": .epub, "doc": .legacyDoc, "wps": .legacyDoc,
+            "docx": .docx, "pptx": .pptx, "xlsx": .xlsx, "pdf": .pdf,
+        ]) { _, new in new }
 
     /// 认不认图片里的文字（设置里可以关掉，省电）。哪个线程都可以读
     static let readsImages = Locked(true)
@@ -115,6 +118,15 @@ enum ContentExtractor {
                 .map { ext == "html" || ext == "htm" ? htmlText($0) : $0 }
                 .map { truncated($0, maxBytes: limit) }
                 .map { isJSON ? unescapeJSON($0) : $0 }
+        case .rtf:
+            guard let handle = try? FileHandle(forReadingFrom: url),
+                  let data = try? handle.read(upToCount: Int(Kind.rtf.maxFileSize)) else { return .empty }
+            try? handle.close()
+            text = DocumentFormatExtractors.extractRTF(data, maxBytes: limit)
+        case .epub:
+            text = DocumentFormatExtractors.extractEPUB(url: url, maxBytes: limit)
+        case .legacyDoc:
+            text = DocumentFormatExtractors.extractLegacyDocument(url: url, maxBytes: limit)
         case .docx:
             text = ZipReader(url: url).flatMap { zip in
                 zip.read("word/document.xml").flatMap { xmlText($0, text: ["w:t"], breaks: ["w:p"], tabs: ["w:tab"]) }

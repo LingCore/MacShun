@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }, defaultSaveDirectory: { [weak self] in
         let path = self?.configStore.config.capture.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+    }, captureConfig: { [weak self] in
+        self?.configStore.config.capture ?? CaptureConfig()
     })
     private lazy var windowSnapper = WindowSnapper(configStore: configStore)
     private var knownKeyboards: ([InputDevice], Set<String>) = ([], [])

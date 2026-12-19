@@ -8,16 +8,19 @@ import SwiftUI
 struct SettingsItem: Identifiable {
     enum ID: String {
         case keyboardEnabled, keyboardMode, ctrlAsCommand, textNavigation, systemShortcuts, finderShortcuts
-        case captureShortcuts, captureSaveDirectory, terminal, remoteDesktop, excludedApps
-        case fileSearchEnabled, fileIndex, externalDrives, indexedLocations, fileContents, imageText
+        case captureShortcuts, captureSaveDirectory, captureFilenameTemplate, captureIncludeCursor, captureShutterSound, captureHoverAnimation
+        case terminal, remoteDesktop, excludedApps
+        case fileSearchEnabled, fileSearchOpenMode, fileSearchRepeatShortcut, fileSearchClearOnOpen
+        case fileIndex, externalDrives, indexedLocations, fileSearchExcludedFolders, fileContents, imageText
         case mouseEnabled, linearPointer, pointerSpeed, scrollDirection, linearScroll, scrollLines, perMouse
         case sideButtons, ctrlWheelZoom, cursorSize
         case displayScale, refreshRate
         case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval
         case windowSnap, dragToSnap, snapAssist
-        case clipboardEnabled, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates
-        case clipboardPastePlain, clipboardClickToPaste, clipboardKeepPlace, clipboardOpenPinned, clipboardRestorePreview
+        case clipboardEnabled, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardCopySound
+        case clipboardPastePlain, clipboardClickToPaste, clipboardPinnedFirst, clipboardHoverPreview, clipboardRowButtons
+        case clipboardOpenAt, clipboardFlipAbove, clipboardKeepPlace, clipboardOpenPinned, clipboardRestorePreview
         case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
         case clipboardPrivacy, clipboardExcludedApps, clipboardBackup, showInFinder, clearHistory
         case grantAll, accessibility, inputMonitoring, pasteboardPermission, fullDiskAccess, relaunch, launchAtLogin, language, version
@@ -88,6 +91,14 @@ extension SettingsItem {
               keywords: "截图 截屏 识别屏幕文字 取字 screenshot capture screen text ocr"),
         .init(id: .captureSaveDirectory, tab: .keyboard, title: "默认保存目录",
               keywords: "截图 保存 文件夹 路径 快速保存 自动保存 screenshot save folder directory"),
+        .init(id: .captureFilenameTemplate, tab: .keyboard, title: "文件名格式",
+              keywords: "截图 命名 模板 日期 时间 应用 尺寸 filename template format stem yyyyMMdd"),
+        .init(id: .captureIncludeCursor, tab: .keyboard, title: "截图包含鼠标指针",
+              keywords: "光标 指针 鼠标 截图 cursor pointer mouse include M"),
+        .init(id: .captureShutterSound, tab: .keyboard, title: "截图提示音",
+              keywords: "快门 声音 音效 提示音 shutter sound audio chime"),
+        .init(id: .captureHoverAnimation, tab: .keyboard, title: "悬停识别框平滑过渡",
+              keywords: "悬停 动画 弹簧 识别框 平滑 防闪烁 hover animation smooth spring"),
         .init(id: .terminal, tab: .keyboard, title: "终端",
               keywords: "terminal iterm shell ctrl+shift+c ctrl+shift+v 中断 interrupt"),
         .init(id: .remoteDesktop, tab: .keyboard, title: "远程桌面、虚拟机",
@@ -118,17 +129,25 @@ extension SettingsItem {
 
         .init(id: .fileSearchEnabled, tab: .fileSearch, title: "文件搜索",
               keywords: "everything 系统功能 系统搜索 口语搜索 system features system search 搜索文件 查找 找文件 ctrl 连按 双击 file search find spotlight"),
+        .init(id: .fileSearchOpenMode, tab: .fileSearch, title: "默认打开样式",
+              keywords: "紧凑 展开 面板 默认 搜索栏 compact panel expanded open mode"),
+        .init(id: .fileSearchRepeatShortcut, tab: .fileSearch, title: "打开时再按一次快捷键",
+              keywords: "连按 ctrl 展开 收起 关闭 重复 repeat shortcut toggle close expand"),
+        .init(id: .fileSearchClearOnOpen, tab: .fileSearch, title: "每次呼出清空搜索框",
+              keywords: "清空 保留 上次 关键词 clear query keep remember on open"),
         .init(id: .fileIndex, tab: .fileSearch, title: "重新建立索引",
               keywords: "索引 收录 权限 桌面 文稿 下载 index rebuild permission"),
 
         .init(id: .fileContents, tab: .fileSearch, title: "搜索文件内容",
-              keywords: "内容 全文 正文 文字 word excel ppt pdf csv json txt markdown 文档 表格 content full text"),
+              keywords: "内容 全文 正文 文字 word excel ppt pdf rtf epub doc wps csv json txt markdown 文档 表格 电子书 content full text"),
         .init(id: .imageText, tab: .fileSearch, title: "认图片里的文字",
               keywords: "图片 截图 照片 识别 文字识别 ocr 扫描 扫描件 image screenshot photo scan"),
         .init(id: .externalDrives, tab: .fileSearch, title: "包括外接硬盘",
               keywords: "硬盘 移动硬盘 u盘 外接 ntfs drive volume external usb"),
         .init(id: .indexedLocations, tab: .fileSearch, title: "添加搜索目录…",
               keywords: "搜索范围 文件夹 共享 网络 NAS SMB search folder location network share"),
+        .init(id: .fileSearchExcludedFolders, tab: .fileSearch, title: "不搜索的文件夹",
+              keywords: "排除 忽略 屏蔽 文件夹 目录 exclude ignore folder skip"),
 
         .init(id: .windowSnap, tab: .window, title: "分屏",
               keywords: "窗口 贴靠 半屏 左右 最大化 最小化 win+方向键 win+arrow rectangle snap split tile window"),
@@ -171,10 +190,22 @@ extension SettingsItem {
               keywords: "截图 图片 gif 动图 images screenshots"),
         .init(id: .clipboardKeepDuplicates, tab: .clipboard, title: "保留重复项",
               keywords: "重复 去重 ditto duplicates keep"),
+        .init(id: .clipboardCopySound, tab: .clipboard, title: "复制提示音",
+              keywords: "声音 音效 提示音 复制 轻响 copy sound audio chime"),
         .init(id: .clipboardPastePlain, tab: .clipboard, title: "默认粘贴为纯文本",
               keywords: "纯文本 去格式 格式 plain text formatting shift enter"),
-        .init(id: .clipboardClickToPaste, tab: .clipboard, title: "单击直接粘贴",
-              keywords: "单击 点击 粘贴 single click paste"),
+        .init(id: .clipboardClickToPaste, tab: .clipboard, title: "单击条目",
+              keywords: "单击 点击 粘贴 预览 复制 直接粘贴 single click action paste preview copy"),
+        .init(id: .clipboardPinnedFirst, tab: .clipboard, title: "固定条目置顶",
+              keywords: "固定 置顶 时间排序 排序 pin first chronological order"),
+        .init(id: .clipboardHoverPreview, tab: .clipboard, title: "悬停预览",
+              keywords: "悬停 浮窗 预览 hover preview tooltip card"),
+        .init(id: .clipboardRowButtons, tab: .clipboard, title: "显示行内快捷按钮",
+              keywords: "快捷按钮 行内 按钮 悬停 简洁 row buttons inline actions minimal"),
+        .init(id: .clipboardOpenAt, tab: .clipboard, title: "面板打开位置",
+              keywords: "位置 光标 鼠标 记住 拖拽 open position caret pointer remember last"),
+        .init(id: .clipboardFlipAbove, tab: .clipboard, title: "底部空间不足时向上展开",
+              keywords: "向上 展开 翻转 搜索栏 顶部 底部 flip above direction"),
         .init(id: .clipboardKeepPlace, tab: .clipboard, title: "粘贴后保持位置",
               keywords: "保持顺序 不置顶 已粘贴 keep place order"),
         .init(id: .clipboardOpenPinned, tab: .clipboard, title: "打开时默认钉住窗口",

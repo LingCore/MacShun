@@ -86,7 +86,18 @@ final class ClipboardPanelModel: ObservableObject {
     @Published var recordingPaused = false
     @Published var isWindowPinned = false
     @Published var pastePlainByDefault = false
-    @Published var clickToPaste = false
+    @Published var clickAction: ClipboardClickAction = .selectOnly
+    var clickToPaste: Bool {
+        get { clickAction == .paste }
+        set { clickAction = newValue ? .paste : .selectOnly }
+    }
+    @Published var showsRowButtons = true
+    @Published var pinnedFirst = true {
+        didSet { if pinnedFirst != oldValue && !suppressRefresh { resetResults() } }
+    }
+    @Published private(set) var promotedPinnedCount = 0
+    @Published private(set) var contentSearchTerms: [String] = []
+    @Published var canRememberMovedPosition = false
     @Published var keepPlaceOnPaste = false
     var keepDuplicates = false
     @Published var batchSeparator: ClipboardBatchSeparator = .newline
@@ -154,6 +165,7 @@ final class ClipboardPanelModel: ObservableObject {
     var onPasteBatch: ([ClipboardItem]) -> Void = { _ in }
     var onPasteFilesBatch: ([ClipboardItem]) -> Void = { _ in }
     var onCopy: (ClipboardItem) -> Void = { _ in }
+    var onCopyAndClose: (ClipboardItem) -> Void = { _ in }
     var onCopyRawText: (String) -> Void = { _ in }
     var onSaveToDownloads: (ClipboardItem) -> Void = { _ in }
     var onSaveFiles: ([ClipboardItem], Bool) -> Void = { _, _ in }
@@ -164,7 +176,11 @@ final class ClipboardPanelModel: ObservableObject {
     var onSendToDevice: (ClipboardItem, String?) -> Void = { _, _ in }
     var onPreviewChange: (Bool) -> Void = { _ in }
     var onHoverChange: (UUID?) -> Void = { _ in }
+    var recordHoverMotion: (CGPoint) -> Void = { _ in }
+    var shouldHoldHover: (CGPoint) -> Bool = { _ in false }
     var onWindowPinChanged: (Bool) -> Void = { _ in }
+    var onPinnedFirstChanged: (Bool) -> Void = { _ in }
+    var onRememberMovedPosition: () -> Void = {}
     var onBatchSeparatorChanged: (ClipboardBatchSeparator) -> Void = { _ in }
     var onDefaultOpenFilterChanged: (String) -> Void = { _ in }
     var onClose: () -> Void = {}
@@ -172,6 +188,7 @@ final class ClipboardPanelModel: ObservableObject {
     @Published private(set) var copyFeedback: String?
     private var textCopy: Task<Void, Never>?
     private var feedbackTimeout: Task<Void, Never>?
+    private var pendingClickTask: Task<Void, Never>?
     var onFloat: (ClipboardItem) -> Void = { _ in }
     var onFloatText: (ClipboardItem) -> Void = { _ in }
 
@@ -255,6 +272,8 @@ final class ClipboardPanelModel: ObservableObject {
         initialTabKey: String? = nil
     ) {
         cancelTextCopy()
+        cancelPendingClick()
+        canRememberMovedPosition = false
         editingTextItemID = nil
         textDraft = ""
         noteItem = nil
@@ -338,7 +357,20 @@ final class ClipboardPanelModel: ObservableObject {
 
     func refresh(keepingSelection: Bool = false) {
         let previous = selectedItem
-        results = store.search(query, filter: filter, groupID: activeGroupID, sourceApp: sourceApp)
+        let search = store.searchResult(
+            query,
+            filter: filter,
+            groupID: activeGroupID,
+            sourceApp: sourceApp,
+            pinnedFirst: pinnedFirst
+        )
+        results = search.items
+        if promotedPinnedCount != search.promotedPinnedCount {
+            promotedPinnedCount = search.promotedPinnedCount
+        }
+        if contentSearchTerms != search.contentTerms {
+            contentSearchTerms = search.contentTerms
+        }
         let sources = Set(store.items.compactMap(\.sourceApp)).sorted {
             let order = AppInfo.name($0).localizedStandardCompare(AppInfo.name($1))
             return order == .orderedSame ? $0 < $1 : order == .orderedAscending
@@ -404,6 +436,49 @@ final class ClipboardPanelModel: ObservableObject {
         isWindowPinned.toggle()
         onWindowPinChanged(isWindowPinned)
         showFeedback(isWindowPinned ? L("已钉住窗口，粘贴后不会收起") : L("已取消钉住窗口"))
+    }
+
+    func togglePinnedFirst() {
+        pinnedFirst.toggle()
+        onPinnedFirstChanged(pinnedFirst)
+        showFeedback(pinnedFirst ? L("固定条目已置顶") : L("已按复制时间排序"))
+    }
+
+    func cancelPendingClick() {
+        pendingClickTask?.cancel()
+        pendingClickTask = nil
+    }
+
+    func handleRowSingleClick(_ item: ClipboardItem) {
+        cancelPendingClick()
+        switch clickAction {
+        case .selectOnly:
+            select(item)
+        case .preview:
+            let wasOpenHere = isPreviewOpen && selectedItem?.id == item.id
+            select(item)
+            let delayMs = Int(max(180, min(NSEvent.doubleClickInterval * 1000, 340)))
+            pendingClickTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self, !Task.isCancelled else { return }
+                self.pendingClickTask = nil
+                guard self.selectedItem?.id == item.id else { return }
+                self.setPreviewOpen(!wasOpenHere)
+            }
+        case .copy:
+            select(item)
+            onCopyAndClose(item)
+        case .paste:
+            select(item)
+            pasteEffective(item)
+        }
+    }
+
+    func handleRowDoubleClick(_ item: ClipboardItem) {
+        cancelPendingClick()
+        guard clickAction != .paste else { return }
+        select(item)
+        pasteEffective(item)
     }
 
     func setPreviewOpen(_ open: Bool) {
@@ -482,6 +557,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func cancel() {
+        cancelPendingClick()
         if isEditingText {
             cancelEditText()
         } else if isEditingNote {
@@ -522,13 +598,18 @@ final class ClipboardPanelModel: ObservableObject {
             } else if selected.allSatisfy({ $0.kind == .files && !$0.isPendingRemoteFiles }) {
                 onPasteFilesBatch(selected)
             } else {
-                onPasteBatch(selected)
+                let pasteable = selected.filter { $0.kind == .text || ($0.kind == .files && !$0.isPendingRemoteFiles) }
+                guard !pasteable.isEmpty else {
+                    showFeedback(L("合并粘贴仅支持文字和文件"))
+                    return
+                }
+                onPasteBatch(pasteable)
             }
         }
     }
 
     func toggleBatch(_ item: ClipboardItem) {
-        guard item.kind == .text || (item.kind == .files && !item.isPendingRemoteFiles) else { return }
+        guard item.kind == .text || item.kind == .image || (item.kind == .files && !item.isPendingRemoteFiles) else { return }
         if let index = batchIDs.firstIndex(of: item.id) {
             batchIDs.remove(at: index)
         } else {
@@ -550,21 +631,37 @@ final class ClipboardPanelModel: ObservableObject {
         var picked: [UUID] = []
         for idx in order {
             let entry = results[idx]
-            if entry.kind == .text || (entry.kind == .files && !entry.isPendingRemoteFiles) {
+            if entry.kind == .text || entry.kind == .image || (entry.kind == .files && !entry.isPendingRemoteFiles) {
                 picked.append(entry.id)
             }
         }
         batchIDs = picked
     }
 
-    /// ⌘A：全选当前列表中的未固定条目（在自定义分组视图里选中本组全部条目）。
+    /// 两段式 ⌘A（#682）：首次全选未固定且未分组条目；再次按 ⌘A 扩展到全部可见条目（含固定与分组）。
     func selectAllVisible() {
-        let inGroup = activeGroupID != nil
-        let targets = results.filter { item in
-            let eligibleType = item.kind == .text || (item.kind == .files && !item.isPendingRemoteFiles)
-            return eligibleType && (inGroup || !item.isProtected)
+        let allEligible = results.filter { item in
+            item.kind == .text || item.kind == .image || (item.kind == .files && !item.isPendingRemoteFiles)
         }
-        batchIDs = targets.map(\.id)
+        guard !allEligible.isEmpty else { return }
+        if activeGroupID != nil || filter == .pinned {
+            batchIDs = allEligible.map(\.id)
+            return
+        }
+        let unprotected = allEligible.filter { !$0.isProtected }
+        let protectedCount = allEligible.count - unprotected.count
+        let unprotectedIDs = unprotected.map(\.id)
+        if !unprotectedIDs.isEmpty && Set(batchIDs) != Set(unprotectedIDs) {
+            batchIDs = unprotectedIDs
+            if protectedCount > 0 {
+                showFeedback(L("已选 %ld 条，再按 ⌘A 包含固定和分组的 %ld 条", unprotectedIDs.count, protectedCount))
+            }
+        } else {
+            batchIDs = allEligible.map(\.id)
+            if protectedCount > 0 {
+                showFeedback(L("已全选全部 %ld 条（含固定和分组）", allEligible.count))
+            }
+        }
     }
 
     func clearBatch() {
@@ -934,6 +1031,7 @@ struct ClipboardPanelView: View {
             )
             .help(L("搜索剪贴板，支持拼音、首字母和 @应用名"))
             if !model.sourceApps.isEmpty || model.sourceApp != nil { sourceMenu }
+            if model.activeGroupID == nil && model.filter != .pinned { sortOrderButton }
             pinWindowButton
             // 等着确认清除时，按钮变宽，条数先不显示
             if showsCount && !model.results.isEmpty && !model.confirmingClear {
@@ -947,6 +1045,18 @@ struct ClipboardPanelView: View {
                 clearButton
             }
         }
+    }
+
+    private var sortOrderButton: some View {
+        Button { model.togglePinnedFirst() } label: {
+            Image(systemName: model.pinnedFirst ? "arrow.up.to.line" : "clock")
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 24, height: 24)
+                .foregroundStyle(model.pinnedFirst ? Color.secondary : Color.accentColor)
+        }
+        .buttonStyle(.chip())
+        .help(model.pinnedFirst ? L("固定条目置顶（点击切换为按时间排序）") : L("按时间排序（点击切换为固定条目置顶）"))
+        .accessibilityLabel(model.pinnedFirst ? L("固定条目置顶") : L("按时间排序"))
     }
 
     private var pinWindowButton: some View {
@@ -1224,6 +1334,15 @@ struct ClipboardPanelView: View {
                 }
                 .buttonStyle(.chip())
                 .help(L("点击切换合并粘贴分隔符"))
+            } else if model.canRememberMovedPosition {
+                HStack(spacing: 6) {
+                    Button(L("记住这个位置")) { model.onRememberMovedPosition() }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.chip())
+                    RowButton(symbol: "xmark", help: L("暂不记住")) {
+                        model.canRememberMovedPosition = false
+                    }
+                }
             } else if model.isWindowPinned {
                 Label(L("已钉住 · 连续粘贴"), systemImage: "pin.fill")
                     .font(.callout)
@@ -1326,7 +1445,9 @@ struct ClipboardRow: View {
     let badgeNumber: Int?
     let badgeIsQuickPaste: Bool
     let isBatchSelected: Bool
-    var clickToPaste: Bool = false
+    var clickAction: ClipboardClickAction = .selectOnly
+    var showsRowButtons: Bool = true
+    var highlightTerms: [String] = []
     var keepPlaceOnPaste: Bool = false
     var pastePlainByDefault: Bool = false
     var inGroupView: Bool = false
@@ -1367,8 +1488,7 @@ struct ClipboardRow: View {
                                 .fill(noteColor.color)
                                 .frame(width: 7, height: 7)
                         }
-                        Text(note)
-                            .font(.system(size: 12, weight: .semibold))
+                        highlightedText(note, fontSize: 12, baseWeight: .semibold)
                             .foregroundStyle(item.noteColor?.color ?? .primary)
                             .lineLimit(1)
                     }
@@ -1377,7 +1497,7 @@ struct ClipboardRow: View {
                 HStack(spacing: 6) {
                     meta
                     Spacer(minLength: 0)
-                    if isHovered || isSelected { actions }
+                    if showsRowButtons && (isHovered || isSelected) { actions }
                 }
                 // 操作放在来源行，鼠标经过时正文保持原有换行，下一条也不会跳动。
                 .frame(minHeight: 24)
@@ -1393,15 +1513,10 @@ struct ClipboardRow: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            if !clickToPaste { model.pasteEffective(item) }
+            model.handleRowDoubleClick(item)
         }
         .onTapGesture {
-            if clickToPaste {
-                model.select(item)
-                model.pasteEffective(item)
-            } else {
-                model.select(item)
-            }
+            model.handleRowSingleClick(item)
         }
         .highPriorityGesture(TapGesture().modifiers(.command).onEnded { model.toggleBatch(item) })
         .highPriorityGesture(TapGesture().modifiers(.shift).onEnded { model.selectBatchRange(to: item) })
@@ -1468,8 +1583,7 @@ struct ClipboardRow: View {
         } else {
             switch item.kind {
             case .text:
-                Text(previewText)
-                    .font(.system(size: 13))
+                highlightedText(previewText, fontSize: 13)
                     .lineLimit(2)
                     .truncationMode(.tail)
             case .image:
@@ -1493,7 +1607,9 @@ struct ClipboardRow: View {
                     }
                 }
                 if let matchedImageLine {
-                    Text(matchedImageLine).font(.caption).lineLimit(1).truncationMode(.tail)
+                    highlightedText(matchedImageLine, fontSize: 11)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             case .files where item.isImageFilesOnly:
                 if let first = item.fileURLs?.first {
@@ -1515,24 +1631,36 @@ struct ClipboardRow: View {
                                 .padding(3)
                         }
                     }
-                    Text(previewText)
-                        .font(.caption)
+                    highlightedText(previewText, fontSize: 11)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else {
-                    Text(previewText)
-                        .font(.system(size: 13))
+                    highlightedText(previewText, fontSize: 13)
                         .lineLimit(2)
                         .truncationMode(.tail)
                 }
             case .files:
-                Text(previewText)
-                    .font(.system(size: 13))
+                highlightedText(previewText, fontSize: 13)
                     .lineLimit(2)
                     .truncationMode(.tail)
             }
         }
+    }
+
+    private func highlightedText(_ value: String, fontSize: CGFloat, baseWeight: Font.Weight = .regular) -> Text {
+        guard !highlightTerms.isEmpty else {
+            return Text(value).font(.system(size: fontSize, weight: baseWeight))
+        }
+        return Text(TextHighlight.attributed(
+            value,
+            terms: highlightTerms,
+            fontSize: fontSize,
+            highlightColor: .accentColor,
+            weight: .semibold,
+            includePinyin: true
+        ))
+        .font(.system(size: fontSize, weight: baseWeight))
     }
 
     /// 缩略图最高 72、最宽 220，保持原来的比例。
@@ -1599,7 +1727,7 @@ struct ClipboardRow: View {
                 model.select(item)
                 model.setPreviewOpen(true)
             }
-            if !clickToPaste {
+            if clickAction != .paste {
                 RowButton(symbol: "return", help: pastePlainByDefault && item.kind == .text ? L("纯文本粘贴") : L("粘贴")) {
                     model.pasteEffective(item)
                 }

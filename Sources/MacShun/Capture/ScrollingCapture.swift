@@ -42,15 +42,35 @@ struct ScrollCaptureOverlap {
     }
 }
 
+/// 长截图预览窗口：在未进入标注编辑器时直接支持 ⌘C / ⌘S / F3 / E / Esc 快捷键（#752）。
+@MainActor
+private final class ScrollCapturePreviewPanel: NSPanel {
+    var onPreviewKey: ((NSEvent) -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if !(contentView is LongCaptureEditor), onPreviewKey?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !(contentView is LongCaptureEditor), onPreviewKey?(event) == true { return }
+        super.keyDown(with: event)
+    }
+}
+
 @MainActor
 final class ScrollingCapture: NSObject, NSWindowDelegate {
     private let region: ScrollCaptureRegion
     private let status: ScrollCaptureStatus
     private let clipboard: CaptureClipboard
+    private let filenameTemplate: String
+    private let sourceAppName: String?
+    private let defaultSaveDirectory: URL?
+    private let shutterSound: Bool
     private let onClose: () -> Void
     private let hud: NSPanel
     private let outline: NSPanel
-    private var preview: NSPanel?
+    private var preview: ScrollCapturePreviewPanel?
     private var savePanel: NSSavePanel?
     private var original: CaptureImage?
     private var annotations = CaptureAnnotations()
@@ -69,9 +89,21 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     /// 仍在实时采样阶段（尚未进入可跨桌面移动的预览/标注窗口）。
     var isSampling: Bool { preview == nil }
 
-    init(region: ScrollCaptureRegion, clipboard: CaptureClipboard, onClose: @escaping () -> Void) {
+    init(
+        region: ScrollCaptureRegion,
+        clipboard: CaptureClipboard,
+        filenameTemplate: String = "",
+        sourceAppName: String? = nil,
+        defaultSaveDirectory: URL? = nil,
+        shutterSound: Bool = false,
+        onClose: @escaping () -> Void
+    ) {
         self.region = region
         self.clipboard = clipboard
+        self.filenameTemplate = filenameTemplate
+        self.sourceAppName = sourceAppName
+        self.defaultSaveDirectory = defaultSaveDirectory
+        self.shutterSound = shutterSound
         self.onClose = onClose
         status = ScrollCaptureStatus(height: region.height)
         hud = Self.overlay()
@@ -210,7 +242,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         let size = CGSize(width: min(660, visible.width - 20), height: min(680, visible.height - 48))
         let frame = CGRect(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
                            width: size.width, height: size.height)
-        let panel = NSPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+        let panel = ScrollCapturePreviewPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.title = L("长截图预览")
         panel.contentMinSize = CGSize(width: min(size.width, 460), height: min(size.height, 220))
@@ -219,6 +251,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.delegate = self
+        panel.onPreviewKey = { [weak self] event in self?.handlePreviewKey(event) ?? false }
         preview = panel
         let scale = region.source.width / CGFloat(image.width)
         original = CaptureImage(image: image, size: CGSize(width: region.source.width, height: CGFloat(image.height) * scale))
@@ -230,20 +263,58 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
+    private func handlePreviewKey(_ event: NSEvent) -> Bool {
+        guard savePanel == nil, !isSaving else { return false }
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        switch (event.keyCode, mods) {
+        case (KeyCode.c, .command), (KeyCode.c, .control), (KeyCode.returnKey, []), (KeyCode.keypadEnter, []):
+            copyOutput()
+            return true
+        case (KeyCode.s, .command), (KeyCode.s, .control):
+            if let data = output?.png { save(data) }
+            return true
+        case (KeyCode.f3, []):
+            pinOutput()
+            return true
+        case (KeyCode.e, []):
+            edit()
+            return true
+        case (KeyCode.escape, []):
+            onClose()
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func copyOutput() {
+        guard !isSaving, let data = output?.png else { return }
+        if clipboard.copy(data) {
+            if shutterSound { FeedbackSound.shared.playShutter() }
+            onExport?()
+            onClose()
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    private func pinOutput() {
+        guard !isSaving, let output, let picture = PinPicture(cgImage: output.image, png: output.png) else { return }
+        if ScreenPins.shared.show(picture, pasteboard: clipboard.pasteboard) != nil {
+            onExport?()
+            onClose()
+        }
+    }
+
     private func showOutput(position: CGFloat = 0) {
         guard let preview, let output else { return }
         preview.title = L("长截图预览")
         preview.contentView = NSHostingView(rootView: ScrollCapturePreview(image: output.image, message: previewNotice,
             position: position, attach: { [weak self] in self?.viewport = $0 },
-            edit: { [weak self] in self?.edit() }, copy: { [weak self] in
-                guard let self, !self.isSaving, let data = self.output?.png else { return }
-                if clipboard.copy(data) { onExport?(); onClose() } else { NSSound.beep() }
-            }, save: { [weak self] in
+            edit: { [weak self] in self?.edit() }, copy: { [weak self] in self?.copyOutput() },
+            save: { [weak self] in
                 if let self, let data = self.output?.png { save(data) }
-            }, pin: { [weak self] in
-                guard let self, !self.isSaving, let output = self.output, let picture = PinPicture(cgImage: output.image, png: output.png) else { return }
-                if ScreenPins.shared.show(picture, pasteboard: clipboard.pasteboard) != nil { onExport?(); onClose() }
-            }))
+            }, pin: { [weak self] in self?.pinOutput() }))
     }
 
     private func edit() {
@@ -297,7 +368,20 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = L("长截图") + ".png"
+        if let directory = defaultSaveDirectory {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue {
+                panel.directoryURL = directory
+            }
+        }
+        let pxSize = output.map { CGSize(width: $0.image.width, height: $0.image.height) } ?? .zero
+        let stem = CaptureFileNameTemplate.formatStem(
+            filenameTemplate,
+            pixelSize: pxSize,
+            appName: sourceAppName,
+            fallbackDefault: L("长截图 {yyyy}-{MM}-{dd} {HH}.{mm}.{ss}")
+        )
+        panel.nameFieldStringValue = "\(stem).png"
         savePanel = panel
         if let front = NSWorkspace.shared.frontmostApplication, front != .current {
             originalApp = front
@@ -308,6 +392,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             savePanel = nil
             guard response == .OK, let url = panel.url else { return }
             isSaving = true
+            let playsShutter = shutterSound
             Task {
                 let error: Error? = await Task.detached(priority: .userInitiated) {
                     do { try png.write(to: url, options: .atomic); return nil }
@@ -319,6 +404,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                     _ = await NSAlert(error: error).beginSheetModal(for: preview)
                     return
                 }
+                if playsShutter { FeedbackSound.shared.playShutter() }
                 self.onExport?()
                 self.onClose()
             }

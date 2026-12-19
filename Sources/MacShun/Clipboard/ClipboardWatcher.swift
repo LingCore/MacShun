@@ -45,9 +45,9 @@ final class ClipboardWatcher {
     ]
 
     /// 只记录这么大以内的内容，太大的跳过。
-    static let maxTextBytes = 2 * 1024 * 1024
-    static let maxImageBytes = 30 * 1024 * 1024
-    static let maxExtraBytes = 2 * 1024 * 1024
+    nonisolated static let maxTextBytes = 2 * 1024 * 1024
+    nonisolated static let maxImageBytes = 30 * 1024 * 1024
+    nonisolated static let maxExtraBytes = 2 * 1024 * 1024
     /// 超过 64K 字符的长文本不主动读取 RTF/HTML，避免触发来源应用主线程同步延迟渲染卡顿。
     static let maxRichTextUTF16 = 65_536
     /// Word 选区即使文字很短也可能同步生成数百 MB 的 RTF，剪贴板历史中直接保留纯文本（不影响紧接着的原生 ⌘V）。
@@ -55,6 +55,12 @@ final class ClipboardWatcher {
         "com.microsoft.Word",
     ]
     static let gifPasteboardType = NSPasteboard.PasteboardType("com.compuserve.gif")
+    /// 现代浏览器富文本编辑器（如在线文档、表格、笔记）附带的自定义格式载荷，保留以还原结构化粘贴（#698）。
+    static let webCustomPasteboardTypes: [NSPasteboard.PasteboardType] = [
+        NSPasteboard.PasteboardType("org.chromium.web-custom-data"),
+        NSPasteboard.PasteboardType("com.apple.WebKit.custom-pasteboard-data"),
+        NSPasteboard.PasteboardType("org.mozilla.custom-clipdata"),
+    ]
 
     init(store: ClipboardStore, pasteboard: NSPasteboard = .general, config: @escaping () -> ClipboardConfig) {
         self.store = store
@@ -224,9 +230,16 @@ final class ClipboardWatcher {
         // 排除列表里的应用连剪贴板都不读，既保护隐私又避免触发专业软件延迟渲染。
         if let frontBundle, cfg.excludedApps.contains(frontBundle) { return }
         guard let capture = Self.capture(from: pasteboard, recordImages: cfg.recordImages, sourceApp: frontBundle) else { return }
-        guard pasteboard.changeCount == count else { return }
+        guard pasteboard.changeCount == count else {
+            // 读取期间用户又复制了新内容：立刻安排短延迟补采，不白等下一轮长轮询。
+            scheduleQuickCheck()
+            return
+        }
         store.add(capture, maxItems: cfg.maxItems, maxDays: cfg.maxDays, keepDuplicates: cfg.keepDuplicates)
         onLocalCapture?(capture)
+        if cfg.copySound && pasteboard.name == .general {
+            FeedbackSound.shared.playCopy()
+        }
     }
 
     static func capture(from pasteboard: NSPasteboard, recordImages: Bool, sourceApp: String? = nil) -> ClipboardCapture? {
@@ -246,26 +259,69 @@ final class ClipboardWatcher {
             }
         }
 
-        if let text = item.string(forType: .string) {
-            // 超大文本明确拒收，不回落成预览图；空白占位串（部分应用复制图片时附带）则继续检查图片。
+        let rawString = item.string(forType: .string)
+        if let text = rawString {
+            // 超大文本明确拒收，不回落成预览图；空白占位串（部分应用复制图片时附带）则继续检查空白表格或图片。
             guard text.utf8.count <= maxTextBytes else { return nil }
             if text.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
                 let utf8 = Data(text.utf8)
-                var extras: [String: Data] = [:]
                 let skipRich = text.utf16.count > maxRichTextUTF16
                     || (source.map { heavyRichTextApps.contains($0) } == true)
-                if !skipRich {
-                    for type in [NSPasteboard.PasteboardType.rtf, .html] {
-                        if let data = item.data(forType: type), data.count <= maxExtraBytes {
-                            extras[type.rawValue] = data
-                        }
-                    }
-                }
+                let extras = skipRich ? [:] : collectRichExtras(from: item)
                 return ClipboardCapture(
                     kind: .text, text: text, extras: extras,
                     fingerprint: ClipboardStore.fingerprint([Data("text".utf8), utf8]),
                     sourceApp: source
                 )
+            }
+        }
+
+        // 空白表格（#729：Excel/Numbers/浏览器复制的空白单元格仅含制表符/换行，但 HTML/RTF 含表格结构）
+        // 以及仅写入 HTML 未提供纯文本的复制（#711）。
+        let isHeavyApp = source.map { heavyRichTextApps.contains($0) } == true
+        if !isHeavyApp {
+            let hasHTML = types.contains(NSPasteboard.PasteboardType.html.rawValue)
+            let hasRTF = types.contains(NSPasteboard.PasteboardType.rtf.rawValue)
+            let htmlData = hasHTML ? item.data(forType: .html).flatMap { $0.count <= maxExtraBytes ? $0 : nil } : nil
+            let rtfData = hasRTF ? item.data(forType: .rtf).flatMap { $0.count <= maxExtraBytes ? $0 : nil } : nil
+            let hasImagePayload = types.contains(gifPasteboardType.rawValue)
+                || types.contains(NSPasteboard.PasteboardType.png.rawValue)
+                || types.contains(NSPasteboard.PasteboardType.tiff.rawValue)
+
+            if let htmlData, !hasImagePayload,
+               let extracted = extractReadableHTMLText(htmlData),
+               extracted.utf8.count <= maxTextBytes {
+                var extras = collectRichExtras(
+                    from: item,
+                    preloadedHTML: .some(htmlData),
+                    preloadedRTF: hasRTF ? .some(rtfData) : nil
+                )
+                if extras[NSPasteboard.PasteboardType.html.rawValue] == nil {
+                    extras[NSPasteboard.PasteboardType.html.rawValue] = htmlData
+                }
+                return ClipboardCapture(
+                    kind: .text, text: extracted, extras: extras,
+                    fingerprint: ClipboardStore.fingerprint([Data("text".utf8), Data(extracted.utf8)]),
+                    sourceApp: source
+                )
+            }
+
+            if isBlankTablePayload(html: htmlData, rtf: rtfData),
+               let tableText = rawString, !tableText.isEmpty,
+               (tableText.contains("\t") || tableText.contains("\n") || !hasImagePayload) {
+                let extras = collectRichExtras(
+                    from: item,
+                    preloadedHTML: hasHTML ? .some(htmlData) : nil,
+                    preloadedRTF: hasRTF ? .some(rtfData) : nil
+                )
+                if !extras.isEmpty {
+                    let sig = htmlData ?? rtfData ?? Data(tableText.utf8)
+                    return ClipboardCapture(
+                        kind: .text, text: tableText, extras: extras,
+                        fingerprint: ClipboardStore.fingerprint([Data("table".utf8), Data(tableText.utf8), sig]),
+                        sourceApp: source
+                    )
+                }
             }
         }
 
@@ -290,5 +346,51 @@ final class ClipboardWatcher {
             fingerprint: ClipboardStore.fingerprint([Data((png == nil ? "tiff" : "image").utf8), raw]),
             sourceApp: source
         )
+    }
+
+    private static func collectRichExtras(
+        from item: NSPasteboardItem,
+        preloadedHTML: Data?? = nil,
+        preloadedRTF: Data?? = nil
+    ) -> [String: Data] {
+        var extras: [String: Data] = [:]
+        // 若调用方已读取过且因超限丢弃（.some(nil)），不再二次向源应用拉取延迟数据。
+        let rtf: Data? = switch preloadedRTF {
+        case .some(let data): data
+        case .none: item.data(forType: .rtf)
+        }
+        if let rtf, rtf.count <= maxExtraBytes {
+            extras[NSPasteboard.PasteboardType.rtf.rawValue] = rtf
+        }
+        let html: Data? = switch preloadedHTML {
+        case .some(let data): data
+        case .none: item.data(forType: .html)
+        }
+        if let html, html.count <= maxExtraBytes {
+            extras[NSPasteboard.PasteboardType.html.rawValue] = html
+        }
+        for type in webCustomPasteboardTypes {
+            if let data = item.data(forType: type), data.count <= maxExtraBytes {
+                extras[type.rawValue] = data
+            }
+        }
+        return extras
+    }
+
+    private static func extractReadableHTMLText(_ data: Data) -> String? {
+        guard let html = ContentExtractor.decodeText(data) else { return nil }
+        let text = ContentExtractor.htmlText(html).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    private static func isBlankTablePayload(html: Data?, rtf: Data?) -> Bool {
+        if let html, let str = ContentExtractor.decodeText(html),
+           str.range(of: "<table", options: .caseInsensitive) != nil {
+            return true
+        }
+        if let rtf, rtf.range(of: Data("\\trowd".utf8)) != nil {
+            return true
+        }
+        return false
     }
 }

@@ -231,6 +231,31 @@ enum ClipboardBatchSeparator: String, Codable, CaseIterable {
     }
 }
 
+enum ClipboardClickAction: String, Codable, CaseIterable {
+    case selectOnly, preview, copy, paste
+
+    var title: String {
+        switch self {
+        case .selectOnly: L("仅选中（双击粘贴）")
+        case .preview: L("打开或关闭预览")
+        case .copy: L("复制到剪贴板")
+        case .paste: L("直接粘贴")
+        }
+    }
+}
+
+enum ClipboardOpenPosition: String, Codable, CaseIterable {
+    case caret, pointer, last
+
+    var title: String {
+        switch self {
+        case .caret: L("跟随输入光标")
+        case .pointer: L("跟随鼠标指针")
+        case .last: L("记住上次位置")
+        }
+    }
+}
+
 struct ClipboardConfig: Codable, Equatable {
     var enabled = true
     /// 最多保存多少条（固定与分组内的条目不算在内）。
@@ -240,10 +265,27 @@ struct ClipboardConfig: Codable, Equatable {
     var recordImages = true
     /// 开启后每次复制单独成条（0.5 秒内的连续同内容写操作仍自动去抖）。
     var keepDuplicates = false
+    /// 记录新复制内容时播放轻柔提示音。
+    var copySound = false
     /// 默认以纯文本粘贴（Shift+Enter 反过来保留格式粘贴）。
     var pastePlainByDefault = false
-    /// 单击条目即粘贴（类似 Windows 原生剪贴板）。
-    var clickToPaste = false
+    /// 单击列表条目的行为（默认仅选中，双击粘贴）。
+    var clickAction: ClipboardClickAction = .selectOnly
+    /// 兼容旧配置字段与调用方。
+    var clickToPaste: Bool {
+        get { clickAction == .paste }
+        set { clickAction = newValue ? .paste : .selectOnly }
+    }
+    /// 鼠标悬停条目片刻后在侧边显示浮窗预览。
+    var hoverPreview = true
+    /// 鼠标悬停或选中条目时显示右侧快捷操作按钮。
+    var rowButtons = true
+    /// 列表是否默认将固定条目置顶；关闭后按时间混排，关键词搜索时仍临时置顶最多 3 条匹配固定项。
+    var pinnedFirst = true
+    /// 面板打开时的默认位置。
+    var openAt: ClipboardOpenPosition = .caret
+    /// 底部空间不足时向上展开（搜索栏贴底）；关闭后始终向下展开并贴边避让。
+    var flipAbove = true
     /// 从历史粘贴后不将条目移到最前，并在条目上显示已粘贴标记。
     var keepPlaceOnPaste = false
     /// 打开剪贴板面板时默认钉住窗口，方便连续粘贴。
@@ -262,6 +304,10 @@ struct ClipboardConfig: Codable, Equatable {
     var defaultOpenFilter = "all"
     var sync = ClipboardSyncConfig()
 
+    private enum LegacyCodingKeys: String, CodingKey {
+        case clickToPaste
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -272,8 +318,21 @@ struct ClipboardConfig: Codable, Equatable {
         maxDays = min(max(c.value(.maxDays, default: d.maxDays), 0), 3650)
         recordImages = c.value(.recordImages, default: d.recordImages)
         keepDuplicates = c.value(.keepDuplicates, default: d.keepDuplicates)
+        copySound = c.value(.copySound, default: d.copySound)
         pastePlainByDefault = c.value(.pastePlainByDefault, default: d.pastePlainByDefault)
-        clickToPaste = c.value(.clickToPaste, default: d.clickToPaste)
+        if let decoded = try? c.decodeIfPresent(ClipboardClickAction.self, forKey: .clickAction) {
+            clickAction = decoded
+        } else if let legacy = try? decoder.container(keyedBy: LegacyCodingKeys.self),
+                  legacy.value(.clickToPaste, default: false) {
+            clickAction = .paste
+        } else {
+            clickAction = d.clickAction
+        }
+        hoverPreview = c.value(.hoverPreview, default: d.hoverPreview)
+        rowButtons = c.value(.rowButtons, default: d.rowButtons)
+        pinnedFirst = c.value(.pinnedFirst, default: d.pinnedFirst)
+        openAt = c.value(.openAt, default: d.openAt)
+        flipAbove = c.value(.flipAbove, default: d.flipAbove)
         keepPlaceOnPaste = c.value(.keepPlaceOnPaste, default: d.keepPlaceOnPaste)
         openPinned = c.value(.openPinned, default: d.openPinned)
         restorePreview = c.value(.restorePreview, default: d.restorePreview)
@@ -286,6 +345,29 @@ struct ClipboardConfig: Codable, Equatable {
     }
 }
 
+enum FileSearchOpenMode: String, Codable, CaseIterable {
+    case compact, panel
+
+    var title: String {
+        switch self {
+        case .compact: L("紧凑搜索栏")
+        case .panel: L("展开面板")
+        }
+    }
+}
+
+enum FileSearchRepeatAction: String, Codable, CaseIterable {
+    case keep, expandPanel, close
+
+    var title: String {
+        switch self {
+        case .keep: L("保持打开并聚焦")
+        case .expandPanel: L("展开或收起面板")
+        case .close: L("关闭搜索")
+        }
+    }
+}
+
 struct FileSearchConfig: Codable, Equatable {
     /// F1：连按两下 Ctrl 呼出文件搜索
     var enabled = true
@@ -295,7 +377,15 @@ struct FileSearchConfig: Codable, Equatable {
     /// 也搜索外接硬盘
     var includeExternalDrives = true
     var indexedLocations: [FileSearchLocation] = []
-    /// F2：也按文件内容搜（文本、代码、Word、Excel、PowerPoint、PDF）
+    /// 不再搜索的文件夹路径（标准路径）。全局搜索和内容索引都会跳过，主动进入或输入具体路径时仍可访问。
+    var excludedFolders: [String] = []
+    /// 呼出文件搜索时的默认形态（紧凑搜索栏 / 展开面板）。
+    var defaultOpenMode: FileSearchOpenMode = .compact
+    /// 每次重新呼出文件搜索时清空上次输入；关闭时保留上次关键词并全选便于直接覆盖或续改。
+    var clearOnOpen = true
+    /// 搜索框已经打开时再次连按两下 Ctrl 的动作。
+    var repeatShortcutAction: FileSearchRepeatAction = .keep
+    /// F2：也按文件内容搜（文本、代码、Word、Excel、PowerPoint、PDF、RTF、EPUB）
     var searchContents = true
     /// 也认图片（截图、照片）和扫描版 PDF 里的文字
     var searchImageText = true
@@ -309,6 +399,10 @@ struct FileSearchConfig: Codable, Equatable {
         activated = c.value(.activated, default: d.activated)
         includeExternalDrives = c.value(.includeExternalDrives, default: d.includeExternalDrives)
         indexedLocations = c.value(.indexedLocations, default: d.indexedLocations)
+        excludedFolders = c.value(.excludedFolders, default: d.excludedFolders)
+        defaultOpenMode = c.value(.defaultOpenMode, default: d.defaultOpenMode)
+        clearOnOpen = c.value(.clearOnOpen, default: d.clearOnOpen)
+        repeatShortcutAction = c.value(.repeatShortcutAction, default: d.repeatShortcutAction)
         searchContents = c.value(.searchContents, default: d.searchContents)
         searchImageText = c.value(.searchImageText, default: d.searchImageText)
     }
@@ -316,6 +410,20 @@ struct FileSearchConfig: Codable, Equatable {
     mutating func addIndexedLocation(_ location: FileSearchLocation) {
         guard !indexedLocations.contains(where: { $0.matches(location) }) else { return }
         indexedLocations.append(location)
+    }
+
+    @discardableResult
+    mutating func addExcludedFolder(_ path: String) -> Bool {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
+        guard normalized != "/", normalized != home, !excludedFolders.contains(normalized) else { return false }
+        excludedFolders.append(normalized)
+        return true
+    }
+
+    mutating func removeExcludedFolder(_ path: String) {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        excludedFolders.removeAll { $0 == normalized || $0 == path }
     }
 }
 
@@ -442,6 +550,14 @@ struct PerformanceConfig: Codable, Equatable {
 struct CaptureConfig: Codable, Equatable {
     /// 截图默认保存目录（留空时 ⌘S 打开“另存为”对话框；设置后 ⌘S 静默保存，⇧⌘S 另存为）。
     var saveDirectory = ""
+    /// 保存文件名模板（留空使用默认“截图 {yyyy}-{MM}-{dd} {HH}.{mm}.{ss}”）。
+    var filenameTemplate = ""
+    /// 截图默认包含鼠标指针（截图期间可按 M 临时开关而不改动此设置）。
+    var includeCursor = false
+    /// 截图复制或保存成功时播放轻微快门音。
+    var shutterSound = false
+    /// 悬停自动识别框的平滑弹簧过渡动画。
+    var hoverAnimation = true
 
     init() {}
 
@@ -449,6 +565,10 @@ struct CaptureConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CaptureConfig()
         saveDirectory = c.value(.saveDirectory, default: d.saveDirectory)
+        filenameTemplate = c.value(.filenameTemplate, default: d.filenameTemplate)
+        includeCursor = c.value(.includeCursor, default: d.includeCursor)
+        shutterSound = c.value(.shutterSound, default: d.shutterSound)
+        hoverAnimation = c.value(.hoverAnimation, default: d.hoverAnimation)
     }
 }
 

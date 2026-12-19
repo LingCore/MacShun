@@ -242,6 +242,8 @@ final class ClipboardStore: ObservableObject {
         didSet { if maxUnpinnedItems != oldValue { cachedSortedItems = nil } }
     }
     private var archivingTIFF = false
+    private var allowsDuplicates = false
+    private var backgroundWorkSuspended = false
     private var failedArchives = Set<UUID>()
     private let readImageText: @Sendable (URL) -> String?
 
@@ -311,24 +313,57 @@ final class ClipboardStore: ObservableObject {
         items.reduce(0) { $0 + ($1.groupID == id ? 1 : 0) }
     }
 
+    struct SearchResult {
+        let items: [ClipboardItem]
+        /// 按时间排序且输入内容关键词时，临时置顶在分隔线上方的匹配固定条目数（最多 3 条，#781）。
+        let promotedPinnedCount: Int
+        /// 剥离 `@来源` 过滤词后的内容关键词，供行内高亮与居中摘要复用。
+        let contentTerms: [String]
+    }
+
+    func setKeepDuplicates(_ keep: Bool) {
+        allowsDuplicates = keep
+    }
+
     func search(
         _ query: String,
         filter: ClipboardFilter = .all,
         groupID: UUID? = nil,
-        sourceApp: String? = nil
+        sourceApp: String? = nil,
+        pinnedFirst: Bool = true
     ) -> [ClipboardItem] {
+        searchResult(query, filter: filter, groupID: groupID, sourceApp: sourceApp, pinnedFirst: pinnedFirst).items
+    }
+
+    func searchResult(
+        _ query: String,
+        filter: ClipboardFilter = .all,
+        groupID: UUID? = nil,
+        sourceApp: String? = nil,
+        pinnedFirst: Bool = true
+    ) -> SearchResult {
+        let chronological = !pinnedFirst && groupID == nil && filter != .pinned
         let base: [ClipboardItem]
         if let groupID {
             base = items
                 .filter { $0.groupID == groupID && (sourceApp == nil || $0.sourceApp == sourceApp) }
                 .sorted(by: Self.comparePinned)
+        } else if chronological {
+            base = sortedItems
+                .filter { filter.includes($0) && (sourceApp == nil || $0.sourceApp == sourceApp) }
+                .sorted { a, b in
+                    if a.lastUsed != b.lastUsed { return a.lastUsed > b.lastUsed }
+                    return a.id.uuidString < b.id.uuidString
+                }
         } else {
             base = sortedItems.filter { filter.includes($0) && (sourceApp == nil || $0.sourceApp == sourceApp) }
         }
 
         let normalized = query.replacingOccurrences(of: "\u{3000}", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return base }
+        guard !normalized.isEmpty else {
+            return SearchResult(items: base, promotedPinnedCount: 0, contentTerms: [])
+        }
 
         // 拆词：支持 `@应用名` 行内来源过滤（如 `@wx 合同`）与多词 AND 匹配。
         var contentTokens: [String] = []
@@ -341,17 +376,26 @@ final class ClipboardStore: ObservableObject {
                 contentTokens.append(token)
             }
         }
-        guard !contentTokens.isEmpty || !sourceTokens.isEmpty else { return base }
+        guard !contentTokens.isEmpty || !sourceTokens.isEmpty else {
+            return SearchResult(items: base, promotedPinnedCount: 0, contentTerms: [])
+        }
 
         let contentQueries = contentTokens.map { ($0, PinyinIndex.Query($0)) }
-        let sourceQueries = sourceTokens.map { ($0, PinyinIndex.Query($0)) }
+        let sourceQueries: [(normalizedExact: String, requireExact: Bool, query: PinyinIndex.Query)] = sourceTokens.map { token in
+            let norm = Self.normalizeSourceToken(token)
+            let hasExact = !norm.isEmpty && base.contains { Self.exactSourceNames(for: $0).contains(norm) }
+            return (norm, hasExact, PinyinIndex.Query(token))
+        }
 
-        return base.filter { item in
+        let matched = base.filter { item in
             if !sourceQueries.isEmpty {
-                let sourceText = sourceSearchText(for: item)
-                guard !sourceText.isEmpty else { return false }
-                for (_, term) in sourceQueries {
-                    if !matchesSource(sourceText, query: term) { return false }
+                for spec in sourceQueries {
+                    if spec.requireExact {
+                        if !Self.exactSourceNames(for: item).contains(spec.normalizedExact) { return false }
+                    } else {
+                        let sourceText = sourceSearchText(for: item)
+                        guard !sourceText.isEmpty, matchesSource(sourceText, query: spec.query) else { return false }
+                    }
                 }
             }
             guard !contentQueries.isEmpty else { return true }
@@ -369,6 +413,55 @@ final class ClipboardStore: ObservableObject {
             }
             return true
         }
+
+        // 按时间浏览时，输入内容关键词会把最多 3 条命中的固定条目临时置顶（备注命中优先，再按固定顺序，#781）。
+        if chronological, !contentQueries.isEmpty {
+            let pinnedMatches = matched.filter(\.pinned).sorted { a, b in
+                let aNote = Self.matchesAnyNoteQuery(a.note, queries: contentQueries)
+                let bNote = Self.matchesAnyNoteQuery(b.note, queries: contentQueries)
+                if aNote != bNote { return aNote }
+                return Self.comparePinned(a, b)
+            }
+            let promoted = Array(pinnedMatches.prefix(3))
+            if !promoted.isEmpty {
+                let promotedIDs = Set(promoted.map(\.id))
+                let rest = matched.filter { !promotedIDs.contains($0.id) }
+                return SearchResult(items: promoted + rest, promotedPinnedCount: promoted.count, contentTerms: contentTokens)
+            }
+        }
+
+        return SearchResult(items: matched, promotedPinnedCount: 0, contentTerms: contentTokens)
+    }
+
+    private static func normalizeSourceToken(_ raw: String) -> String {
+        raw.lowercased().filter { !$0.isWhitespace }
+    }
+
+    private static func exactSourceNames(for item: ClipboardItem) -> [String] {
+        var names: [String] = []
+        if let app = item.sourceApp {
+            let display = normalizeSourceToken(AppInfo.name(app))
+            if !display.isEmpty { names.append(display) }
+        }
+        if let device = item.sourceDeviceName {
+            let norm = normalizeSourceToken(device)
+            if !norm.isEmpty { names.append(norm) }
+        }
+        return names
+    }
+
+    private static func matchesAnyNoteQuery(_ note: String?, queries: [(String, PinyinIndex.Query)]) -> Bool {
+        guard let note, !note.isEmpty else { return false }
+        var encoded: [UInt8]?
+        for (_, term) in queries {
+            if term.matchesOriginal(note) { return true }
+            if term.asciiBytes != nil {
+                let enc = encoded ?? PinyinIndex.encodeSyllables(note)
+                encoded = enc
+                if PinyinIndex.matchesEncoded(term, encoded: enc) { return true }
+            }
+        }
+        return false
     }
 
     private func searchableText(for item: ClipboardItem) -> String? {
@@ -447,6 +540,7 @@ final class ClipboardStore: ObservableObject {
         keepDuplicates: Bool = false,
         now: Date = Date()
     ) {
+        allowsDuplicates = keepDuplicates
         if maxUnpinnedItems != maxItems || maxDays > 0 { trim(maxItems: maxItems, maxDays: maxDays, now: now) }
 
         let duplicateIndex: Int?
@@ -465,7 +559,9 @@ final class ClipboardStore: ObservableObject {
         }
 
         if let i = duplicateIndex {
-            if capture.kind == .text, !capture.extras.isEmpty || !items[i].extraFiles.isEmpty {
+            // 远端同步仅携带纯文本，重复命中本机富文本条目时保留原有富格式附件；本机重新复制则采用最新格式。
+            let shouldUpdateExtras = !capture.extras.isEmpty || (!items[i].extraFiles.isEmpty && capture.sourceDeviceID == nil)
+            if capture.kind == .text, shouldUpdateExtras {
                 do {
                     // 先写新附件，等清单原子替换后再移除旧文件，中途退出仍可读回原记录。
                     let files = try writeExtras(capture.extras, prefix: UUID())
@@ -539,9 +635,21 @@ final class ClipboardStore: ObservableObject {
         item.imageFile?.hasSuffix(".tiff") == true && !failedArchives.contains(item.id)
     }
 
+    func setBackgroundWorkSuspended(_ suspended: Bool) {
+        backgroundWorkSuspended = suspended
+        if suspended {
+            saveScheduled = false
+            for task in pendingReads.values { task.cancel() }
+            pendingReads.removeAll()
+        } else {
+            archiveNextTIFF()
+            indexNextImage()
+        }
+    }
+
     /// 先让原始 TIFF 可用，串行无损转存 PNG，避免快速复制时同时展开多张大图。
     private func archiveNextTIFF() {
-        guard !archivingTIFF,
+        guard !backgroundWorkSuspended, !archivingTIFF,
               let item = items.first(where: needsArchiving),
               let raw = imageURL(for: item) else { return }
         archivingTIFF = true
@@ -557,9 +665,15 @@ final class ClipboardStore: ObservableObject {
             }.value
             defer {
                 archivingTIFF = false
-                if let limit = maxUnpinnedItems { trim(maxItems: limit) }
-                archiveNextTIFF()
-                indexNextImage()
+                if !backgroundWorkSuspended {
+                    if let limit = maxUnpinnedItems { trim(maxItems: limit) }
+                    archiveNextTIFF()
+                    indexNextImage()
+                }
+            }
+            guard !backgroundWorkSuspended else {
+                try? FileManager.default.removeItem(at: png)
+                return
             }
             guard let i = items.firstIndex(where: { $0.id == item.id }) else {
                 try? FileManager.default.removeItem(at: png)
@@ -572,7 +686,7 @@ final class ClipboardStore: ObservableObject {
             let current = items[i]
             // 先提交新清单，再删除旧文件；退出后可从任一已提交的清单恢复。
             replacedFiles.insert(raw.lastPathComponent)
-            if let j = items.firstIndex(where: { $0.id != current.id && $0.fingerprint == fingerprint }) {
+            if !allowsDuplicates, let j = items.firstIndex(where: { $0.id != current.id && $0.fingerprint == fingerprint }) {
                 var existing = items[j]
                 if current.lastUsed > existing.lastUsed {
                     existing.lastUsed = current.lastUsed
@@ -630,7 +744,7 @@ final class ClipboardStore: ObservableObject {
 
     /// 一次只解码一张。每次从当前历史选取，排队期间被清除、去重或淘汰的图片不会再被添加。
     private func indexNextImage() {
-        guard recognizesImages, !recognizing,
+        guard !backgroundWorkSuspended, recognizesImages, !recognizing,
               let item = items.last(where: {
                   $0.kind == .image && $0.imageText == nil && $0.imageFile != nil && !failedImages.contains($0.id)
                       && !needsArchiving($0)
@@ -640,7 +754,9 @@ final class ClipboardStore: ObservableObject {
             guard let self else { return }
             _ = await recognizedText(for: item.id)
             recognizing = false
-            indexNextImage()
+            if !self.backgroundWorkSuspended {
+                indexNextImage()
+            }
         }
     }
 
@@ -1124,7 +1240,7 @@ final class ClipboardStore: ObservableObject {
     }
 
     private func scheduleSave() {
-        guard !saveScheduled else { return }
+        guard !backgroundWorkSuspended, !saveScheduled else { return }
         saveScheduled = true
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))

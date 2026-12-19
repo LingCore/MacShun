@@ -12,13 +12,64 @@ struct FileSearchFilters {
     var needsMetadata: Bool { !sizes.isEmpty || modifiedSince != nil }
     var isEmpty: Bool { suffixes.isEmpty && excluded.isEmpty && !needsMetadata }
 
+    struct Token: Equatable {
+        let text: String
+        let isQuoted: Bool
+    }
+
+    /// 按空白拆词，同时保留成对引号内的字面量（跳过内部空格拆分与过滤器解析）。
+    /// 未闭合的孤立引号/撇号（如 `James'`）按普通字符保留。
+    static func tokenize(_ text: String) -> [Token] {
+        let pairs: [Character: Character] = ["\"": "\"", "'": "'", "“": "”", "‘": "’"]
+        var tokens: [Token] = []
+        var i = text.startIndex
+        while i < text.endIndex {
+            while i < text.endIndex, text[i].isWhitespace { i = text.index(after: i) }
+            guard i < text.endIndex else { break }
+            let ch = text[i]
+            if let closer = pairs[ch] {
+                let contentStart = text.index(after: i)
+                if let closeIdx = text[contentStart...].firstIndex(of: closer),
+                   closeIdx > contentStart,
+                   text.index(after: closeIdx) == text.endIndex || text[text.index(after: closeIdx)].isWhitespace {
+                    tokens.append(Token(text: String(text[contentStart..<closeIdx]), isQuoted: true))
+                    i = text.index(after: closeIdx)
+                    continue
+                }
+            }
+            let start = i
+            while i < text.endIndex, !text[i].isWhitespace { i = text.index(after: i) }
+            tokens.append(Token(text: String(text[start..<i]), isQuoted: false))
+        }
+        return tokens
+    }
+
     /// 未识别或未写完整的条件保留为普通文字。没有条件时保留原来的空格，供全名精确匹配。
     static func parse(_ text: String, literal: Bool) -> (words: String, filters: Self) {
+        let parsed = parseTokens(text, literal: literal)
+        return (parsed.words, parsed.filters)
+    }
+
+    static func parseTokens(_ text: String, literal: Bool) -> (words: String, tokens: [Token], filters: Self) {
         var filters = Self()
-        guard !literal, text.contains("!") || text.contains("*.") || text.contains(":") else { return (text, filters) }
-        var words: [Substring] = []
-        for token in text.split(whereSeparator: { $0.isWhitespace }) {
-            let folded = String(token).precomposedStringWithCanonicalMapping.lowercased()
+        if literal {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokens = trimmed.isEmpty ? [] : [Token(text: trimmed, isQuoted: true)]
+            return (text, tokens, filters)
+        }
+        let rawTokens = tokenize(text)
+        let hasFilterTrigger = rawTokens.contains { !$0.isQuoted && ($0.text.contains("!") || $0.text.contains("*.") || $0.text.contains(":")) }
+        guard hasFilterTrigger else {
+            let words = rawTokens.contains(where: \.isQuoted) ? rawTokens.map(\.text).joined(separator: " ") : text
+            return (words, rawTokens, filters)
+        }
+        var kept: [Token] = []
+        for token in rawTokens {
+            if token.isQuoted {
+                kept.append(token)
+                continue
+            }
+            let folded = token.text.precomposedStringWithCanonicalMapping.lowercased()
             if folded.hasPrefix("!"), folded.count > 1 {
                 filters.excluded.append(Array(folded.dropFirst().utf8))
                 continue
@@ -37,16 +88,17 @@ struct FileSearchFilters {
             } else if folded.hasPrefix("ext:") {
                 extensions = folded.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false)
             } else {
-                words.append(token)
+                kept.append(token)
                 continue
             }
-            guard !extensions.isEmpty, extensions.allSatisfy(validExtension) else { words.append(token); continue }
+            guard !extensions.isEmpty, extensions.allSatisfy(validExtension) else { kept.append(token); continue }
             for ext in extensions {
                 let suffix = Array(("." + ext).utf8)
                 if !filters.suffixes.contains(suffix) { filters.suffixes.append(suffix) }
             }
         }
-        return (filters.isEmpty ? text : words.joined(separator: " "), filters)
+        let words = filters.isEmpty && !rawTokens.contains(where: \.isQuoted) ? text : kept.map(\.text).joined(separator: " ")
+        return (words, kept, filters)
     }
 
     func accepts(_ metadata: FileSearchMetadata?) -> Bool {

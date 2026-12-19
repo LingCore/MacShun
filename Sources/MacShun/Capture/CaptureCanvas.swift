@@ -14,6 +14,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private(set) var hoverChain: [CGRect] = []
     private(set) var hoverLevel = 0
     private(set) var hoverChanges = 0
+    private var hoverMotion = CaptureHoverMotion()
+    private var hoverLink: CADisplayLink?
+    private var lastHoverPointer: (point: CGPoint, time: CFTimeInterval)?
+    private var hoverAnimationEnabled = true
+    private var shiftUnionTarget: CGRect?
+    private var spaceHeld = false
+    private var spaceCarryLast: CGPoint?
     private var wheelRemainder: CGFloat = 0
     private var parkedState: (selection: CGRect, polygon: CapturePolygon?, annotations: CaptureAnnotations)?
     private(set) var selection: CGRect? {
@@ -37,6 +44,18 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var lineMode: AnnotationLineMode = .straight
     private var arrowMode: AnnotationLineMode = .straight
     private var polylineNodes: [CGPoint] = []
+    private var pathKind: CaptureMark.Kind = .line
+    private var pathIsSpline = false
+    private(set) var isErasing = false
+    private var erasingIndices: Set<Int> = []
+    private var lastErasePoint: CGPoint?
+    static let cornerRadiusSteps: [CGFloat] = [0, 6, 12, 20]
+    private(set) var cornerRadius: CGFloat = 0
+    private(set) var capturedCursor: CapturedCursorOverlay?
+    private(set) var showsCapturedCursor = false
+    private var isLiveSnapshot = true
+    var effectiveCapturedCursor: CapturedCursorOverlay? { (isLiveSnapshot && showsCapturedCursor) ? capturedCursor : nil }
+    var hasEffectiveCursor: Bool { isLiveSnapshot && capturedCursor != nil }
     private var snapAngles = false
     private var optionHeld = false
     private var textStyle = AnnotationLettering(color: .black)
@@ -136,6 +155,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case move(CGRect, CapturePolygon?)
         case resize(CGRect, CaptureSelectionHandle)
         case mark(CaptureMark.Kind, overMark: Int? = nil)
+        case erase
         case moveSelectionVertex(Int, CapturePolygon)
         case moveMark(Int, CaptureMark, vertex: Int? = nil)
         case resizeTextBox(Int, CaptureMark, TextEdge)
@@ -258,6 +278,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         noticeHideWork?.cancel()
         redactionCancelled?.set(true)
         redactionScan?.cancel()
+        hoverLink?.invalidate()
     }
 
     override var wantsUpdateLayer: Bool { !isDocument }
@@ -301,6 +322,83 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         refresh()
     }
 
+    func setHoverAnimationEnabled(_ enabled: Bool) {
+        hoverAnimationEnabled = enabled
+        updateHoverMotionSpeed()
+    }
+
+    func setCapturedCursor(_ cursor: CapturedCursorOverlay?, initiallyShown: Bool) {
+        capturedCursor = cursor
+        showsCapturedCursor = cursor != nil && initiallyShown
+        refresh()
+    }
+
+    private var effectiveHoverSpeed: CaptureHoverMotion.Speed {
+        if !hoverAnimationEnabled || isDocument || SelfTest.isRequested || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            return .off
+        }
+        return .normal
+    }
+
+    private func updateHoverMotionSpeed() {
+        if hoverMotion.setSpeed(effectiveHoverSpeed) {
+            refreshOverlay(dirtyAnnotation: nil)
+        }
+        if !hoverMotion.active { stopHoverAnimation() }
+    }
+
+    private final class HoverDisplayLinkProxy: NSObject {
+        weak var owner: CaptureCanvas?
+        init(_ owner: CaptureCanvas) { self.owner = owner }
+        @objc func step(_ link: CADisplayLink) {
+            MainActor.assumeIsolated {
+                guard let owner else {
+                    link.invalidate()
+                    return
+                }
+                owner.hoverFrame(link)
+            }
+        }
+    }
+
+    private func startHoverAnimationIfNeeded() {
+        guard hoverMotion.active, !isDocument, selection == nil, anchorPoints == nil,
+              let window, window.isVisible, window.screen != nil else {
+            if !hoverMotion.active { stopHoverAnimation() }
+            return
+        }
+        guard hoverLink == nil else { return }
+        let proxy = HoverDisplayLinkProxy(self)
+        let link = window.displayLink(target: proxy, selector: #selector(HoverDisplayLinkProxy.step(_:)))
+        hoverLink = link
+        link.add(to: .main, forMode: .default)
+    }
+
+    func stopHoverAnimation() {
+        hoverLink?.invalidate()
+        hoverLink = nil
+    }
+
+    private func hoverFrame(_ link: CADisplayLink) {
+        guard selection == nil, anchorPoints == nil, drag == nil else {
+            stopHoverAnimation()
+            return
+        }
+        let dt = link.targetTimestamp - link.timestamp
+        if hoverMotion.advance(dtSeconds: dt > 0 ? dt : (1.0 / 60.0)) {
+            refreshOverlay(dirtyAnnotation: nil)
+        }
+        if !hoverMotion.active {
+            stopHoverAnimation()
+        }
+    }
+
+    func setSpaceHeld(_ held: Bool) {
+        guard spaceHeld != held else { return }
+        spaceHeld = held
+        spaceCarryLast = held ? pointer : nil
+    }
+
     /// 切换截图历史快照（`,` / `.`）：替换当前画面并还原对应选区与标注，或回到实时冻结画面。
     func replaceSnapshot(
         photo newPhoto: CaptureImage,
@@ -308,10 +406,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         selection newSelection: CGRect?,
         polygon newPolygon: CapturePolygon?,
         marks newMarks: [CaptureMark],
-        noticeText: String? = nil
+        noticeText: String? = nil,
+        isLive: Bool = true
     ) {
         guard newPhoto.size == bounds.size else { return }
         clearSelection(keepingPointer: true)
+        isLiveSnapshot = isLive
         photo = newPhoto
         windowTargets = targets
         windowRects = targets.map(\.localRect)
@@ -462,6 +562,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if heldDirection?.originalPolygon != nil { stopDirectionRepeat() }
         endAnchors()
         polylineNodes.removeAll()
+        pathIsSpline = false
+        isErasing = false
+        erasingIndices.removeAll()
+        lastErasePoint = nil
+        cornerRadius = 0
         polygon = nil
         selectedAnchor = nil
         selection = nil
@@ -475,6 +580,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         toolbarHidden = false
         if !keepingRatioLock { lockedAspectRatio = nil }
         nudgedWhileSelecting = false
+        spaceHeld = false
+        spaceCarryLast = nil
+        shiftUnionTarget = nil
+        stopHoverAnimation()
+        hoverMotion.reset()
+        lastHoverPointer = nil
         wheelRemainder = 0
         if !keepingParked { parkedState = nil }
         if !keepingPointer {
@@ -497,14 +608,28 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let showsToolbar = isDocument || (mode != .text && selection != nil && !activelyDragging && (!placingAnchors || isPlacingPolygonMark) && !toolbarHidden)
         if showsToolbar {
             toolbar.isHidden = false
+            let activePathStatus: String? = if polylineNodes.isEmpty {
+                nil
+            } else if pathIsSpline {
+                pathKind == .arrow
+                    ? L("单击继续弯折曲线 · 双击或 Enter 完成 · Delete 撤回 · Esc 取消")
+                    : L("单击弯折曲线 · 点起点闭合 · 双击或 Enter 完成 · Esc 取消")
+            } else {
+                pathKind == .arrow
+                    ? L("单击加点 · 双击或 Enter 完成 · Delete 撤回 · Esc 取消")
+                    : L("单击加点 · 点起点闭合 · Enter 完成 · Esc 取消")
+            }
             toolbar.update(tool: tool, canUndo: annotations.canUndo, canRedo: annotations.canRedo,
-                           canScroll: canScroll, hasMarks: !marks.isEmpty, redactionStatus: redactionStatus, hasPolygon: polygon != nil,
+                           canScroll: canScroll, hasMarks: !marks.isEmpty,
+                           isErasing: isErasing, cornerRadius: cornerRadius,
+                           showsCursor: showsCapturedCursor, hasCursor: hasEffectiveCursor,
+                           redactionStatus: redactionStatus, hasPolygon: polygon != nil,
                            anchorStatus: isPlacingPolygonMark ? anchorHint : nil,
-                           pathStatus: polylineNodes.isEmpty ? nil : L("单击加点 · 点起点闭合 · Enter 完成 · Esc 取消"),
+                           pathStatus: activePathStatus,
                            canRemoveAnchor: anchorPoints?.isEmpty == false || !polylineNodes.isEmpty,
                            style: activeAnnotationStyle,
                            lineStyle: activeLineStyle,
-                           lineMode: activeLineMode, allowsPolyline: tool == .line,
+                           lineMode: activeLineMode, allowsPolyline: tool == .line || tool == .arrow,
                            styleOnly: !isDocument && isPlacingPolygonMark)
         } else { loadedToolbar?.isHidden = true }
         var vertexTargets: [CGRect] = []
@@ -604,24 +729,33 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         refreshOverlay(dirtyAnnotation: dirtyAnnotation)
     }
 
+    private var displayedHoverRect: CGRect? {
+        if selection == nil, hoverMotion.speed != .off, !hoverMotion.current.isEmpty {
+            return hoverMotion.current
+        }
+        return hovered
+    }
+
     private func refreshOverlay(dirtyAnnotation: CGRect?) {
         guard let rectangleOverlay, let overlayView else {
             if let dirtyAnnotation { setNeedsDisplay(dirtyAnnotation) } else { needsDisplay = true }
             return
         }
         let rectangular = polygon == nil && anchorPoints == nil
-        let needsDrawing = !rectangular || !polylineNodes.isEmpty || !marks.isEmpty || draft != nil || redaction != nil
-        let area = selection ?? hovered
-        rectangleOverlay.isHidden = !rectangular
-        if rectangular {
+        let showsCursorLayer = effectiveCapturedCursor != nil
+        let needsDrawing = !rectangular || cornerRadius > 0 || showsCursorLayer || !polylineNodes.isEmpty || !marks.isEmpty || draft != nil || redaction != nil || shiftUnionTarget != nil
+        let area = selection ?? displayedHoverRect
+        let usesRoundedOverlay = rectangular && cornerRadius > 0 && selection != nil
+        rectangleOverlay.isHidden = !rectangular || usesRoundedOverlay
+        if rectangular && !usesRoundedOverlay {
             rectangleOverlay.update(area: area, drawsBorder: !needsDrawing, showsHandles: !needsDrawing && showsSelectionHandles)
         }
         if !needsDrawing {
             overlayView.isHidden = true
             return
         }
-        // 标注始终使用画布坐标，但其位图只覆盖选区和边缘控制点；多边形遮罩仍需覆盖整屏。
-        let frame = rectangular ? (area?.insetBy(dx: -5, dy: -5).integral.intersection(bounds) ?? bounds) : bounds
+        // 标注始终使用画布坐标，但其位图只覆盖选区和边缘控制点；多边形、圆角遮罩与 Shift 合并预览需覆盖整屏。
+        let frame = (rectangular && !usesRoundedOverlay && shiftUnionTarget == nil) ? (area?.insetBy(dx: -5, dy: -5).integral.intersection(bounds) ?? bounds) : bounds
         let fullRedraw = overlayView.isHidden || overlayView.frame != frame
         if overlayView.frame != frame {
             overlayView.frame = frame
@@ -774,12 +908,22 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     fileprivate func drawOverlay(in ctx: CGContext, dirtyRect: NSRect) {
-        let area = anchorPoints == nil || isPlacingPolygonMark ? selection ?? hovered : nil
+        let area = anchorPoints == nil || isPlacingPolygonMark ? (selection ?? displayedHoverRect) : nil
+        let clampedCornerRadius: CGFloat = if polygon == nil, let area, selection != nil, cornerRadius > 0 {
+            min(cornerRadius, min(area.width, area.height) / 2)
+        } else {
+            0
+        }
         if rectangleOverlay?.isHidden != false {
             ctx.saveGState()
             ctx.addRect(bounds)
             if let area {
-                if let polygon { ctx.addPath(polygon.path) } else { ctx.addRect(area) }
+                if let polygon { ctx.addPath(polygon.path) }
+                else if clampedCornerRadius > 0 {
+                    ctx.addPath(CGPath(roundedRect: area, cornerWidth: clampedCornerRadius, cornerHeight: clampedCornerRadius, transform: nil))
+                } else {
+                    ctx.addRect(area)
+                }
             }
             ctx.setFillColor(CGColor(gray: 0, alpha: 0.39))
             ctx.drawPath(using: .eoFill)
@@ -794,19 +938,25 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if let polygon {
             ctx.addPath(polygon.path)
             ctx.clip(using: .evenOdd)
+        } else if clampedCornerRadius > 0 {
+            ctx.addPath(CGPath(roundedRect: area, cornerWidth: clampedCornerRadius, cornerHeight: clampedCornerRadius, transform: nil))
+            ctx.clip()
         } else {
             ctx.clip(to: area)
         }
+        if let cursor = effectiveCapturedCursor, cursor.drawRect.intersects(area) {
+            ctx.draw(cursor.image, in: cursor.drawRect)
+        }
         let draggedMark = draft == nil ? nil : drag?.annotationIndex
         var visibleSpotlights: [CaptureMark] = []
-        for (i, mark) in marks.enumerated() where i != editingIndex && i != draggedMark && mark.kind == .spotlight {
+        for (i, mark) in marks.enumerated() where i != editingIndex && i != draggedMark && !erasingIndices.contains(i) && mark.kind == .spotlight {
             visibleSpotlights.append(mark)
         }
         if let draft, draft.kind == .spotlight { visibleSpotlights.append(draft) }
         if !visibleSpotlights.isEmpty {
             CaptureMark.drawSpotlights(visibleSpotlights, within: area, in: ctx)
         }
-        for (i, mark) in marks.enumerated() where i != editingIndex && i != draggedMark && mark.kind != .spotlight {
+        for (i, mark) in marks.enumerated() where i != editingIndex && i != draggedMark && !erasingIndices.contains(i) && mark.kind != .spotlight {
             if mark.selectionBounds.intersects(dirtyRect) { mark.draw(in: ctx, backdrop: photo) }
         }
         if let draft, draft.kind != .spotlight { draft.draw(in: ctx, backdrop: photo) }
@@ -853,6 +1003,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 drawVertices(editableSelectionPolygon.vertices, color: NSColor.systemBlue.cgColor, in: ctx,
                              activeIndex: active)
             }
+        } else if clampedCornerRadius > 0 {
+            let inset = area.insetBy(dx: 1, dy: 1)
+            let r = min(clampedCornerRadius, min(inset.width, inset.height) / 2)
+            ctx.addPath(CGPath(roundedRect: inset, cornerWidth: r, cornerHeight: r, transform: nil))
+            ctx.strokePath()
         } else {
             ctx.stroke(area.insetBy(dx: 1, dy: 1))
         }
@@ -865,6 +1020,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 ctx.setLineWidth(1)
                 ctx.strokeEllipse(in: box)
             }
+        }
+        if let unionTarget = shiftUnionTarget {
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.systemBlue.withAlphaComponent(0.12).cgColor)
+            ctx.fill(unionTarget)
+            ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.setLineDash(phase: 0, lengths: [5, 3])
+            ctx.stroke(unionTarget.insetBy(dx: 0.75, dy: 0.75))
+            ctx.restoreGState()
         }
     }
 
@@ -978,7 +1143,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func canClosePolyline(at point: CGPoint) -> Bool {
-        guard polylineNodes.count >= 3, let first = polylineNodes.first, first != polylineNodes.last else { return false }
+        guard pathKind == .line, polylineNodes.count >= 3, let first = polylineNodes.first, first != polylineNodes.last else { return false }
         return hypot(first.x - point.x, first.y - point.y) <= 9 * screenPoint
     }
 
@@ -991,8 +1156,18 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     private func polylineMark(_ nodes: [CGPoint], closed: Bool) -> CaptureMark? {
         guard nodes.count >= 2, let first = nodes.first, let last = nodes.last else { return nil }
-        return CaptureMark(kind: .line, start: first, end: last, stroke: drawingStroke, customLineStyle: lineStyle,
-                           lineShape: .polyline(interior: Array(nodes.dropFirst().dropLast()), closed: closed))
+        let style = pathKind == .arrow ? arrowStyle : lineStyle
+        let effectiveClosed = pathKind == .line && closed
+        let shape: CaptureLineShape
+        if pathIsSpline {
+            let segments = CaptureLineShape.spline(through: nodes, closed: effectiveClosed)
+            guard !segments.isEmpty else { return nil }
+            shape = .curve(segments, closed: effectiveClosed)
+        } else {
+            shape = .polyline(interior: Array(nodes.dropFirst().dropLast()), closed: effectiveClosed)
+        }
+        return CaptureMark(kind: pathKind, start: first, end: last, stroke: drawingStroke,
+                           customLineStyle: style, lineShape: shape)
     }
 
     private func drawPolyline(in context: CGContext) {
@@ -1011,6 +1186,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             selectedMark = marks.indices.last
         }
         polylineNodes.removeAll()
+        pathIsSpline = false
         refresh()
     }
 
@@ -1073,6 +1249,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func setSelectionPolygon(_ shape: CapturePolygon) {
+        cornerRadius = 0
         polygon = shape
         selection = shape.bounds
     }
@@ -1105,15 +1282,60 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             return
         }
         guard selection == nil, drag == nil else {
+            updateShiftUnionPreview(at: point, triggerProbe: true)
             updateLoupe()
             return
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let prev = lastHoverPointer {
+            let dt = now - prev.time
+            if dt > 0.0005 && dt < 1.0 {
+                let speed = Double(hypot(point.x - prev.point.x, point.y - prev.point.y)) / dt
+                hoverMotion.notePointerMove(pointsPerSecond: speed, dtSeconds: dt)
+            }
+        }
+        lastHoverPointer = (point, now)
         let previous = hovered
         updateHoverChain(at: point, preserveLevel: true)
-        if hovered != previous {
+        hoverMotion.setSpeed(effectiveHoverSpeed)
+        hoverMotion.setTarget(hovered, immediate: false)
+        startHoverAnimationIfNeeded()
+        if hovered != previous || hoverMotion.active {
             refresh()
         } else {
             updateLoupe()
+        }
+    }
+
+    private func unionCandidate(at point: CGPoint, triggerProbe: Bool) -> CGRect? {
+        guard !isDocument, mode == .image, snapAngles, selection != nil, polygon == nil,
+              drag == nil, tool == nil, redaction == nil, !containsSelection(point), bounds.contains(point) else {
+            return nil
+        }
+        let (chain, windowIndex) = CaptureHitChain.hitChain(
+            windows: windowRects,
+            controlsForWindow: { discoveredControls[windowTargets[$0].windowID] ?? [] },
+            at: point,
+            screenBounds: bounds,
+            windowsOnly: windowsOnly
+        )
+        if triggerProbe, !windowsOnly, let windowIndex, windowTargets.indices.contains(windowIndex) {
+            onProbeElement?(windowTargets[windowIndex], point)
+        }
+        guard let candidate = chain.first else { return nil }
+        // 避免误 Shift+点击空白壁纸把整块屏幕吞进来。
+        if CaptureHitChain.rectsNearlyEqual(candidate, bounds),
+           !windowRects.contains(where: { CaptureHitChain.rectsNearlyEqual($0, bounds) }) {
+            return nil
+        }
+        return candidate
+    }
+
+    private func updateShiftUnionPreview(at point: CGPoint?, triggerProbe: Bool) {
+        let next = point.flatMap { unionCandidate(at: $0, triggerProbe: triggerProbe) }
+        if next != shiftUnionTarget {
+            shiftUnionTarget = next
+            refreshOverlay(dirtyAnnotation: nil)
         }
     }
 
@@ -1158,7 +1380,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if !windowsOnly, selection == nil, drag == nil, anchorPoints == nil, let pointer {
             let previous = hovered
             updateHoverChain(at: pointer, preserveLevel: true, triggerProbe: false)
+            hoverMotion.setSpeed(effectiveHoverSpeed)
+            hoverMotion.setTarget(hovered, immediate: false)
+            startHoverAnimationIfNeeded()
             if hovered != previous { refresh() }
+        } else if snapAngles, let pointer {
+            updateShiftUnionPreview(at: pointer, triggerProbe: false)
         }
     }
 
@@ -1171,6 +1398,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let next = min(max(0, hoverLevel + delta), hoverChain.count - 1)
         guard next != hoverLevel else { return }
         hoverLevel = next
+        hoverMotion.setSpeed(effectiveHoverSpeed)
+        hoverMotion.setTarget(hovered, immediate: true)
+        startHoverAnimationIfNeeded()
         refresh()
     }
 
@@ -1179,6 +1409,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         windowsOnly = value
         if changed, selection == nil, drag == nil, anchorPoints == nil, let pointer {
             updateHoverChain(at: pointer, preserveLevel: false)
+            hoverMotion.setSpeed(effectiveHoverSpeed)
+            hoverMotion.setTarget(hovered, immediate: true)
+            startHoverAnimationIfNeeded()
             refresh()
         }
         if announce {
@@ -1187,28 +1420,38 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard !isDocument, selection == nil, drag == nil, anchorPoints == nil, polylineNodes.isEmpty else {
+        guard drag == nil, anchorPoints == nil, polylineNodes.isEmpty, !isEditingText, !isEditingSize else {
             super.scrollWheel(with: event)
             return
         }
-        // 忽略惯性滑动，避免触控板轻滑一次跳过多个层级。
+        let adjustingHover = !isDocument && selection == nil
+        let adjustingStyle = selection != nil && activeAnnotationStyle != nil
+        guard adjustingHover || adjustingStyle else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // 忽略惯性滑动，避免触控板轻滑一次跳过多个层级或档位。
         if !event.momentumPhase.isEmpty { return }
         if event.phase == .ended || event.phase == .cancelled {
             wheelRemainder = 0
             return
         }
+        func applyStep(_ step: Int) {
+            if adjustingHover { stepHoverLevel(step) }
+            else { stepActiveStyle(step) }
+        }
         if event.hasPreciseScrollingDeltas {
             wheelRemainder += event.scrollingDeltaY
-            let threshold: CGFloat = 18
+            let threshold: CGFloat = adjustingHover ? 18 : 24
             while abs(wheelRemainder) >= threshold {
                 let step = wheelRemainder > 0 ? 1 : -1
                 wheelRemainder -= CGFloat(step) * threshold
-                stepHoverLevel(step)
+                applyStep(step)
             }
         } else {
             wheelRemainder = 0
             let delta = event.scrollingDeltaY != 0 ? event.scrollingDeltaY : event.deltaY
-            if delta != 0 { stepHoverLevel(delta > 0 ? 1 : -1) }
+            if delta != 0 { applyStep(delta > 0 ? 1 : -1) }
         }
     }
 
@@ -1229,6 +1472,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) {
         pointer = nil
+        lastHoverPointer = nil
+        shiftUnionTarget = nil
+        stopHoverAnimation()
+        hoverMotion.reset()
         endKeyboardPointer()
         loupe?.isHidden = true
         hoverChain.removeAll()
@@ -1322,7 +1569,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         guard drag == nil, activeLineMode != mode else { return }
         finishPolyline()
         if tool == .line { lineMode = mode }
-        else if tool == .arrow, mode != .polyline { arrowMode = mode }
+        else if tool == .arrow { arrowMode = mode }
         else { return }
         selectedMark = nil
         selectedAnchor = nil
@@ -1509,10 +1756,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case .move, .moveSelectionVertex, .moveMark: return .closedHand
         case .resizeTextBox: return .resizeLeftRight
         case .resize(_, let h): return resizeCursor(h)
-        case .select, .pendingSelect, .mark: return .crosshair
+        case .select, .pendingSelect, .mark, .erase: return .crosshair
         case nil: break
         }
         guard let selection else { return .crosshair }
+        if isErasing { return containsSelection(p) ? .crosshair : .arrow }
         if redaction != nil { return redactionCandidate(at: p) == nil ? .arrow : .pointingHand }
         if let mark = editableTextBox, textEdge(at: p, in: mark.bounds) != nil { return .resizeLeftRight }
         if annotationVertex(at: p) != nil || vertex(at: p, in: editableSelectionPolygon?.vertices) != nil { return .openHand }
@@ -1558,6 +1806,19 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             return
         }
         if !polylineNodes.isEmpty { addPolylineNode(at: start, clicks: event.clickCount); return }
+        if isErasing {
+            if containsSelection(start) {
+                selectedMark = nil
+                selectedAnchor = nil
+                erasingIndices.removeAll()
+                lastErasePoint = start
+                eraseHit(at: start)
+                drag = .erase
+                refresh()
+                cursor(at: start).set()
+            }
+            return
+        }
         if redaction != nil {
             if let box = redactionCandidate(at: start) {
                 annotations.change {
@@ -1597,7 +1858,20 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             return
         }
         let inside = containsSelection(start)
+        // Shift+点击选区外界面元素：合并扩大矩形选区（#776）。
+        if !inside, snapAngles, let currentSelection = selection, polygon == nil, tool == nil, redaction == nil,
+           let target = unionCandidate(at: start, triggerProbe: false) {
+            selection = currentSelection.union(target).intersection(bounds)
+            shiftUnionTarget = nil
+            parkedState = nil
+            onSelectionChanged?()
+            showNotice(L("已合并区域"))
+            refresh()
+            cursor(at: start).set()
+            return
+        }
         let drawingMode = activeLineMode
+        let anyHit = inside ? marks.indices.reversed().first { marks[$0].hit(start) } : nil
         let hit = marks.indices.reversed().first { index in
             let mark = marks[index]
             guard drawingMode == nil || canEditNodes(of: mark) else { return false }
@@ -1654,14 +1928,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                     annotations.change { $0.append(mark) }
                     selectedMark = marks.indices.last
                 }
-            case .line where lineMode == .polyline:
+            case .line where lineMode == .polyline, .arrow where arrowMode == .polyline:
+                pathKind = tool
+                pathIsSpline = false
                 addPolylineNode(at: start, clicks: event.clickCount)
                 return
             default:
-                let overMark = hit.flatMap { index in
-                    drawingMode == .straight || (tool.isBasicShape && marks[index].kind == tool) ? index : nil
-                }
-                drag = .mark(tool, overMark: overMark)
+                drag = .mark(tool, overMark: hit ?? anyHit)
             }
         } else if let selection, let handle = handle(at: start, in: selection) {
             drag = .resize(selection, handle)
@@ -1690,6 +1963,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         } else {
             dismissNotice()
             parkedState = nil
+            stopHoverAnimation()
+            hoverMotion.reset()
             updateHoverChain(at: start, preserveLevel: true)
             drag = .select
         }
@@ -1702,23 +1977,64 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         guard let drag else { return }
         pointer = raw
         let p = CGPoint(x: min(max(0, raw.x), bounds.width), y: min(max(0, raw.y), bounds.height))
+        if spaceHeld {
+            let prev = spaceCarryLast ?? p
+            let rawDx = p.x - prev.x
+            let rawDy = p.y - prev.y
+            spaceCarryLast = p
+            switch drag {
+            case .select:
+                if let sel = selection {
+                    let dx = min(max(rawDx, bounds.minX - sel.minX), bounds.maxX - sel.maxX)
+                    let dy = min(max(rawDy, bounds.minY - sel.minY), bounds.maxY - sel.maxY)
+                    start = CGPoint(x: start.x + dx, y: start.y + dy)
+                    selection = sel.offsetBy(dx: dx, dy: dy)
+                    refresh()
+                    return
+                }
+            case .resize(let old, let h):
+                if let sel = selection {
+                    let dx = min(max(rawDx, bounds.minX - sel.minX), bounds.maxX - sel.maxX)
+                    let dy = min(max(rawDy, bounds.minY - sel.minY), bounds.maxY - sel.maxY)
+                    start = CGPoint(x: start.x + dx, y: start.y + dy)
+                    self.drag = .resize(old.offsetBy(dx: dx, dy: dy), h)
+                    selection = sel.offsetBy(dx: dx, dy: dy)
+                    refresh()
+                    return
+                }
+            case .mark(let kind, _):
+                if !kind.isFreehand, let r = selection, let currentDraft = draft {
+                    let box = currentDraft.bounds
+                    let dx = min(max(rawDx, r.minX - box.minX), r.maxX - box.maxX)
+                    let dy = min(max(rawDy, r.minY - box.minY), r.maxY - box.maxY)
+                    start = CGPoint(x: start.x + dx, y: start.y + dy)
+                    draft = currentDraft.translated(dx: dx, dy: dy)
+                    refresh()
+                    return
+                }
+            default:
+                break
+            }
+        }
         switch drag {
         case .select:
             guard nudgedWhileSelecting || selection != nil || hypot(p.x - start.x, p.y - start.y) >= 3 else { return }
+            let effectiveRatio = lockedAspectRatio ?? (snapAngles ? 1.0 : nil)
             var endPoint = p
-            if !isDocument, !optionHeld, lockedAspectRatio == nil, hypot(p.x - start.x, p.y - start.y) >= 8 {
+            if !isDocument, !optionHeld, effectiveRatio == nil, hypot(p.x - start.x, p.y - start.y) >= 8 {
                 let guides = snapGuides()
                 endPoint = CGPoint(
                     x: CaptureSelectionGeometry.snap(p.x, to: guides.x),
                     y: CaptureSelectionGeometry.snap(p.y, to: guides.y)
                 )
             }
-            selection = CaptureSelectionGeometry.rect(from: start, to: endPoint, in: bounds, aspectRatio: lockedAspectRatio)
+            selection = CaptureSelectionGeometry.rect(from: start, to: endPoint, in: bounds, aspectRatio: effectiveRatio)
         case .pendingSelect:
             guard hypot(p.x - start.x, p.y - start.y) >= 3 || nudgedWhileSelecting else { return }
             clearSelection(keepingPointer: true, keepingRatioLock: true)
             self.drag = .select
-            selection = CaptureSelectionGeometry.rect(from: start, to: p, in: bounds, aspectRatio: lockedAspectRatio)
+            let effectiveRatio = lockedAspectRatio ?? (snapAngles ? 1.0 : nil)
+            selection = CaptureSelectionGeometry.rect(from: start, to: p, in: bounds, aspectRatio: effectiveRatio)
             onSelectionChanged?()
         case .move(let old, let oldPolygon):
             let x = min(max(0, old.minX + (p.x - start.x)), bounds.width - old.width)
@@ -1730,14 +2046,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 selection = CGRect(origin: CGPoint(x: x, y: y), size: old.size)
             }
         case .resize(let old, let h):
+            let effectiveRatio = lockedAspectRatio ?? (snapAngles && old.height > 0 ? old.width / old.height : nil)
             var resized = CaptureSelectionGeometry.resized(
                 from: old,
                 handle: h,
                 delta: CGSize(width: p.x - start.x, height: p.y - start.y),
                 in: bounds,
-                aspectRatio: lockedAspectRatio
+                aspectRatio: effectiveRatio
             )
-            if !isDocument, !optionHeld, lockedAspectRatio == nil {
+            if !isDocument, !optionHeld, effectiveRatio == nil {
                 let guides = snapGuides()
                 resized = CaptureSelectionGeometry.snapResized(resized, handle: h, xGuides: guides.x, yGuides: guides.y, in: bounds)
             }
@@ -1792,6 +2109,19 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             let dx = min(max(p.x - start.x, minDX), maxDX)
             let dy = min(max(p.y - start.y, minDY), maxDY)
             draft = original.translated(dx: dx, dy: dy)
+        case .erase:
+            guard let r = selection else { return }
+            let clamped = CaptureLineShape.clamped(p, in: r)
+            let from = lastErasePoint ?? clamped
+            let dist = hypot(clamped.x - from.x, clamped.y - from.y)
+            let step = max(2, 4 * screenPoint)
+            let steps = max(1, Int(ceil(dist / step)))
+            for i in 1...steps {
+                let t = CGFloat(i) / CGFloat(steps)
+                let sample = CGPoint(x: from.x + (clamped.x - from.x) * t, y: from.y + (clamped.y - from.y) * t)
+                eraseHit(at: sample)
+            }
+            lastErasePoint = clamped
         case .mark(let kind, let overMark):
             guard let r = selection else { return }
             if overMark != nil, hypot(p.x - start.x, p.y - start.y) < 3 * screenPoint {
@@ -1915,6 +2245,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
             stopDirectionRepeat()
+            stopHoverAnimation()
             endKeyboardPointer()
         }
         super.viewWillMove(toWindow: newWindow)
@@ -1939,12 +2270,29 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case .pendingSelect:
             // 选区外单击未拖动：保留原选区不变。
             break
-        case .mark(_, let overMark):
+        case .erase:
+            if !erasingIndices.isEmpty {
+                let removed = erasingIndices
+                erasingIndices.removeAll()
+                annotations.change { list in
+                    list = list.enumerated().filter { !removed.contains($0.offset) }.map(\.element)
+                }
+                if marks.isEmpty { isErasing = false }
+            }
+            lastErasePoint = nil
+        case .mark(let kind, let overMark):
             if let draft, draft.start != draft.end {
                 annotations.change { $0.append(draft) }
                 selectedMark = marks.indices.last
             } else if let overMark {
+                // 拿着画图工具单击已有标注：切到选中它，立刻显示外框、句柄与对应样式（#719）。
+                tool = nil
                 selectedMark = overMark
+            } else if kind.isLine, activeLineMode == .curve, containsSelection(start) {
+                // 曲线模式单击空白处进入连续点击弯折（Catmull-Rom 样条，#785）；拖动则直接画单段贝塞尔曲线。
+                pathKind = kind
+                pathIsSpline = true
+                polylineNodes = [start]
             }
         case .moveMark(let index, _, _), .resizeTextBox(let index, _, _):
             if let draft { annotations.change { $0[index] = draft } }
@@ -1953,9 +2301,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         default: break
         }
         self.drag = nil
+        spaceHeld = false
+        spaceCarryLast = nil
         nudgedWhileSelecting = false
         draft = nil
-        if selection == nil { updateHoverChain(at: p, preserveLevel: false) }
+        if selection == nil {
+            updateHoverChain(at: p, preserveLevel: false)
+            hoverMotion.setSpeed(effectiveHoverSpeed)
+            hoverMotion.setTarget(hovered, immediate: true)
+        }
         refresh()
         cursor(at: p).set()
         if mode == .text, selection != nil { onCopy?() }
@@ -2192,8 +2546,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
         if !polylineNodes.isEmpty {
             switch action {
-            case .undo: polylineNodes.removeLast(); refresh(); return
-            case .cancel: polylineNodes.removeAll(); refresh(); return
+            case .undo:
+                polylineNodes.removeLast()
+                if polylineNodes.isEmpty { pathIsSpline = false }
+                refresh()
+                return
+            case .cancel:
+                polylineNodes.removeAll()
+                pathIsSpline = false
+                refresh()
+                return
             case .redo, .scroll: return
             default: finishPolyline()
             }
@@ -2207,13 +2569,45 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             }
         }
         switch action {
-        case .select: stopRedaction(); tool = nil
+        case .select:
+            stopRedaction()
+            isErasing = false
+            tool = nil
         case .anchors:
+            isErasing = false
             if let onChooseAnchorMode { onChooseAnchorMode() } else { beginAnchors() }
             return
+        case .eraser:
+            guard mode == .image, selection != nil, drag == nil else { return }
+            stopRedaction()
+            selectedMark = nil
+            selectedAnchor = nil
+            tool = nil
+            isErasing.toggle()
+        case .clearAllMarks:
+            guard !marks.isEmpty, drag == nil else { return }
+            annotations.change { $0.removeAll() }
+            selectedMark = nil
+            selectedAnchor = nil
+            isErasing = false
+            showNotice(L("已清除全部标注 · ⌘Z 恢复"))
+        case .roundCorners:
+            guard !isDocument, polygon == nil, selection != nil, drag == nil else { return }
+            let idx = Self.cornerRadiusSteps.firstIndex(of: cornerRadius) ?? 0
+            cornerRadius = Self.cornerRadiusSteps[(idx + 1) % Self.cornerRadiusSteps.count]
+            showNotice(cornerRadius > 0 ? L("圆角 %ld px", Int(cornerRadius.rounded())) : L("圆角已关闭"))
+        case .resetRoundCorners:
+            guard cornerRadius > 0 else { return }
+            cornerRadius = 0
+            showNotice(L("圆角已关闭"))
+        case .cursor:
+            guard !isDocument, hasEffectiveCursor, drag == nil else { return }
+            showsCapturedCursor.toggle()
+            showNotice(showsCapturedCursor ? L("本次截图包含鼠标指针") : L("本次截图隐藏鼠标指针"))
         case .tool(.polygon):
             guard mode == .image, selection != nil, drag == nil else { return }
             stopRedaction()
+            isErasing = false
             selectedMark = nil
             selectedAnchor = nil
             tool = .polygon
@@ -2222,11 +2616,17 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             onPolygonMarkPlacementChanged?(true)
         case .tool(let kind):
             stopRedaction()
+            isErasing = false
             selectedAnchor = nil
+            if let index = selectedMark, marks.indices.contains(index), marks[index].kind != kind {
+                selectedMark = nil
+            }
             tool = tool == kind ? nil : kind
         case .style, .lineEnds, .arrowHead: return
         case .ocr: onCopyText?(); return
-        case .redact: toggleRedaction()
+        case .redact:
+            isErasing = false
+            toggleRedaction()
         case .undo: restoreEdit(annotations.undo())
         case .redo: restoreEdit(annotations.redo())
         case .copy: onCopy?(); return
@@ -2239,6 +2639,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
         refresh()
         window?.makeFirstResponder(self)
+    }
+
+    private func eraseHit(at point: CGPoint) {
+        guard let index = marks.indices.reversed().first(where: { !erasingIndices.contains($0) && marks[$0].hit(point) }) else {
+            return
+        }
+        erasingIndices.insert(index)
     }
 
     private func restoreEdit(_ shape: CapturePolygon?) {
@@ -2331,6 +2738,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             perform(.tool(.mosaic))
         case (KeyCode.zero, []) where selection != nil && drag == nil && mode == .image:
             perform(.tool(.spotlight))
+        case (KeyCode.x, []) where selection != nil && drag == nil && mode == .image:
+            guard !event.isARepeat else { break }
+            perform(.eraser)
+        case (KeyCode.m, []) where !isDocument && hasEffectiveCursor && drag == nil && mode == .image:
+            guard !event.isARepeat else { break }
+            perform(.cursor)
         case (KeyCode.tab, []) where !isDocument && selection == nil && drag == nil,
              (KeyCode.tab, .shift) where !isDocument && selection == nil && drag == nil:
             guard !event.isARepeat else { break }
@@ -2433,12 +2846,22 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 setSelectionPolygon(original)
             case .mark, .moveMark, .resizeTextBox:
                 draft = nil
+            case .erase:
+                erasingIndices.removeAll()
+                lastErasePoint = nil
             }
             self.drag = nil
+            spaceHeld = false
+            spaceCarryLast = nil
             refresh()
             return
         }
         if isDocument {
+            if isErasing {
+                isErasing = false
+                refresh()
+                return
+            }
             if !fromRightClick { onCancel?() }
             return
         }
@@ -2448,6 +2871,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
         if redaction != nil {
             stopRedaction()
+            refresh()
+            return
+        }
+        if isErasing {
+            isErasing = false
             refresh()
             return
         }
@@ -2465,8 +2893,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 showNotice(L("已放弃本次标注 · ⌘Z 恢复"))
             } else {
                 clearSelection(keepingPointer: true)
+                if fromRightClick {
+                    showNotice(L("已取消选区 · 再点一次右键退出截图"))
+                }
             }
-            if let pointer { updateHoverChain(at: pointer, preserveLevel: false) }
+            if let pointer {
+                updateHoverChain(at: pointer, preserveLevel: false)
+                hoverMotion.setSpeed(effectiveHoverSpeed)
+                hoverMotion.setTarget(hovered, immediate: true)
+            }
             refresh()
             return
         }
@@ -2533,6 +2968,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         optionHeld = opt
         if let pointer, drag != nil { updateDrag(to: pointer) }
         else if anchorPoints != nil || !polylineNodes.isEmpty { refreshOverlay(dirtyAnnotation: nil) }
+        else if selection != nil { updateShiftUnionPreview(at: pointer, triggerProbe: true) }
     }
 
     func stopDirectionRepeat() {

@@ -49,6 +49,10 @@ final class OpenHistory {
         defaults?.removeObject(forKey: dialogFoldersKey)
     }
 
+    func hasOpened(_ path: String) -> Bool {
+        entries[path] != nil
+    }
+
     /// 给搜索结果加的分：打开的次数（最多算 6 次），一周内打开过再加一点。
     /// 最多加 24 分，同一匹配等级里优先常用项；全名精确命中的优先级由文件名搜索单独保证。
     func boosts(now: Date = Date()) -> [String: Double] {

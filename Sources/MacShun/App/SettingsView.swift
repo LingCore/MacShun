@@ -378,7 +378,8 @@ struct SettingsView: View {
         case .clipboard:
             ClipboardSettings(config: $configStore.config.clipboard, keyboardShortcuts: configStore.config.keyboard.enabled,
                               store: clipboard.store, sync: clipboard.sync, state: state,
-                              onCopyInviteCode: { clipboard.copySensitiveTextLocally($0) })
+                              onCopyInviteCode: { clipboard.copySensitiveTextLocally($0) },
+                              onRestoreBackup: { try await clipboard.restoreBackup(from: $0) })
         case .fileSearch:
             FileSearchSettings(config: $configStore.config.fileSearch, index: FileIndex.shared, contentIndex: ContentIndex.shared)
         case .window:
@@ -533,6 +534,28 @@ private struct KeyboardSettings: View {
                 captureRow(.image, $config.captureShortcut, other: config.captureTextShortcut)
                 captureRow(.text, $config.captureTextShortcut, other: config.captureShortcut)
                 captureSaveDirectoryRow
+                captureFilenameTemplateRow
+                Toggle(isOn: $capture.includeCursor) {
+                    Text(L("截图包含鼠标指针"))
+                    Text(L("截图期间可随时按 M 临时开关，不影响此默认设置"))
+                }
+                .settingsAnchor(.captureIncludeCursor)
+                Toggle(isOn: Binding(
+                    get: { capture.shutterSound },
+                    set: { enabled in
+                        capture.shutterSound = enabled
+                        if enabled { FeedbackSound.shared.playShutter() }
+                    }
+                )) {
+                    Text(L("截图提示音"))
+                    Text(L("复制或保存截图成功后播放轻快门音"))
+                }
+                .settingsAnchor(.captureShutterSound)
+                Toggle(isOn: $capture.hoverAnimation) {
+                    Text(L("悬停识别框平滑过渡"))
+                    Text(L("移动鼠标自动框选界面元素时采用平滑弹簧动画，减少快速掠过时的闪烁"))
+                }
+                .settingsAnchor(.captureHoverAnimation)
             } header: {
                 Text(L("截图快捷键")).settingsAnchor(.captureShortcuts)
             } footer: {
@@ -584,6 +607,53 @@ private struct KeyboardSettings: View {
             }
         }
         .settingsAnchor(.captureSaveDirectory)
+    }
+
+    private var captureFilenameTemplateRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent(L("文件名格式")) {
+                HStack(spacing: 6) {
+                    TextField(CaptureFileNameTemplate.defaultTemplate, text: $capture.filenameTemplate)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 260)
+                    if !capture.filenameTemplate.isEmpty {
+                        Button { capture.filenameTemplate = "" } label: {
+                            Image(systemName: "xmark").font(.caption.weight(.medium)).frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.chip())
+                        .help(L("恢复默认文件名格式"))
+                        .accessibilityLabel(L("恢复默认文件名格式"))
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach(CaptureFileNameTemplate.placeholders) { item in
+                    Button {
+                        let sep = capture.filenameTemplate.isEmpty || capture.filenameTemplate.hasSuffix("_")
+                            || capture.filenameTemplate.hasSuffix("-") || capture.filenameTemplate.hasSuffix(" ") ? "" : "_"
+                        capture.filenameTemplate += sep + item.token
+                    } label: {
+                        Text("\(item.label) \(item.token)")
+                            .font(.caption)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                    }
+                    .buttonStyle(.chip())
+                }
+                Spacer(minLength: 0)
+            }
+            let sample = CaptureFileNameTemplate.formatStem(
+                capture.filenameTemplate,
+                pixelSize: CGSize(width: 1920, height: 1080),
+                appName: "Finder"
+            ) + ".png"
+            Text(L("预览：%@", sample))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .settingsAnchor(.captureFilenameTemplate)
     }
 
     private func captureRow(_ mode: CaptureMode, _ shortcut: Binding<WinShortcut?>, other: WinShortcut?) -> some View {
@@ -908,13 +978,52 @@ private struct DeviceSettingsEditor: View {
 // MARK: - 剪贴板
 
 private struct ClipboardSettings: View {
+    private static let retentionPresets = [0, 7, 30, 90]
+
     @Binding var config: ClipboardConfig
     let keyboardShortcuts: Bool
     @ObservedObject var store: ClipboardStore
     @ObservedObject var sync: ClipboardSyncService
     @ObservedObject var state: AppState
     let onCopyInviteCode: (String) -> Void
+    let onRestoreBackup: (URL) async throws -> ClipboardBackup.Summary
     @StateObject private var ui = ClipboardSettingsUIState()
+
+    private var isCustomRetention: Bool {
+        ui.editingCustomDays || !Self.retentionPresets.contains(config.maxDays)
+    }
+
+    private var retentionSelection: Binding<Int> {
+        Binding(
+            get: { isCustomRetention ? -1 : config.maxDays },
+            set: { value in
+                if value == -1 {
+                    ui.editingCustomDays = true
+                    if config.maxDays <= 0 { config.maxDays = 14 }
+                } else {
+                    ui.editingCustomDays = false
+                    config.maxDays = value
+                }
+            }
+        )
+    }
+
+    private var customDaysValue: Binding<Int> {
+        Binding(
+            get: { max(1, min(config.maxDays == 0 ? 14 : config.maxDays, 3650)) },
+            set: { config.maxDays = max(1, min($0, 3650)) }
+        )
+    }
+
+    private var copySoundBinding: Binding<Bool> {
+        Binding(
+            get: { config.copySound },
+            set: { enabled in
+                config.copySound = enabled
+                if enabled { FeedbackSound.shared.playCopy(preview: true) }
+            }
+        )
+    }
 
     private var openingHint: String {
         guard config.enabled else { return L("开启后，复制的内容会保存在这台 Mac 上。") }
@@ -962,13 +1071,29 @@ private struct ClipboardSettings: View {
                     ForEach([50, 100, 200, 500, 1000], id: \.self) { Text(L("%ld 条", $0)).tag($0) }
                 }
                 .settingsAnchor(.maxItems)
-                Picker(L("保留时间"), selection: $config.maxDays) {
+                Picker(L("保留时间"), selection: retentionSelection) {
                     Text(L("不限")).tag(0)
                     Text(L("7 天")).tag(7)
                     Text(L("30 天")).tag(30)
                     Text(L("90 天")).tag(90)
+                    Text(L("自定义…")).tag(-1)
                 }
                 .settingsAnchor(.clipboardMaxDays)
+                if isCustomRetention {
+                    LabeledContent(L("自定义保留天数")) {
+                        HStack(spacing: 8) {
+                            TextField("", value: customDaysValue, format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 68)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                            Stepper("", value: customDaysValue, in: 1...3650)
+                                .labelsHidden()
+                            Text(L("天"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Toggle(isOn: $config.recordImages) {
                     Text(L("记录图片"))
                     Text(L("保存复制的图片和动图，在本机识别图中文字以便搜索"))
@@ -979,6 +1104,11 @@ private struct ClipboardSettings: View {
                     Text(L("每次复制单独记录一条，不再合并到已有条目"))
                 }
                 .settingsAnchor(.clipboardKeepDuplicates)
+                Toggle(isOn: copySoundBinding) {
+                    Text(L("复制提示音"))
+                    Text(L("新复制的内容记入历史时播放轻柔提示音"))
+                }
+                .settingsAnchor(.clipboardCopySound)
                 LabeledContent(L("已保存")) {
                     let pinned = store.items.filter(\.pinned).count
                     Text(pinned > 0 ? L("%ld 条，其中固定 %ld 条", store.items.count, pinned) : L("%ld 条", store.items.count))
@@ -993,11 +1123,40 @@ private struct ClipboardSettings: View {
                     Text(L("普通粘贴去除字体和格式，Shift+Enter 保留原格式"))
                 }
                 .settingsAnchor(.clipboardPastePlain)
-                Toggle(isOn: $config.clickToPaste) {
-                    Text(L("单击直接粘贴"))
-                    Text(L("点一下条目即粘贴，按住 ⌘ 或 Shift 点击仍是多选"))
+                Picker(L("单击条目"), selection: $config.clickAction) {
+                    ForEach(ClipboardClickAction.allCases, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
                 }
                 .settingsAnchor(.clipboardClickToPaste)
+                Toggle(isOn: $config.pinnedFirst) {
+                    Text(L("固定条目置顶"))
+                    Text(L("关闭后按最新复制时间混排；搜索关键词时仍会将最多 3 条匹配的固定条目置顶显示"))
+                }
+                .settingsAnchor(.clipboardPinnedFirst)
+                Toggle(isOn: $config.hoverPreview) {
+                    Text(L("悬停预览"))
+                    Text(L("鼠标停在条目上片刻后在侧边显示浮窗预览，可滚动或划词复制"))
+                }
+                .settingsAnchor(.clipboardHoverPreview)
+                Toggle(isOn: $config.rowButtons) {
+                    Text(L("显示行内快捷按钮"))
+                    Text(L("关闭后隐藏条目右侧悬停按钮，仍可通过右键菜单和快捷键操作"))
+                }
+                .settingsAnchor(.clipboardRowButtons)
+                Picker(L("面板打开位置"), selection: $config.openAt) {
+                    ForEach(ClipboardOpenPosition.allCases, id: \.self) { position in
+                        Text(position.title).tag(position)
+                    }
+                }
+                .settingsAnchor(.clipboardOpenAt)
+                if config.openAt != .last {
+                    Toggle(isOn: $config.flipAbove) {
+                        Text(L("底部空间不足时向上展开"))
+                        Text(L("关闭后始终向下展开并贴边避让，搜索栏保持在顶部"))
+                    }
+                    .settingsAnchor(.clipboardFlipAbove)
+                }
                 Toggle(isOn: $config.keepPlaceOnPaste) {
                     Text(L("粘贴后保持位置"))
                     Text(L("从历史粘贴不再把条目顶到最前，并显示已粘贴标记"))
@@ -1132,14 +1291,9 @@ private struct ClipboardSettings: View {
         alert.addButton(withTitle: L("还原")).hasDestructiveAction = true
         alert.addButton(withTitle: L("取消"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        store.saveNow()
-        let dir = store.directory
         Task {
             do {
-                let summary = try await Task.detached(priority: .userInitiated) {
-                    try ClipboardBackup.restoreBackup(from: src, to: dir)
-                }.value
-                store.reloadFromDisk()
+                let summary = try await onRestoreBackup(src)
                 ui.show(L("已还原 %ld 条记录", summary.itemCount))
             } catch {
                 ui.show(error.localizedDescription)
@@ -1162,6 +1316,7 @@ private struct ClipboardSettings: View {
 @MainActor
 private final class ClipboardSettingsUIState: ObservableObject {
     @Published var backupMessage: String?
+    @Published var editingCustomDays = false
     private var clearTask: Task<Void, Never>?
 
     func show(_ message: String) {
@@ -1201,10 +1356,27 @@ private struct FileSearchSettings: View {
                         .nativeButtonHover()
                     }
                 }
+                Picker(L("默认打开样式"), selection: $config.defaultOpenMode) {
+                    ForEach(FileSearchOpenMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .settingsAnchor(.fileSearchOpenMode)
+                Picker(L("打开时再按一次快捷键"), selection: $config.repeatShortcutAction) {
+                    ForEach(FileSearchRepeatAction.allCases, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+                .settingsAnchor(.fileSearchRepeatShortcut)
+                Toggle(isOn: $config.clearOnOpen) {
+                    Text(L("每次呼出清空搜索框"))
+                    Text(L("关闭后再次呼出会保留上次输入的关键词并全选，方便直接改写或继续找"))
+                }
+                .settingsAnchor(.fileSearchClearOnOpen)
                 InfoRow(
                     symbol: "keyboard",
                     title: L("Enter 打开，Ctrl+Enter 在访达中显示"),
-                    detail: L("“项目 报价”可同时匹配目录和文件名。路径末尾加 / 浏览一层，选中文件夹按 ⌘F 可搜索其中所有层级。")
+                    detail: L("“项目 报价”或“~/Desktop 报告”可组合路径与关键词，引号可精确匹配空格。选中文件夹按 ⌘F 可搜索其中所有层级。")
                 )
                 InfoRow(
                     symbol: "line.3.horizontal.decrease",
@@ -1252,7 +1424,7 @@ private struct FileSearchSettings: View {
             Section {
                 Toggle(isOn: $config.searchContents) {
                     Text(L("搜索文件内容"))
-                    Text(L("文本、代码、配置、字幕，以及 Word、Excel、PowerPoint、PDF 里的文字"))
+                    Text(L("文本、代码、配置、字幕，以及 Word、Excel、PowerPoint、PDF、RTF、EPUB 里的文字"))
                 }
                 .settingsAnchor(.fileContents)
                 if config.searchContents {
@@ -1307,7 +1479,65 @@ private struct FileSearchSettings: View {
                     .settingsFooter()
             }
             .disabled(!config.enabled)
+
+            Section {
+                if config.excludedFolders.isEmpty {
+                    InfoRow(
+                        symbol: "eye.slash",
+                        title: L("暂无不搜索的文件夹"),
+                        detail: L("在搜索结果上右键可选择“不再搜索此文件夹”或“不再搜索所在文件夹”，也可在这里手动添加。")
+                    )
+                } else {
+                    ForEach(config.excludedFolders, id: \.self) { path in
+                        excludedFolderRow(path)
+                    }
+                }
+                HStack {
+                    Button(L("添加排除目录…"), action: addExcludedFolder).nativeButtonHover()
+                    Spacer()
+                }
+                .settingsAnchor(.fileSearchExcludedFolders)
+            } header: {
+                Text(L("不搜索的文件夹"))
+            } footer: {
+                Text(L("排除的文件夹不会出现在全局搜索结果和正文索引中；直接输入路径或主动进入该目录仍可浏览。"))
+                    .settingsFooter()
+            }
+            .disabled(!config.enabled)
         }
+    }
+
+    private func excludedFolderRow(_ path: String) -> some View {
+        let name = (path as NSString).lastPathComponent
+        return HStack(spacing: 10) {
+            Image(systemName: "eye.slash")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).lineLimit(1)
+                Text((path as NSString).abbreviatingWithTildeInPath)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+            }
+            .help(path)
+            Spacer(minLength: 8)
+            Button {
+                config.removeExcludedFolder(path)
+            } label: {
+                Image(systemName: "minus.circle").frame(width: 24, height: 22)
+            }
+            .buttonStyle(.chip())
+            .accessibilityLabel(L("恢复搜索“%@”", name))
+            .help(L("恢复搜索“%@”", name))
+        }
+    }
+
+    private func addExcludedFolder() {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.canCreateDirectories = false
+        picker.prompt = L("排除此文件夹")
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        config.addExcludedFolder(url.path)
     }
 
     private func locationRow(_ location: FileSearchLocation) -> some View {

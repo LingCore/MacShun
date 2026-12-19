@@ -122,9 +122,23 @@ final class ContentIndex: ObservableObject {
     private var resultsChanged = false
     /// 上次和别的文件一起读时程序退出了的文件：这次一个一个单独读，再出事就知道是哪个
     private var suspects = Set<String>()
+    /// 写放大与风暴防护：累计变更达到阈值或距上次回收满 30 分钟时才执行 vacuum + WAL 截断。
+    private var mutationsSinceReclaim = 0
+    private var lastReclaimAt: TimeInterval = 0
+    /// 同一已收录文件短时间内被连续反复改写（>= 3 次/60s）时进入 5 分钟冷却，避免日志/状态文件引发写放大循环。
+    private var fileChurn: [String: (count: Int, windowStart: TimeInterval, cooldownUntil: TimeInterval)] = [:]
+    private var consecutiveWriteFailures = 0
+    private var backoffWork: DispatchWorkItem?
+    private static let reclaimMutationThreshold = 64
+    private static let reclaimInterval: TimeInterval = 1800
+    private static let churnWindow: TimeInterval = 60
+    private static let churnThreshold = 3
+    private static let churnCooldown: TimeInterval = 300
 
     /// 程序正在退出：不再开始读新的一批
     private let quitting = Locked(false)
+    /// 搜索面板打开时暂停后台正文提取，避免与实时查询争抢 CPU/I/O。
+    private let panelVisible = Locked(false)
     /// 启停代次：stop(deleteData:) 立即递增，阻止正在运行的 workBatch 在 terminateAllHelpers 之后拉起新一轮子进程。
     private let session = Locked(0)
     private let markerLock = Locked(())
@@ -134,6 +148,8 @@ final class ContentIndex: ObservableObject {
 
     /// 搜索结果只要这些位置下面的（拔掉或者不再包括的外接硬盘上的文件，索引里还有，但不显示）
     private let searchRoots = Locked<[String]>([])
+    /// 用户排除的文件夹，搜索时跳过其下正文命中。
+    private let excludedFolders = Locked<[String]>([])
 
     init(directory: URL) {
         self.directory = directory
@@ -175,6 +191,11 @@ final class ContentIndex: ObservableObject {
             self.textCount = 0
             self.resultsChanged = true
             self.suspects = []
+            self.mutationsSinceReclaim = 0
+            self.fileChurn.removeAll()
+            self.consecutiveWriteFailures = 0
+            self.backoffWork?.cancel()
+            self.backoffWork = nil
             // 关闭搜索连接与删除索引目录放在同一 searchQueue.sync 内，防止并发搜索在删目录前重新打开旧 inode。
             self.searchQueue.sync {
                 self.reader = nil
@@ -194,6 +215,27 @@ final class ContentIndex: ObservableObject {
             return true
         }
         if changed { DispatchQueue.main.async { self.resultsDidChange.send() } }
+    }
+
+    func setExcludedFolders(_ folders: [String]) {
+        let changed = excludedFolders.update { old in
+            guard old != folders else { return false }
+            old = folders
+            return true
+        }
+        if changed { DispatchQueue.main.async { self.resultsDidChange.send() } }
+    }
+
+    /// 搜索框打开期间暂停后台正文读取，收起后立即恢复排队任务。
+    func setPanelVisible(_ visible: Bool) {
+        let changed = panelVisible.update { old in
+            guard old != visible else { return false }
+            old = visible
+            return true
+        }
+        if changed && !visible {
+            workQueue.async { self.scheduleWork() }
+        }
     }
 
     /// 打开“认图片里的文字”时：之前没读出字的 PDF 可能是扫描件，忘掉，下次同步时重新读（认字）
@@ -389,8 +431,13 @@ final class ContentIndex: ObservableObject {
         }
     }
 
-    private func reclaimDiskSpace() {
+    private func reclaimDiskSpace(force: Bool = false) {
         guard let database else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || mutationsSinceReclaim >= Self.reclaimMutationThreshold
+            || (mutationsSinceReclaim > 0 && now - lastReclaimAt >= Self.reclaimInterval) else { return }
+        mutationsSinceReclaim = 0
+        lastReclaimAt = now
         database.execute("PRAGMA incremental_vacuum(200);")
         database.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     }
@@ -421,6 +468,10 @@ final class ContentIndex: ObservableObject {
             // 外接盘分批交来的文件只增不删，不必遍历整个已有索引。
             let removed = !scopes.isEmpty && self.removeMissingNow(present: Set(files), scopes: scopes)
             self.publish(force: removed)
+            if self.backoffWork != nil {
+                self.backoffWork?.cancel()
+                self.backoffWork = nil
+            }
             self.scheduleWork()
         }
     }
@@ -451,8 +502,17 @@ final class ContentIndex: ObservableObject {
         let paths = candidates.map(\.0)
         var docs = try self.documents(for: paths)
         let infos = Self.fileInfos(paths)
+        let now = ProcessInfo.processInfo.systemUptime
+        let excluded = excludedFolders.get()
+        if fileChurn.count > 2048 {
+            fileChurn = fileChurn.filter { $0.value.cooldownUntil > now || now - $0.value.windowStart < Self.churnWindow }
+        }
         for ((path, kind), info) in zip(candidates, infos) {
             guard let info, !info.isDataless else { continue }
+            if !excluded.isEmpty && excluded.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                self.todo[path] = nil
+                continue
+            }
             if info.size == 0 || info.size > kind.maxFileSize {
                 self.todo[path] = nil
                 if let doc = docs.removeValue(forKey: path) {
@@ -461,6 +521,25 @@ final class ContentIndex: ObservableObject {
             } else if let doc = docs[path], doc.mtime == info.mtime, doc.size == info.size {
                 self.todo[path] = nil
             } else {
+                // 已收录文件短时间内频繁反复改写时进入冷却期，避免写放大循环；首次收录或常规修改立即入队。
+                if docs[path] != nil {
+                    if let record = fileChurn[path] {
+                        if now < record.cooldownUntil { continue }
+                        if now - record.windowStart <= Self.churnWindow {
+                            let nextCount = record.count + 1
+                            if nextCount >= Self.churnThreshold {
+                                fileChurn[path] = (nextCount, record.windowStart, now + Self.churnCooldown)
+                                Log.app.notice("内容索引：高频变动文件暂缓 5 分钟重读")
+                                continue
+                            }
+                            fileChurn[path] = (nextCount, record.windowStart, 0)
+                        } else {
+                            fileChurn[path] = (1, now, 0)
+                        }
+                    } else {
+                        fileChurn[path] = (1, now, 0)
+                    }
+                }
                 self.enqueue(path, kind: kind)
             }
         }
@@ -553,7 +632,7 @@ final class ContentIndex: ObservableObject {
                 }
             } catch { return }
             guard self.removeDocuments(outside) else { return }
-            self.reclaimDiskSpace()
+            self.reclaimDiskSpace(force: true)
             Log.app.notice("内容索引：去掉范围外的 \(outside.count, privacy: .public) 个文件")
             self.publish(force: true)
         }
@@ -566,11 +645,28 @@ final class ContentIndex: ObservableObject {
         buckets[kind.rawValue].append(path)
     }
 
+    /// 大批量后台正文读取期间，打开搜索框时先暂停以免与检索争用 I/O；少量增量编辑仍即时入库。
+    private var shouldDeferForVisiblePanel: Bool { panelVisible.get() && todo.count > 16 }
+
     private func scheduleWork() {
-        guard !working, !todo.isEmpty else { return }
+        guard !working, !todo.isEmpty, !shouldDeferForVisiblePanel, backoffWork == nil else { return }
         working = true
         let expectedSession = session.get()
         workQueue.async { self.workBatch(expectedSession: expectedSession) }
+    }
+
+    private func scheduleBackoffRetry(expectedSession: Int) {
+        consecutiveWriteFailures = min(consecutiveWriteFailures + 1, 6)
+        let delays: [TimeInterval] = [2, 8, 30, 120, 300, 300]
+        let delay = delays[min(consecutiveWriteFailures - 1, delays.count - 1)]
+        backoffWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.session.get() == expectedSession else { return }
+            self.backoffWork = nil
+            self.scheduleWork()
+        }
+        backoffWork = work
+        workQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// 读一批文件：先读快的（文本，再 Word、PowerPoint、Excel，最后 PDF）。一批里的文件几个核同时读，
@@ -578,10 +674,12 @@ final class ContentIndex: ObservableObject {
     private func workBatch(expectedSession: Int) {
         working = false
         guard database != nil, session.get() == expectedSession else { return }
+        guard !shouldDeferForVisiblePanel else { return }
         guard !todo.isEmpty else { publish(force: true); return }
         let begin = Date()
+        var writeFailed = false
         while Date().timeIntervalSince(begin) < 0.5 {
-            guard !quitting.get(), session.get() == expectedSession else { return }
+            guard !quitting.get(), !shouldDeferForVisiblePanel, session.get() == expectedSession else { break }
             let tasks = nextTasks()
             guard !tasks.isEmpty else { break }
             tasks.forEach { todo[$0.path] = nil }
@@ -597,13 +695,12 @@ final class ContentIndex: ObservableObject {
                 }
                 return true
             }
-            guard canProceed else { return }
+            guard canProceed else { break }
             let results = Self.read(tasks)
             guard !quitting.get(), session.get() == expectedSession else {
-                try? FileManager.default.removeItem(at: readingMarker)
-                return
+                break
             }
-            transaction {
+            let ok = transaction {
                 for (task, result) in zip(tasks, results) {
                     switch result {
                     case .missing:
@@ -614,9 +711,27 @@ final class ContentIndex: ObservableObject {
                     }
                 }
             }
+            if ok {
+                consecutiveWriteFailures = 0
+                mutationsSinceReclaim += tasks.count
+            } else {
+                // 写事务失败时把已弹出的任务重新放回队列，避免退避重试丢弃这批文件。
+                for task in tasks where todo[task.path] == nil {
+                    todo[task.path] = task.kind
+                    buckets[task.kind.rawValue].append(task.path)
+                }
+                writeFailed = true
+                break
+            }
         }
         try? FileManager.default.removeItem(at: readingMarker)
-        guard session.get() == expectedSession else { return }
+        guard !quitting.get(), session.get() == expectedSession else { return }
+        if shouldDeferForVisiblePanel && !writeFailed { return }
+        if writeFailed {
+            publish(force: false)
+            scheduleBackoffRetry(expectedSession: expectedSession)
+            return
+        }
         if todo.isEmpty {
             reclaimDiskSpace()
             publish(force: true)
@@ -776,7 +891,10 @@ final class ContentIndex: ObservableObject {
                 try autoreleasepool { try remove(id: id, hasText: hasText) }
             }
         }
-        if ok && ids.count >= 16 { reclaimDiskSpace() }
+        if ok {
+            mutationsSinceReclaim += ids.count
+            if ids.count >= 16 { reclaimDiskSpace(force: true) }
+        }
         return ok
     }
 
@@ -874,13 +992,18 @@ final class ContentIndex: ObservableObject {
     /// 按内容搜，结果在主线程上回调。查询太短（一个汉字、两个字母）时直接返回空，免得一个“的”字搜出整个硬盘。
     func search(_ query: String, limit: Int = 30, within folder: String? = nil, options: FileSearchOptions = .init(),
                 cancelled: Locked<Bool> = Locked(false), completion: @escaping ([Hit]) -> Void) {
-        let parsed = FileMatcher.Query(query)
-        guard let match = Self.matchExpression(for: parsed.contentText), limit > 0 else {
+        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             completion([])
             return
         }
         let roots = searchRoots.get().map { Scope(folder: $0, recursive: true) }
         searchQueue.async {
+            guard !cancelled.get() else { return }
+            let parsed = FileMatcher.Query(query).resolvingScopedDirectory(in: nil)
+            guard let match = Self.matchExpression(for: parsed.contentText) else {
+                DispatchQueue.main.async { if !cancelled.get() { completion([]) } }
+                return
+            }
             let hits = self.runSearch(match, query: parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: cancelled)
             DispatchQueue.main.async { if !cancelled.get() { completion(hits) } }
         }
@@ -888,15 +1011,18 @@ final class ContentIndex: ObservableObject {
 
     /// 测试用：同步搜索
     func searchNow(_ query: String, limit: Int = 30, within folder: String? = nil, options: FileSearchOptions = .init()) -> [Hit] {
-        let parsed = FileMatcher.Query(query)
-        guard let match = Self.matchExpression(for: parsed.contentText), limit > 0 else { return [] }
+        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         let roots = searchRoots.get().map { Scope(folder: $0, recursive: true) }
-        return searchQueue.sync { runSearch(match, query: parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: Locked(false)) }
+        return searchQueue.sync {
+            let parsed = FileMatcher.Query(query).resolvingScopedDirectory(in: nil)
+            guard let match = Self.matchExpression(for: parsed.contentText) else { return [] }
+            return runSearch(match, query: parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: Locked(false))
+        }
     }
 
-    /// 测试用：等到排队的文件都读完
+    /// 测试用：等到排队的文件都读完（若因写盘失败进入退避等待，则视为当前批次已空闲）
     func waitUntilIdle() {
-        while workQueue.sync(execute: { !todo.isEmpty || working }) { usleep(5_000) }
+        while workQueue.sync(execute: { working || (!todo.isEmpty && backoffWork == nil) }) { usleep(5_000) }
     }
 
     /// 测试用：收录了内容的文件数（不经过主线程）
@@ -906,7 +1032,13 @@ final class ContentIndex: ObservableObject {
                            limit: Int, options: FileSearchOptions, cancelled: Locked<Bool>) -> [Hit] {
         guard !cancelled.get(), !options.foldersOnly else { return [] }
         let terms = query.contentText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        let selectedFolder = folder.map { Scope(folder: $0, recursive: true) }
+        let selectedFolder = (query.scopedDirectory ?? folder).map { Scope(folder: $0, recursive: true) }
+        // 若主动进入或直接指定某个排除目录本身（或其子目录），则解除该条排除规则；但在其上级目录搜索时仍跳过排除的子目录。
+        let excluded: [String] = {
+            let all = excludedFolders.get()
+            guard let scope = selectedFolder else { return all }
+            return all.filter { !SearchVolume.contains(scope.folder, under: $0) }
+        }()
         let directory = query.filters.isEmpty ? nil : query.directoryInput.map { Scope(folder: $0.folder, recursive: false) }
         let since = options.modified.since(Date())
         if reader == nil {
@@ -941,6 +1073,7 @@ final class ContentIndex: ObservableObject {
             let docID = statement.int(0)
             let path = statement.string(1)
             guard selectedFolder?.contains(path) != false, directory?.contains(path) != false, query.filters.accepts(fileAt: path),
+                  excluded.isEmpty || !excluded.contains(where: { SearchVolume.contains(path, under: $0) }),
                   roots.isEmpty || roots.contains(where: { $0.contains(path) }), options.acceptsKind(path, isFolder: false)
             else { continue }
             let metadata = FileSearchMetadata(modified: statement.double(2), size: statement.int(3))

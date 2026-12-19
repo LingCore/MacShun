@@ -6,11 +6,28 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum ClipboardImage {
+    /// 单张图片像素上限（1 亿像素，约 400 MB RGBA），解码前先从文件头拦截以防高压缩比大图触发内存暴涨。
+    static let maxImagePixels: Int64 = 100_000_000
+
+    static func withinPixelLimit(width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        let (pixels, overflow) = Int64(width).multipliedReportingOverflow(by: Int64(height))
+        return !overflow && pixels <= maxImagePixels
+    }
+
+    static func withinPixelLimit(_ source: CGImageSource) -> Bool {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return false }
+        return withinPixelLimit(width: width, height: height)
+    }
+
     static func size(of data: Data) -> CGSize? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return nil }
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              withinPixelLimit(width: width, height: height) else { return nil }
         let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
         return (5...8).contains(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
     }
@@ -29,7 +46,9 @@ enum ClipboardImage {
     /// 原生 TIFF 可以立即显示和粘贴。后台归档和用户立即请求 PNG 时共用同一个无损编码器。
     static func png(fromTIFF data: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+              withinPixelLimit(source),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              withinPixelLimit(width: image.width, height: image.height) else { return nil }
         let output = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else { return nil }
         let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
@@ -129,7 +148,8 @@ final class ClipboardImageCache {
     }
 
     private nonisolated static func thumbnail(_ url: URL, pixels: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              ClipboardImage.withinPixelLimit(source) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: pixels,

@@ -60,7 +60,11 @@ final class FileSearchController {
     func applyConfig() {
         let cfg = configStore.config.fileSearch
         index.setIndexedLocations(cfg.indexedLocations)
-        if modelLoaded { model.indexedLocations = cfg.indexedLocations }
+        index.setExcludedFolders(cfg.excludedFolders)
+        if modelLoaded {
+            model.indexedLocations = cfg.indexedLocations
+            model.repeatShortcutExpandsPanel = cfg.repeatShortcutAction == .expandPanel
+        }
         if index.includeExternalDrives != cfg.includeExternalDrives {
             index.includeExternalDrives = cfg.includeExternalDrives
             if !cfg.includeExternalDrives { index.clearDriveCache() }
@@ -178,10 +182,26 @@ final class FileSearchController {
         }
     }
 
-    /// 连按两下 Ctrl 打开；已经开着就保留查询，必要时移到指针所在屏幕。
+    /// 连按两下 Ctrl 打开；已经开着时按设置保持打开、展开/收起面板或直接关闭。
     func summon(at pointer: CGPoint = NSEvent.mouseLocation) {
         guard !showingModal else { return }
         guard panelLoaded && panel.isVisible else { show(at: pointer); return }
+        switch configStore.config.fileSearch.repeatShortcutAction {
+        case .close:
+            hide()
+            return
+        case .expandPanel:
+            if !panel.isDraggingFromHandle, let screen = WindowPlacement.pointerScreen(at: pointer),
+               windowPosition.map({ $0.isOn(screen.frame) }) != true {
+                position(on: screen)
+            }
+            model.toggleExpanded()
+            resize()
+            panel.makeKeyAndOrderFront(nil)
+            return
+        case .keep:
+            break
+        }
         if !panel.isDraggingFromHandle, let screen = WindowPlacement.pointerScreen(at: pointer),
            windowPosition.map({ $0.isOn(screen.frame) }) != true {
             position(on: screen)
@@ -191,21 +211,32 @@ final class FileSearchController {
     }
 
     func show(at pointer: CGPoint = NSEvent.mouseLocation) {
-        guard configStore.config.fileSearch.enabled else { return }
+        let cfg = configStore.config.fileSearch
+        guard cfg.enabled else { return }
         cancelFileTypesFade()
         let screen = WindowPlacement.pointerScreen(at: pointer)
-        if !configStore.config.fileSearch.activated {
+        if !cfg.activated {
             configStore.config.fileSearch.activated = true
         }
-        index.includeExternalDrives = configStore.config.fileSearch.includeExternalDrives
-        index.setIndexedLocations(configStore.config.fileSearch.indexedLocations)
-        model.indexedLocations = configStore.config.fileSearch.indexedLocations
+        index.includeExternalDrives = cfg.includeExternalDrives
+        index.setIndexedLocations(cfg.indexedLocations)
+        index.setExcludedFolders(cfg.excludedFolders)
+        model.indexedLocations = cfg.indexedLocations
+        model.repeatShortcutExpandsPanel = cfg.repeatShortcutAction == .expandPanel
         index.start()
         dialogNavigation?.cancel()
         dialog = FileDialogTarget.focused()
         model.finderFolder = dialog == nil ? FinderSearchFolder.current() : nil
         let dialogFolder = dialog == nil ? nil : FinderSearchFolder.forFileDialog()
-        model.prepareForShow(inFileDialog: dialog != nil, dialogFinderFolder: dialogFolder)
+        let clipboardFolder = dialog == nil ? nil : FileDialogTarget.clipboardFolderSuggestion()
+        model.prepareForShow(
+            inFileDialog: dialog != nil,
+            isSavePanel: dialog?.isSavePanel == true,
+            dialogFinderFolder: dialogFolder,
+            dialogClipboardFolder: clipboardFolder,
+            preserveQuery: !cfg.clearOnOpen && dialog == nil,
+            openExpanded: cfg.defaultOpenMode == .panel && dialog == nil
+        )
         let target = model.preferredCompactHeights
         model.compactPresentation = .init(visible: animatesCompactTypeStrip ? .init() : target, target: target)
         model.isShown = true
@@ -355,6 +386,7 @@ final class FileSearchController {
         let cfg = configStore.config.fileSearch
         let model = FileSearchModel(index: index, contentIndex: contentIndex, pinDefaults: SelfTest.isRequested ? nil : .standard)
         model.indexedLocations = cfg.indexedLocations
+        model.repeatShortcutExpandsPanel = cfg.repeatShortcutAction == .expandPanel
         model.searchesContent = cfg.enabled && cfg.activated && cfg.searchContents
         model.history = history
         model.onAction = { [weak self] result, action in self?.perform(action, on: result) }
@@ -379,12 +411,32 @@ final class FileSearchController {
         }
         model.onSaveFilters = { [weak self] in self?.saveFilters() }
         model.onEditBounds = { [weak self] kind in self?.editBounds(kind) }
+        model.onExcludeFolder = { [weak self] path in
+            guard let self else { return }
+            self.configStore.config.fileSearch.addExcludedFolder(path)
+            self.index.setExcludedFolders(self.configStore.config.fileSearch.excludedFolders)
+        }
+        model.onUndoExcludeFolder = { [weak self] path in
+            guard let self else { return }
+            self.configStore.config.fileSearch.removeExcludedFolder(path)
+            self.index.setExcludedFolders(self.configStore.config.fileSearch.excludedFolders)
+        }
+        model.onReplaceExcludedFolder = { [weak self] oldPath, newPath in
+            guard let self else { return }
+            self.configStore.config.fileSearch.removeExcludedFolder(oldPath)
+            self.configStore.config.fileSearch.addExcludedFolder(newPath)
+            self.index.setExcludedFolders(self.configStore.config.fileSearch.excludedFolders)
+        }
         // 结果多少变了，面板跟着变高变矮
         model.$rows.combineLatest(model.$query, index.$isIndexing, model.$searchingContent)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.resize() }
             .store(in: &subscriptions)
         model.$isPreviewing.combineLatest(model.$folder, model.$isExpanded, model.$scope)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.resize() }
+            .store(in: &subscriptions)
+        model.$excludedBanner
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.resize() }
             .store(in: &subscriptions)
@@ -558,7 +610,8 @@ final class FileSearchController {
     private var preferredHeight: CGFloat {
         if model.isExpanded { return expandedGeometry?.size.height ?? FileSearchExpandedGeometry.defaultSize.height }
         let visible = model.compactLayout.visible
-        let header = FileSearchView.compactHeaderHeight(inFolder: model.folder != nil, typeAreaHeight: visible.fileTypes)
+        let header = FileSearchView.compactHeaderHeight(inFolder: model.folder != nil, typeAreaHeight: visible.fileTypes,
+                                                        hasExcludedBanner: model.excludedBanner != nil)
         return header + FileSearchView.margin * 2 + visible.results
     }
 
@@ -576,7 +629,8 @@ final class FileSearchController {
     private func updateCompactPresentation(at position: FileSearchWindowPosition, on screen: NSScreen?) {
         var target = model.preferredCompactHeights
         if let workArea = screen?.visibleFrame, !model.isExpanded {
-            let header = FileSearchView.compactHeaderHeight(inFolder: model.folder != nil, typeAreaHeight: target.fileTypes)
+            let header = FileSearchView.compactHeaderHeight(inFolder: model.folder != nil, typeAreaHeight: target.fileTypes,
+                                                            hasExcludedBanner: model.excludedBanner != nil)
                 + FileSearchView.margin * 2
             let usableBelow = min(position.point.y, workArea.maxY) - workArea.minY
             // Allow one row and its footer even at the bottom of a display. More rows scroll inside that space.
@@ -827,9 +881,17 @@ enum FileRowButton: Hashable {
 /// 搜索框的数据和操作。
 @MainActor
 final class FileSearchModel: ObservableObject {
+    struct ExcludedFolderBanner: Equatable {
+        let path: String
+        let parentPath: String?
+
+        var folderName: String { (path as NSString).lastPathComponent }
+    }
+
     @Published var query = "" {
         didSet {
             if !changingFolder { pageLimit = Self.pageSize }
+            clearDeferredRefresh()
             closeQuickLook(refocus: false)
             cancelDelete()
             pendingSelectionAction = nil
@@ -900,7 +962,11 @@ final class FileSearchModel: ObservableObject {
     @Published var selection = 0
     @Published private(set) var isPreviewing = false
     @Published private(set) var focusToken = 0
+    @Published private(set) var selectAllToken = 0
     @Published private(set) var isExpanded = false
+    @Published var repeatShortcutExpandsPanel = false
+    @Published private(set) var hasDeferredRefresh = false
+    @Published private(set) var excludedBanner: ExcludedFolderBanner?
     private let panelDefaults: UserDefaults?
     @Published var showsPanelFilters = true {
         didSet { panelDefaults?.set(showsPanelFilters, forKey: "fileSearch.panelFiltersVisible") }
@@ -972,10 +1038,13 @@ final class FileSearchModel: ObservableObject {
     }
 
     @Published private(set) var inFileDialog = false
+    private(set) var isSavePanel = false
     @Published var finderAccessDenied = false
     private var dialogFolderRows: [LauncherRow] = []
+    private var dialogClipboardFolder: URL?
     private var primaryAction: FileAction { inFileDialog ? .goToFolder : .open }
     var includesSystemFeatures: Bool { folder == nil && !inFileDialog }
+    var showsHomophoneBanner: Bool { rows.contains { $0.file?.isHomophone == true } }
 
     var availableScopes: [FileSearchScope] {
         if inFileDialog && folder == nil { return searchesContent ? [.all, .files, .contents] : [.files] }
@@ -990,7 +1059,8 @@ final class FileSearchModel: ObservableObject {
         let showsFileTypes = folder == nil && !inFileDialog && effectiveScope == .files
         return .init(fileTypes: showsFileTypes ? FileSearchView.fileTypeAreaHeight : 0,
                      results: FileSearchView.resultAreaHeight(resultCount: rows.count, hasSectionHeader: showsPinnedFolders || contentStart != nil,
-                                                             showsStatus: showsStatus, previewing: isPreviewing))
+                                                             showsStatus: showsStatus, previewing: isPreviewing,
+                                                             showsHomophoneBanner: showsHomophoneBanner))
     }
     var compactLayout: CompactSearchPresentation {
         if let compactPresentation { return compactPresentation }
@@ -1021,8 +1091,14 @@ final class FileSearchModel: ObservableObject {
     }
     /// 内容搜索已经发出去、结果还没回来
     @Published private(set) var searchingContent = false
-    /// 鼠标停在哪一条上（各行自行局部响应悬停，不再触发整个面板重绘）。
-    var hoveredPath: String?
+    /// 鼠标停在哪一条上（各行自行局部响应悬停，不再触发整个面板重绘）。移开后补刷悬停期间暂缓的结果。
+    var hoveredPath: String? {
+        didSet {
+            if hoveredPath == nil && hasDeferredRefresh {
+                flushDeferredRefresh()
+            }
+        }
+    }
     /// 点了一次“删除”的那一条，等着再点一次“确定删除”（过几秒自动取消）
     @Published private(set) var confirmingDelete: String?
     /// 自测用：显示着的按钮在窗口里的位置（左上角为原点）
@@ -1030,8 +1106,13 @@ final class FileSearchModel: ObservableObject {
     /// 搜索框开着
     var isShown = false {
         didSet {
-            if isShown != oldValue { index.setPanelVisible(isShown) }
+            if isShown != oldValue {
+                index.setPanelVisible(isShown)
+                contentIndex.setPanelVisible(isShown)
+            }
             if !isShown {
+                clearDeferredRefresh()
+                dismissExcludedBanner()
                 closeQuickLook(refocus: false)
                 pendingSelectionAction = nil
                 pendingStaleClear?.cancel()
@@ -1072,12 +1153,18 @@ final class FileSearchModel: ObservableObject {
     var onAddLocation: (String) -> Void = { _ in }
     var onSaveFilters: () -> Void = {}
     var onEditBounds: (FileSearchRangeKind) -> Void = { _ in }
+    var onExcludeFolder: (String) -> Void = { _ in }
+    var onUndoExcludeFolder: (String) -> Void = { _ in }
+    var onReplaceExcludedFolder: (String, String) -> Void = { _, _ in }
 
     var finderFolder: FinderSearchFolder?
     @Published private(set) var directoryStatus: FileNameSearch.DirectoryStatus?
     private var parsedQuery = FileMatcher.Query("")
     @Published private var activeNameSearch: Locked<Bool>?
     private var namesNeedRefresh = false
+    private var deferredNameRefresh = false
+    private var deferredContentRefresh = false
+    private var excludedBannerTimeout: DispatchWorkItem?
     private var pendingStaleClear: DispatchWorkItem?
     private var pendingIndexRefresh: DispatchWorkItem?
     private var nameResults: [FileSearchResult] = []
@@ -1129,6 +1216,12 @@ final class FileSearchModel: ObservableObject {
                     self.refreshFolderCoverage()
                     guard self.searchesNames,
                           !self.query.isEmpty || self.folder != nil || self.hasPanelFilters else { return }
+                    // 鼠标停在结果列表上时暂缓重排，避免正要点击的行突然跳走；移开指针后立刻刷新。
+                    if self.hoveredPath != nil && !self.rows.isEmpty {
+                        self.deferredNameRefresh = true
+                        if !self.hasDeferredRefresh { self.hasDeferredRefresh = true }
+                        return
+                    }
                     // 只重搜文件名：内容搜索不跟着重来，不然文件一直在变时（扫描外接硬盘、装依赖）内容结果总被丢掉
                     if self.activeNameSearch == nil {
                         self.searchNames(resetSelection: false)
@@ -1145,10 +1238,36 @@ final class FileSearchModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.isShown, self.searchesTextForQuery else { return }
+                if self.hoveredPath != nil && !self.rows.isEmpty {
+                    self.deferredContentRefresh = true
+                    if !self.hasDeferredRefresh { self.hasDeferredRefresh = true }
+                    return
+                }
                 if self.searchingContent { self.contentNeedsRefresh = true }
                 else { self.scheduleContentSearch() }
             }
             .store(in: &subscriptions)
+    }
+
+    func flushDeferredRefresh() {
+        let needsNames = deferredNameRefresh
+        let needsContent = deferredContentRefresh
+        clearDeferredRefresh()
+        guard isShown else { return }
+        if needsNames && searchesNames && (!query.isEmpty || folder != nil || hasPanelFilters) {
+            if activeNameSearch == nil { searchNames(resetSelection: false) }
+            else { namesNeedRefresh = true }
+        }
+        if needsContent && searchesTextForQuery {
+            if searchingContent { contentNeedsRefresh = true }
+            else { scheduleContentSearch() }
+        }
+    }
+
+    private func clearDeferredRefresh() {
+        deferredNameRefresh = false
+        deferredContentRefresh = false
+        if hasDeferredRefresh { hasDeferredRefresh = false }
     }
 
     private var searchesTextForQuery: Bool {
@@ -1198,20 +1317,30 @@ final class FileSearchModel: ObservableObject {
             && rows.isEmpty
     }
 
-    func prepareForShow(inFileDialog: Bool = false, dialogFinderFolder: FinderSearchFolder? = nil) {
+    func prepareForShow(inFileDialog: Bool = false, isSavePanel: Bool = false,
+                        dialogFinderFolder: FinderSearchFolder? = nil, dialogClipboardFolder: URL? = nil,
+                        preserveQuery: Bool = false, openExpanded: Bool = false) {
+        let keptQuery = preserveQuery ? query : ""
         self.inFileDialog = inFileDialog
+        self.isSavePanel = inFileDialog && isSavePanel
+        self.dialogClipboardFolder = inFileDialog ? dialogClipboardFolder : nil
         finderAccessDenied = false
         dialogFolderRows = inFileDialog ? dialogSuggestions(finder: dialogFinderFolder) : []
         returnPoints.removeAll()
+        clearDeferredRefresh()
+        dismissExcludedBanner()
         hoveredPath = nil
-        isExpanded = false
-        usesPanelResults = false
+        isExpanded = openExpanded
+        usesPanelResults = openExpanded
         changingFolder = true
         fileScopeKinds = false
         panelOptions = FileSearchOptions()
         filterFolder = nil
         changingFolder = false
-        navigate(to: nil, query: "", scope: .files, selecting: nil)
+        navigate(to: nil, query: keptQuery, scope: .files, selecting: nil)
+        if preserveQuery && !keptQuery.isEmpty {
+            selectAllToken += 1
+        }
     }
 
     private func dialogSuggestions(finder: FinderSearchFolder?) -> [LauncherRow] {
@@ -1226,6 +1355,9 @@ final class FileSearchModel: ObservableObject {
         if let finder {
             if let path = finder.path { append(path: path, name: finder.title, source: .finder) }
             else if let id = finder.windowID { rows.append(.finderWindow(id, finder.title)) }
+        }
+        if let clip = dialogClipboardFolder {
+            append(path: clip.path, name: clip.lastPathComponent, source: .clipboard)
         }
         for folder in pins.folders { append(path: folder.path, name: folder.name, source: .pinned) }
         for path in history?.recentDialogFolders ?? [] { append(path: path, name: nil, source: .recent) }
@@ -1485,8 +1617,16 @@ final class FileSearchModel: ObservableObject {
         let selectedID = resetSelection ? nil : selectedRow?.id
         defer {
             let kept = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
-            selection = kept ?? 0
-            if kept == nil { closeQuickLook() }
+            if let kept {
+                selection = kept
+            } else if !resetSelection, selectedID != nil, !rows.isEmpty {
+                selection = min(selection, rows.count - 1)
+                pendingSelectionAction = nil
+                closeQuickLook()
+            } else {
+                selection = 0
+                closeQuickLook()
+            }
         }
         if inFileDialog && showsHomeFolders {
             hasMoreResults = false
@@ -1498,7 +1638,13 @@ final class FileSearchModel: ObservableObject {
             rows = pins.folders.map(LauncherRow.project)
             return
         }
-        let namesFound = nameResultsQuery == query ? nameResults : []
+        let rawNamesFound = nameResultsQuery == query ? nameResults : []
+        let namesFound: [FileSearchResult] = if inFileDialog && isSavePanel && panelOptions.order == .relevance {
+            // 存储面板主要为了选保存目录，同相关度列表里把文件夹排在前面。
+            rawNamesFound.filter(\.canSearchInside) + rawNamesFound.filter { !$0.canSearchInside }
+        } else {
+            rawNamesFound
+        }
         let contentsFound = searchesTextForQuery && contentResultsQuery == query ? contentResults : []
         if usesPanelResults {
             mergePanelResults(names: searchesNames ? namesFound : [], contents: contentsFound)
@@ -1613,6 +1759,14 @@ final class FileSearchModel: ObservableObject {
             move(event.keyCode == KeyCode.pageUp ? -visiblePageRows : visiblePageRows)
             return true
         }
+        if modifiers == .command && (event.keyCode == KeyCode.upArrow || event.keyCode == KeyCode.downArrow) {
+            selectBoundary(first: event.keyCode == KeyCode.upArrow)
+            return true
+        }
+        if modifiers.isEmpty && (query.isEmpty || isPreviewing) && (event.keyCode == KeyCode.home || event.keyCode == KeyCode.end) {
+            selectBoundary(first: event.keyCode == KeyCode.home)
+            return true
+        }
         return false
     }
 
@@ -1647,8 +1801,21 @@ final class FileSearchModel: ObservableObject {
         guard !rows.isEmpty else { return }
         if isPreviewing {
             if let next = adjacentPreviewIndex(delta) { selection = next }
+        } else if delta == 1 || delta == -1 {
+            selection = (selection + delta + rows.count) % rows.count
         } else {
             selection = min(max(selection + delta, 0), rows.count - 1)
+        }
+    }
+
+    func selectBoundary(first: Bool) {
+        restoreFolderSelection = nil
+        guard !rows.isEmpty else { return }
+        if isPreviewing {
+            let target = first ? rows.firstIndex(where: { $0.file != nil }) : rows.lastIndex(where: { $0.file != nil })
+            if let target { selection = target }
+        } else {
+            selection = first ? 0 : rows.count - 1
         }
     }
 
@@ -1743,10 +1910,79 @@ final class FileSearchModel: ObservableObject {
         } else {
             pinItem = nil
         }
-        return FileContextMenu.make(for: result, inFileDialog: inFileDialog, pinItem: pinItem, searchInside: { [weak self] in self?.searchInside(result) },
+        let excludeFolderItem: NSMenuItem?
+        if !inFileDialog {
+            let target = result.canSearchInside ? result.path : (result.path as NSString).deletingLastPathComponent
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            if !target.isEmpty && target != "/" && target != home {
+                let title = result.canSearchInside ? L("不再搜索此文件夹") : L("不再搜索所在文件夹")
+                excludeFolderItem = ActionMenuItem(title, symbol: "eye.slash") { [weak self] in
+                    self?.excludeFolder(target)
+                }
+            } else {
+                excludeFolderItem = nil
+            }
+        } else {
+            excludeFolderItem = nil
+        }
+        return FileContextMenu.make(for: result, inFileDialog: inFileDialog, pinItem: pinItem,
+                                    excludeFolderItem: excludeFolderItem,
+                                    searchInside: { [weak self] in self?.searchInside(result) },
                                     preview: { [weak self] in self?.showQuickLook(result) }) { [weak self] action in
             self?.onAction(result, action)
         }
+    }
+
+    func excludeFolder(_ path: String) {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        guard !normalized.isEmpty, normalized != "/", normalized != home else { return }
+        onExcludeFolder(normalized)
+        removeUnderFolder(normalized)
+        let parent = (normalized as NSString).deletingLastPathComponent
+        let validParent = (!parent.isEmpty && parent != "/" && parent != home && parent != normalized) ? parent : nil
+        showExcludedBanner(.init(path: normalized, parentPath: validParent))
+    }
+
+    func undoExcludedFolder() {
+        guard let banner = excludedBanner else { return }
+        dismissExcludedBanner()
+        onUndoExcludeFolder(banner.path)
+        if isShown {
+            searchNames(resetSelection: false)
+            scheduleContentSearch()
+        }
+    }
+
+    func broadenExcludedFolderToParent() {
+        guard let banner = excludedBanner, let parent = banner.parentPath else { return }
+        onReplaceExcludedFolder(banner.path, parent)
+        removeUnderFolder(parent)
+        let grandParent = (parent as NSString).deletingLastPathComponent
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let validGrandParent = (!grandParent.isEmpty && grandParent != "/" && grandParent != home && grandParent != parent)
+            ? grandParent : nil
+        showExcludedBanner(.init(path: parent, parentPath: validGrandParent))
+    }
+
+    func dismissExcludedBanner() {
+        excludedBannerTimeout?.cancel()
+        excludedBannerTimeout = nil
+        if excludedBanner != nil { excludedBanner = nil }
+    }
+
+    private func showExcludedBanner(_ banner: ExcludedFolderBanner) {
+        excludedBannerTimeout?.cancel()
+        excludedBanner = banner
+        let timeout = DispatchWorkItem { [weak self] in self?.dismissExcludedBanner() }
+        excludedBannerTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+    }
+
+    private func removeUnderFolder(_ folderPath: String) {
+        nameResults.removeAll { SearchVolume.contains($0.path, under: folderPath) }
+        contentResults.removeAll { SearchVolume.contains($0.path, under: folderPath) }
+        merge(resetSelection: false)
     }
 
     func contextMenu(for project: PinnedSearchFolder) -> NSMenu? {
@@ -1872,6 +2108,8 @@ struct FileSearchView: View {
     private static let sidebarWidth: CGFloat = 198
     private static let sidebarBreakpoint: CGFloat = 680
     static let folderBarHeight: CGFloat = 34
+    static let excludedBannerHeight: CGFloat = 34
+    static let homophoneBannerHeight: CGFloat = 30
     static let rowHeight: CGFloat = 46
     static let expandedRowHeight: CGFloat = 39
     static let maxVisibleRows = 8
@@ -1890,22 +2128,26 @@ struct FileSearchView: View {
     static let fileTypeAreaHeight = gap + FileSearchTypeCapsule.height
     static let minimumResultAreaHeight = gap + rowHeight + listPadding * 2 + footerHeight
 
-    static func compactHeaderHeight(inFolder: Bool, typeAreaHeight: CGFloat) -> CGFloat {
-        capsuleHeight + (inFolder ? folderBarHeight : 0) + typeAreaHeight
+    static func compactHeaderHeight(inFolder: Bool, typeAreaHeight: CGFloat, hasExcludedBanner: Bool = false) -> CGFloat {
+        capsuleHeight + (inFolder ? folderBarHeight : 0) + (hasExcludedBanner ? excludedBannerHeight : 0) + typeAreaHeight
     }
 
     static func height(resultCount: Int, hasSectionHeader: Bool, showsStatus: Bool, previewing: Bool = false,
-                       inFolder: Bool = false, typeAreaHeight: CGFloat) -> CGFloat {
-        let header = compactHeaderHeight(inFolder: inFolder, typeAreaHeight: typeAreaHeight)
+                       inFolder: Bool = false, typeAreaHeight: CGFloat, hasExcludedBanner: Bool = false,
+                       showsHomophoneBanner: Bool = false) -> CGFloat {
+        let header = compactHeaderHeight(inFolder: inFolder, typeAreaHeight: typeAreaHeight, hasExcludedBanner: hasExcludedBanner)
         return header + margin * 2 + resultAreaHeight(resultCount: resultCount, hasSectionHeader: hasSectionHeader,
-                                                       showsStatus: showsStatus, previewing: previewing)
+                                                       showsStatus: showsStatus, previewing: previewing,
+                                                       showsHomophoneBanner: showsHomophoneBanner)
     }
 
-    static func resultAreaHeight(resultCount: Int, hasSectionHeader: Bool, showsStatus: Bool, previewing: Bool) -> CGFloat {
+    static func resultAreaHeight(resultCount: Int, hasSectionHeader: Bool, showsStatus: Bool, previewing: Bool,
+                                 showsHomophoneBanner: Bool = false) -> CGFloat {
         if previewing { return gap + 386 }
         if resultCount > 0 {
             return gap + CGFloat(min(resultCount, maxVisibleRows)) * rowHeight + listPadding * 2 + footerHeight
                 + (hasSectionHeader ? sectionHeaderHeight : 0)
+                + (showsHomophoneBanner ? homophoneBannerHeight : 0)
         }
         return showsStatus ? gap + statusHeight : 0
     }
@@ -1970,7 +2212,8 @@ struct FileSearchView: View {
 
     private var searchHeader: some View {
         let expanded = model.isExpanded
-        let capsule = RoundedRectangle(cornerRadius: model.folder == nil ? Self.capsuleHeight / 2 : 16, style: .continuous)
+        let hasSubbar = model.folder != nil || model.excludedBanner != nil
+        let capsule = RoundedRectangle(cornerRadius: hasSubbar ? 16 : Self.capsuleHeight / 2, style: .continuous)
         return VStack(spacing: 0) {
             inputRow
             if let folder = model.folder {
@@ -1991,6 +2234,31 @@ struct FileSearchView: View {
                     .frame(maxHeight: .infinity)
                 }
                 .frame(height: Self.folderBarHeight)
+            }
+            if let banner = model.excludedBanner {
+                VStack(spacing: 0) {
+                    Divider().padding(.horizontal, 14)
+                    HStack(spacing: 8) {
+                        Image(systemName: "eye.slash")
+                            .foregroundStyle(.secondary)
+                        Text(L("已不再搜索“%@”", banner.folderName))
+                            .lineLimit(1).truncationMode(.middle)
+                            .help(banner.path)
+                        Spacer(minLength: 8)
+                        if banner.parentPath != nil {
+                            Button(L("改成上一级")) { model.broadenExcludedFolderToParent() }
+                                .buttonStyle(.chip())
+                                .font(.caption)
+                        }
+                        Button(L("撤销")) { model.undoExcludedFolder() }
+                            .buttonStyle(.chip())
+                            .font(.caption)
+                    }
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .frame(maxHeight: .infinity)
+                }
+                .frame(height: Self.excludedBannerHeight)
             }
         }
         .background {
@@ -2028,6 +2296,7 @@ struct FileSearchView: View {
                     text: $model.query,
                     placeholder: showsFileTools && scopePresentation == .icons ? L("搜索") : placeholder,
                     focusToken: model.focusToken,
+                    selectAllToken: model.selectAllToken,
                     fontSize: 20,
                     onMove: { model.move($0) },
                     onSubmit: { model.openSelected() },
@@ -2157,7 +2426,7 @@ struct FileSearchView: View {
         .buttonStyle(.searchPanelTool())
         .accessibilityLabel(title)
         .accessibilityValue(model.hasPanelFilters ? L("筛选已启用") : "")
-        .help("\(title)  Ctrl+E")
+        .help(model.repeatShortcutExpandsPanel ? "\(title)  Ctrl+E / \(L("连按两下 Ctrl"))" : "\(title)  Ctrl+E")
     }
 
     private var placeholder: String {
@@ -2193,6 +2462,7 @@ struct FileSearchView: View {
                     LazyVStack(spacing: 0) {
                         let contentStart = model.contentStart
                         Color.clear.frame(height: Self.listPadding).id(ListAnchor.top)
+                        if model.showsHomophoneBanner { homophoneBanner }
                         if model.showsPinnedFolders { sectionHeader(L("常用项目夹")) }
                         ForEach(Array(model.rows.enumerated()), id: \.element.id) { position, row in
                             if position == contentStart { sectionHeader(L("文件内容")) }
@@ -2313,6 +2583,7 @@ struct FileSearchView: View {
             expanded: model.isExpanded,
             inFileDialog: model.inFileDialog,
             distinctFolder: model.duplicateFolderLabels[result.path],
+            wasOpened: model.history?.hasOpened(result.path) == true && !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             nameHighlightTerms: model.nameHighlightTerms,
             folderHighlightTerms: model.folderHighlightTerms,
             contentHighlightTerms: model.contentHighlightTerms,
@@ -2410,8 +2681,22 @@ struct FileSearchView: View {
             if !iconOnly && !model.rows.isEmpty {
                 KeyHint(key: "Enter", action: model.showsPinnedFolders ? L("在此搜索") : model.inFileDialog ? L("前往文件夹") : L("打开"))
             }
-            if detailed, let result = model.selectedResult, !result.canSearchInside {
+            if detailed, model.selectedResult != nil {
                 KeyHint(key: "Ctrl+Enter", action: L("在访达中显示"))
+            }
+            if model.hasDeferredRefresh {
+                Button {
+                    model.flushDeferredRefresh()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.accentColor).frame(width: 5, height: 5)
+                        Text(iconOnly ? L("刷新") : L("有新变化，移开后刷新"))
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 7).frame(minHeight: 22).fixedSize()
+                }
+                .buttonStyle(.chip())
+                .help(L("文件有变化；鼠标移开列表或点击此处刷新"))
             }
             FileSearchFooterContentStatus(
                 contentIndex: contentIndex,
@@ -2437,6 +2722,23 @@ struct FileSearchView: View {
         .buttonStyle(.chip())
         .accessibilityLabel(title)
         .help(key.map { "\(title)  \($0)" } ?? title)
+    }
+
+    private var homophoneBanner: some View {
+        HStack(spacing: 8) {
+            Text(L("未直接匹配"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+            Text(L("下面是读音相近的结果"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Self.homophoneBannerHeight)
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -2656,6 +2958,7 @@ private struct FileResultRow: View {
     let expanded: Bool
     let inFileDialog: Bool
     let distinctFolder: String?
+    let wasOpened: Bool
     let nameHighlightTerms: [String]
     let folderHighlightTerms: [String]
     let contentHighlightTerms: [String]
@@ -2700,13 +3003,21 @@ private struct FileResultRow: View {
     }
 
     private var size: String? {
-        result.metadata?.size.map { Self.sizeFormatter.string(fromByteCount: $0) }
+        guard let bytes = result.metadata?.size else { return nil }
+        if !result.isDirectory && bytes == 0 { return L("空文件") }
+        return Self.sizeFormatter.string(fromByteCount: bytes)
+    }
+
+    private var unmatchedFolderTerms: [String] {
+        TextHighlight.unmatchedTerms(in: result.name, terms: folderHighlightTerms)
     }
 
     var body: some View {
         let iconSize = FileSearchRowStyle.iconSize(expanded: expanded)
         let folderText = folder
         let fullFolderText = fullFolder
+        let folderTerms = unmatchedFolderTerms
+        let isEmptyFile = !result.isDirectory && result.metadata?.size == 0
         return HoverReader { hovering in
             let wantsHelp = hovering && (expanded || distinctFolder != nil)
             let modifiedText = (columns.showsDate || wantsHelp) ? modified : nil
@@ -2725,6 +3036,7 @@ private struct FileResultRow: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .layoutPriority(1)
+                            if wasOpened { openedBadge }
                             if !columns.showsFolder {
                                 Text(folderText)
                                     .font(.system(size: 11))
@@ -2734,7 +3046,7 @@ private struct FileResultRow: View {
                                     .accessibilityLabel(fullFolderText)
                             }
                         }
-                        Text(highlighted(snippet, terms: contentHighlightTerms, size: 12))
+                        Text(highlighted(snippet, terms: contentHighlightTerms, size: 12, includePinyin: false))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -2743,14 +3055,23 @@ private struct FileResultRow: View {
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(highlighted(result.name, terms: nameHighlightTerms, size: 14))
+                            Text(highlighted(result.name, terms: nameHighlightTerms, size: 14, includePinyin: true))
                                 .font(.system(size: 14))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if wasOpened { openedBadge }
+                            if isEmptyFile && !columns.showsSize {
+                                Text(L("空文件"))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
                             if result.isHomophone { Text(L("同音")).font(.caption2).foregroundStyle(.secondary) }
                         }
                         if !columns.showsFolder {
-                            Text(highlighted(folderText, terms: folderHighlightTerms, size: 11))
+                            Text(highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -2765,9 +3086,9 @@ private struct FileResultRow: View {
                     actions
                 }
                 if columns.showsFolder {
-                    Text(highlighted(folderText, terms: folderHighlightTerms, size: 11))
+                    Text(highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true))
                         .frame(width: FileResultColumns.folderWidth, alignment: .leading)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(folderTruncation)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                         .accessibilityLabel(fullFolderText)
                 }
                 if columns.showsDate {
@@ -2829,18 +3150,26 @@ private struct FileResultRow: View {
         }
     }
 
-    /// 搜索词在文件名、父目录或正文摘要中的实际命中位置。
-    private func highlighted(_ value: String, terms: [String], size: CGFloat) -> AttributedString {
-        var text = AttributedString(value)
-        for term in terms where !term.isEmpty {
-            var from = text.startIndex
-            while from < text.endIndex, let found = text[from...].range(of: term, options: .caseInsensitive) {
-                text[found].foregroundColor = expanded ? .accentColor : .primary
-                text[found].font = .system(size: size, weight: .semibold)
-                from = found.upperBound
-            }
-        }
-        return text
+    private var openedBadge: some View {
+        Text(L("打开过"))
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .fixedSize()
+    }
+
+    /// 搜索词在文件名、父目录或正文摘要中的实际命中位置（词首优先、重音折叠、支持拼音）。
+    private func highlighted(_ value: String, terms: [String], size: CGFloat, includePinyin: Bool) -> AttributedString {
+        TextHighlight.attributed(
+            value,
+            terms: terms,
+            fontSize: size,
+            highlightColor: expanded ? .accentColor : .primary,
+            weight: .semibold,
+            includePinyin: includePinyin
+        )
     }
 }
 
@@ -2856,6 +3185,7 @@ private struct RowButtonFrames: PreferenceKey {
 /// 结果的右键菜单：打开、打开方式、在访达中显示、复制、复制路径、移到废纸篓。
 enum FileContextMenu {
     static func make(for result: FileSearchResult, inFileDialog: Bool = false, pinItem: NSMenuItem? = nil,
+                     excludeFolderItem: NSMenuItem? = nil,
                      searchInside: @escaping () -> Void, preview: @escaping () -> Void, perform: @escaping (FileAction) -> Void) -> NSMenu {
         let url = result.fileURL
         let menu = NSMenu()
@@ -2874,6 +3204,10 @@ enum FileContextMenu {
         menu.addItem(.separator())
         menu.addItem(ActionMenuItem(L("复制"), symbol: "doc.on.doc") { perform(.copy) })
         menu.addItem(ActionMenuItem(L("复制路径"), symbol: "link") { perform(.copyPath) })
+        if let excludeFolderItem {
+            menu.addItem(.separator())
+            menu.addItem(excludeFolderItem)
+        }
         menu.addItem(.separator())
         menu.addItem(ActionMenuItem(L("移到废纸篓"), symbol: "trash") { perform(.trash) })
         return menu

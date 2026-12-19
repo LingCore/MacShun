@@ -17,11 +17,24 @@ enum CaptureMode: Equatable {
     }
 }
 
+/// 冻结截图瞬间捕获的系统光标位图及其在当前屏幕内的局部矩形（AppKit 左下原点）。
+struct CapturedCursorOverlay: @unchecked Sendable {
+    let image: CGImage
+    let drawRect: CGRect
+}
+
 /// 坐标始终是当前屏幕内的点（AppKit，左下为原点），裁切和取色时换成图片像素。
 struct CaptureImage: @unchecked Sendable {
+    let id: UUID
     let image: CGImage
     let size: CGSize
     var bounds: CGRect { CGRect(origin: .zero, size: size) }
+
+    init(image: CGImage, size: CGSize, id: UUID = UUID()) {
+        self.id = id
+        self.image = image
+        self.size = size
+    }
 
     func pixel(at point: CGPoint) -> CGPoint? {
         guard point.x >= 0, point.x < size.width, point.y >= 0, point.y <= size.height else { return nil }
@@ -76,10 +89,14 @@ struct CaptureImage: @unchecked Sendable {
         return pointRect(r)
     }
 
-    func render(_ selection: CGRect, marks: [CaptureMark], polygon: CapturePolygon? = nil) -> CGImage? {
+    func render(_ selection: CGRect, marks: [CaptureMark], polygon: CapturePolygon? = nil,
+                cornerRadius: CGFloat = 0, cursor: CapturedCursorOverlay? = nil) -> CGImage? {
         let pixels = pixelRect(selection)
         guard !pixels.isEmpty, let crop = image.cropping(to: pixels) else { return nil }
-        if marks.isEmpty, polygon == nil { return crop }
+        let cropArea = pointRect(pixels)
+        let showsCursor = cursor.map { $0.drawRect.intersects(cropArea) } == true
+        let clampedRadius = polygon == nil ? min(max(0, cornerRadius), min(cropArea.width, cropArea.height) / 2) : 0
+        if marks.isEmpty, polygon == nil, clampedRadius <= 0, !showsCursor { return crop }
 
         let fallbackSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)!
         let colorSpace = crop.colorSpace.flatMap { space -> CGColorSpace? in
@@ -96,8 +113,10 @@ struct CaptureImage: @unchecked Sendable {
                          bitmapInfo: bitmapInfo) else { return nil }
         context.translateBy(x: -pixels.minX, y: pixels.maxY - CGFloat(image.height))
         context.scaleBy(x: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)
-        let cropArea = pointRect(pixels)
         context.draw(crop, in: cropArea)
+        if showsCursor, let cursor {
+            context.draw(cursor.image, in: cursor.drawRect)
+        }
         CaptureMark.drawSpotlights(marks, within: cropArea, in: context)
         for mark in marks where mark.kind != .spotlight { mark.draw(in: context, backdrop: self) }
         if let polygon {
@@ -106,6 +125,12 @@ struct CaptureImage: @unchecked Sendable {
             context.setFillColor(CGColor(gray: 1, alpha: 1))
             context.addRect(cropArea.insetBy(dx: -1, dy: -1))
             context.addPath(polygon.path)
+            context.drawPath(using: .eoFill)
+        } else if clampedRadius > 0 {
+            context.setBlendMode(.destinationOut)
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.addRect(cropArea.insetBy(dx: -1, dy: -1))
+            context.addPath(CGPath(roundedRect: cropArea, cornerWidth: clampedRadius, cornerHeight: clampedRadius, transform: nil))
             context.drawPath(using: .eoFill)
         }
         return context.makeImage()
@@ -225,7 +250,28 @@ struct AnnotationMosaicStyle: Equatable {
     }
 
     var mode: Mode = .pixelate
-    var level: Level = .medium
+    /// 像素马赛克与高斯模糊分别记忆各自强度（#667），切换模式不互相覆盖。
+    var pixelLevel: Level = .medium
+    var blurLevel: Level = .medium
+
+    var level: Level {
+        get { mode == .pixelate ? pixelLevel : blurLevel }
+        set {
+            if mode == .pixelate { pixelLevel = newValue }
+            else { blurLevel = newValue }
+        }
+    }
+
+    init(mode: Mode = .pixelate, level: Level = .medium) {
+        self.mode = mode
+        if mode == .pixelate {
+            self.pixelLevel = level
+            self.blurLevel = .medium
+        } else {
+            self.pixelLevel = .medium
+            self.blurLevel = level
+        }
+    }
 }
 
 struct AnnotationSpotlightStyle: Equatable {
@@ -269,13 +315,15 @@ struct AnnotationLineStyle: Equatable {
     }
 
     enum Head: CaseIterable {
-        case filled, outline, open
+        case filled, outline, open, tapered, taperedOutline
 
         var title: String {
             switch self {
             case .filled: L("实心箭头")
             case .outline: L("空心箭头")
             case .open: L("开口箭头")
+            case .tapered: L("渐宽实心箭头")
+            case .taperedOutline: L("渐宽空心箭头")
             }
         }
 
@@ -284,8 +332,12 @@ struct AnnotationLineStyle: Equatable {
             case .filled: "arrowtriangle.right.fill"
             case .outline: "arrowtriangle.right"
             case .open: "chevron.right"
+            case .tapered: "location.north.fill"
+            case .taperedOutline: "location.north"
             }
         }
+
+        var isTapered: Bool { self == .tapered || self == .taperedOutline }
     }
 
     var ends: Ends = .none
@@ -634,11 +686,235 @@ struct CaptureMark: Equatable {
         return guide
     }
 
+    private var usesTaperedArrow: Bool {
+        kind.isLine && lineStyle.ends != .none && lineStyle.head.isTapered && lineShape?.isClosed != true
+    }
+
+    private func sampledLinePoints() -> (points: [CGPoint], distances: [CGFloat]) {
+        var pts: [CGPoint] = []
+        var dists: [CGFloat] = []
+        var total: CGFloat = 0
+        func appendPoint(_ p: CGPoint) {
+            if let last = pts.last {
+                let d = hypot(p.x - last.x, p.y - last.y)
+                guard d > 1e-4 else { return }
+                total += d
+            }
+            pts.append(p)
+            dists.append(total)
+        }
+        if let curves = curveSegments, !curves.isEmpty {
+            let perSeg = min(32, max(12, 72 / curves.count))
+            appendPoint(curves[0].start)
+            for seg in curves {
+                for step in 1...perSeg {
+                    let t = CGFloat(step) / CGFloat(perSeg)
+                    let mt = 1 - t
+                    let x = seg.start.x * mt * mt * mt + seg.firstControl.x * 3 * mt * mt * t
+                        + seg.secondControl.x * 3 * mt * t * t + seg.end.x * t * t * t
+                    let y = seg.start.y * mt * mt * mt + seg.firstControl.y * 3 * mt * mt * t
+                        + seg.secondControl.y * 3 * mt * t * t + seg.end.y * t * t * t
+                    appendPoint(CGPoint(x: x, y: y))
+                }
+            }
+        } else {
+            for node in lineNodes { appendPoint(node) }
+        }
+        return (pts, dists)
+    }
+
+    /// 构造单段渐宽箭头的闭合轮廓（支持直线、折线、贝塞尔与多段样条，实心填充与空心描边无接缝）。
+    private func buildSingleTaperedContour(samples: [CGPoint], distances: [CGFloat], isSmooth: Bool) -> CGPath? {
+        guard samples.count >= 2, let length = distances.last, length > 0 else { return nil }
+        let tip = samples[samples.count - 1]
+        let prevTip = samples[samples.count - 2]
+        let tdx = tip.x - prevTip.x, tdy = tip.y - prevTip.y
+        let tMag = hypot(tdx, tdy)
+        guard tMag > 0 else { return nil }
+        let ux = tdx / tMag, uy = tdy / tMag
+        let nx = -uy, ny = ux
+
+        let w = stroke.width.points
+        let headTarget = (8 + 2 * w) * 1.15
+        let head = min(headTarget, length)
+        let wingHalf = 0.48 * head
+        let neckBack = 0.68 * head
+        let neckHalf = min(wingHalf * 0.45, max(0.55 * w, 0.16 * head))
+        let wingBase = CGPoint(x: tip.x - ux * head, y: tip.y - uy * head)
+        let neckPoint = CGPoint(x: tip.x - ux * neckBack, y: tip.y - uy * neckBack)
+
+        let path = CGMutablePath()
+        // 纯直线直接用精确 6 点多边形。
+        if samples.count == 2 {
+            let tail = samples[0]
+            path.addLines(between: [
+                tip,
+                CGPoint(x: wingBase.x + nx * wingHalf, y: wingBase.y + ny * wingHalf),
+                CGPoint(x: neckPoint.x + nx * neckHalf, y: neckPoint.y + ny * neckHalf),
+                tail,
+                CGPoint(x: neckPoint.x - nx * neckHalf, y: neckPoint.y - ny * neckHalf),
+                CGPoint(x: wingBase.x - nx * wingHalf, y: wingBase.y - ny * wingHalf),
+            ])
+            path.closeSubpath()
+            return path
+        }
+
+        guard length > neckBack else {
+            path.addLines(between: [
+                tip,
+                CGPoint(x: wingBase.x + nx * wingHalf, y: wingBase.y + ny * wingHalf),
+                samples[0],
+                CGPoint(x: wingBase.x - nx * wingHalf, y: wingBase.y - ny * wingHalf),
+            ])
+            path.closeSubpath()
+            return path
+        }
+
+        let neckLen = max(1.0, length - neckBack)
+        var shaftPts: [CGPoint] = [samples[0]]
+        var shaftDists: [CGFloat] = [0]
+        for i in 1..<samples.count {
+            if distances[i] <= neckLen {
+                shaftPts.append(samples[i])
+                shaftDists.append(distances[i])
+            } else {
+                let seg = distances[i] - distances[i - 1]
+                if seg > 0 && neckLen > distances[i - 1] {
+                    let frac = (neckLen - distances[i - 1]) / seg
+                    let ix = samples[i - 1].x + (samples[i].x - samples[i - 1].x) * frac
+                    let iy = samples[i - 1].y + (samples[i].y - samples[i - 1].y) * frac
+                    shaftPts.append(CGPoint(x: ix, y: iy))
+                    shaftDists.append(neckLen)
+                }
+                break
+            }
+        }
+        guard shaftPts.count >= 2 else { return nil }
+
+        func segNormal(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len = hypot(dx, dy)
+            return len > 0 ? CGPoint(x: -dy / len, y: dx / len) : CGPoint(x: nx, y: ny)
+        }
+
+        var leftSide: [CGPoint] = []
+        var rightSide: [CGPoint] = []
+        leftSide.reserveCapacity(shaftPts.count)
+        rightSide.reserveCapacity(shaftPts.count)
+        for i in 1..<shaftPts.count {
+            let r = neckHalf * min(1.0, shaftDists[i] / neckLen)
+            let off: CGPoint
+            if isSmooth {
+                let nextP = i + 1 < shaftPts.count ? shaftPts[i + 1] : shaftPts[i]
+                let prevP = shaftPts[i - 1]
+                let dx = nextP.x - prevP.x, dy = nextP.y - prevP.y
+                let len = hypot(dx, dy)
+                let normal = len > 0 ? CGPoint(x: -dy / len, y: dx / len) : CGPoint(x: nx, y: ny)
+                off = CGPoint(x: normal.x * r, y: normal.y * r)
+            } else {
+                let nIn = segNormal(shaftPts[i - 1], shaftPts[i])
+                if i + 1 < shaftPts.count {
+                    let nOut = segNormal(shaftPts[i], shaftPts[i + 1])
+                    let bx = nIn.x + nOut.x, by = nIn.y + nOut.y
+                    let bLen = hypot(bx, by)
+                    if bLen > 1e-4 {
+                        let bux = bx / bLen, buy = by / bLen
+                        let denom = max(0.5, bux * nIn.x + buy * nIn.y)
+                        off = CGPoint(x: bux * (r / denom), y: buy * (r / denom))
+                    } else {
+                        off = CGPoint(x: nIn.x * r, y: nIn.y * r)
+                    }
+                } else {
+                    off = CGPoint(x: nIn.x * r, y: nIn.y * r)
+                }
+            }
+            leftSide.append(CGPoint(x: shaftPts[i].x + off.x, y: shaftPts[i].y + off.y))
+            rightSide.append(CGPoint(x: shaftPts[i].x - off.x, y: shaftPts[i].y - off.y))
+        }
+
+        var contour: [CGPoint] = []
+        contour.reserveCapacity(4 + leftSide.count + rightSide.count)
+        contour.append(tip)
+        contour.append(CGPoint(x: wingBase.x + nx * wingHalf, y: wingBase.y + ny * wingHalf))
+        for p in leftSide.reversed() { contour.append(p) }
+        contour.append(shaftPts[0])
+        for p in rightSide { contour.append(p) }
+        contour.append(CGPoint(x: wingBase.x - nx * wingHalf, y: wingBase.y - ny * wingHalf))
+        path.addLines(between: contour)
+        path.closeSubpath()
+        return path
+    }
+
+    private func taperedArrowPath() -> CGPath? {
+        guard usesTaperedArrow else { return nil }
+        let (pts, dists) = sampledLinePoints()
+        guard pts.count >= 2, let total = dists.last, total > 0 else { return nil }
+        let smooth = curveSegments != nil
+        switch lineStyle.ends {
+        case .none:
+            return nil
+        case .end:
+            return buildSingleTaperedContour(samples: pts, distances: dists, isSmooth: smooth)
+        case .start:
+            let revPts = Array(pts.reversed())
+            let revDists = dists.reversed().map { total - $0 }
+            return buildSingleTaperedContour(samples: revPts, distances: revDists, isSmooth: smooth)
+        case .both:
+            let half = total / 2
+            var firstPts: [CGPoint] = [pts[0]]
+            var firstDists: [CGFloat] = [0]
+            var secondPts: [CGPoint] = []
+            var secondDists: [CGFloat] = []
+            var splitAdded = false
+            for i in 1..<pts.count {
+                if !splitAdded && dists[i] >= half {
+                    let seg = dists[i] - dists[i - 1]
+                    let mid: CGPoint
+                    if seg > 0 {
+                        let f = (half - dists[i - 1]) / seg
+                        mid = CGPoint(x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * f,
+                                      y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * f)
+                    } else {
+                        mid = pts[i]
+                    }
+                    firstPts.append(mid)
+                    firstDists.append(half)
+                    secondPts.append(mid)
+                    secondDists.append(0)
+                    splitAdded = true
+                    if hypot(pts[i].x - mid.x, pts[i].y - mid.y) > 1e-4 {
+                        secondPts.append(pts[i])
+                        secondDists.append(dists[i] - half)
+                    }
+                } else if !splitAdded {
+                    firstPts.append(pts[i])
+                    firstDists.append(dists[i])
+                } else {
+                    secondPts.append(pts[i])
+                    secondDists.append(dists[i] - half)
+                }
+            }
+            let combined = CGMutablePath()
+            let revFirstPts = Array(firstPts.reversed())
+            let revFirstDists = firstDists.reversed().map { half - $0 }
+            if let a = buildSingleTaperedContour(samples: revFirstPts, distances: revFirstDists, isSmooth: smooth) {
+                combined.addPath(a)
+            }
+            if let b = buildSingleTaperedContour(samples: secondPts, distances: secondDists, isSmooth: smooth) {
+                combined.addPath(b)
+            }
+            return combined.isEmpty ? nil : combined
+        }
+    }
+
     var selectionBounds: CGRect {
         guard kind.usesStroke else { return bounds.insetBy(dx: -3, dy: -3) }
         let margin = effectiveStrokeWidth / 2 + 2
         let shaft = bounds.insetBy(dx: -margin, dy: -margin)
         guard kind.isLine else { return shaft }
+        if let tapered = taperedArrowPath() {
+            return shaft.union(tapered.boundingBoxOfPath.insetBy(dx: -margin, dy: -margin))
+        }
         let heads = arrowHeads
         return [heads.start, heads.end].compactMap { $0 }.reduce(shaft) {
             $0.union($1.path.boundingBoxOfPath.insetBy(dx: -margin, dy: -margin))
@@ -650,6 +926,11 @@ struct CaptureMark: Equatable {
         let tolerance = (kind == .cover || kind == .mosaic || kind == .spotlight) ? 5 : effectiveStrokeWidth / 2 + 4
         switch kind {
         case .arrow, .line:
+            if let tapered = taperedArrowPath() {
+                if tapered.contains(point, using: .winding) { return true }
+                if tapered.copy(strokingWithWidth: tolerance * 2, lineCap: .round,
+                                lineJoin: .round, miterLimit: 10).contains(point) { return true }
+            }
             let heads = arrowHeads
             for head in [heads.start, heads.end].compactMap({ $0 }) {
                 if lineStyle.head != .open, head.path.contains(point) { return true }
@@ -723,9 +1004,8 @@ struct CaptureMark: Equatable {
         let pixels = backdrop.pixelRect(rect)
         guard !pixels.isEmpty, let crop = backdrop.image.cropping(to: pixels) else { return nil }
         let drawRect = backdrop.pointRect(pixels)
-        let imgID = ObjectIdentifier(backdrop.image as AnyObject).hashValue
         let modeTag = mosaicStyle.mode == .pixelate ? "p" : "b"
-        let key = "\(imgID)|\(Int(pixels.minX))|\(Int(pixels.minY))|\(Int(pixels.width))|\(Int(pixels.height))|\(modeTag)|\(mosaicStyle.level.rawValue)" as NSString
+        let key = "\(backdrop.id.uuidString)|\(Int(pixels.minX))|\(Int(pixels.minY))|\(Int(pixels.width))|\(Int(pixels.height))|\(modeTag)|\(mosaicStyle.level.rawValue)" as NSString
         if let cached = Self.mosaicCache.object(forKey: key) {
             return (cached, drawRect)
         }
@@ -840,6 +1120,19 @@ struct CaptureMark: Equatable {
             }
         case .arrow, .line:
             guard start != end || lineShape != nil else { return }
+            if let tapered = taperedArrowPath() {
+                context.addPath(tapered)
+                if lineStyle.head == .tapered {
+                    context.setFillColor(ink)
+                    context.fillPath(using: .winding)
+                } else {
+                    context.setStrokeColor(ink)
+                    context.setLineWidth(max(1.5, min(stroke.width.points, 3)))
+                    context.setLineJoin(.round)
+                    context.strokePath()
+                }
+                return
+            }
             let heads = arrowHeads
             let headStyle = lineStyle.head
             let startPoint = headStyle == .open ? start : heads.start?.base ?? start

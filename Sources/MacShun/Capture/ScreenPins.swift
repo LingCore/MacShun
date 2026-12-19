@@ -158,7 +158,7 @@ final class ScreenPins: NSObject, NSWindowDelegate {
         guard let picture = PinPicture.read(.general) else {
             let alert = NSAlert()
             alert.messageText = L("剪贴板里没有可贴出的图片")
-            alert.informativeText = L("请先复制图片，或在截图选区里点“贴到屏幕”。")
+            alert.informativeText = L("请先复制图片或访达里的图片文件，或在截图选区里点“贴到屏幕”。")
             NSApp.activate()
             alert.runModal()
             return
@@ -209,6 +209,7 @@ final class ScreenPinPanel: NSPanel {
     private let pasteboard: NSPasteboard
     private var savePanel: NSSavePanel?
     private var editorWindow: NSPanel?
+    private var editorCloseObserver: NSObjectProtocol?
     private var ocrCancelled: Locked<Bool>?
     private let surface: PinSurface
     private(set) var zoom: CGFloat
@@ -385,6 +386,23 @@ final class ScreenPinPanel: NSPanel {
         )
         panel.contentView = editor
         editorWindow = panel
+        if let observer = editorCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        editorCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self, weak panel] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.editorWindow === panel { self.editorWindow = nil }
+                if let observer = self.editorCloseObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    self.editorCloseObserver = nil
+                }
+            }
+        }
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(editor.canvas)
@@ -396,7 +414,20 @@ final class ScreenPinPanel: NSPanel {
         panel.level = .modalPanel
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = L("屏幕贴图") + ".png"
+        let cfg = ConfigStore.shared.config.capture
+        let dirPath = cfg.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dirPath.isEmpty {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: dirPath, isDirectory: &isDir), isDir.boolValue {
+                panel.directoryURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+            }
+        }
+        let stem = CaptureFileNameTemplate.formatStem(
+            cfg.filenameTemplate,
+            pixelSize: picture.pixels,
+            fallbackDefault: L("屏幕贴图 {yyyy}-{MM}-{dd} {HH}.{mm}.{ss}")
+        )
+        panel.nameFieldStringValue = "\(stem).png"
         savePanel = panel
         let previous = NSWorkspace.shared.frontmostApplication
         NSApp.activate()
@@ -424,6 +455,10 @@ final class ScreenPinPanel: NSPanel {
     override func close() {
         ocrCancelled?.set(true)
         ocrCancelled = nil
+        if let observer = editorCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            editorCloseObserver = nil
+        }
         editorWindow?.close()
         editorWindow = nil
         savePanel?.cancel(nil)

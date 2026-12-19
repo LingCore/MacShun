@@ -10,6 +10,7 @@ struct FrozenScreen {
     let windowTargets: [CaptureWindowTarget]
     let axFrame: CGRect
     var displayID: CGDirectDisplayID = 0
+    var capturedCursor: CapturedCursorOverlay? = nil
 
     init(
         frame: CGRect,
@@ -17,7 +18,8 @@ struct FrozenScreen {
         windowRects: [CGRect],
         windowTargets: [CaptureWindowTarget] = [],
         axFrame: CGRect? = nil,
-        displayID: CGDirectDisplayID = 0
+        displayID: CGDirectDisplayID = 0,
+        capturedCursor: CapturedCursorOverlay? = nil
     ) {
         self.frame = frame
         self.photo = photo
@@ -27,10 +29,15 @@ struct FrozenScreen {
             : windowTargets
         self.axFrame = axFrame ?? frame
         self.displayID = displayID
+        self.capturedCursor = capturedCursor
     }
 
     /// 首次主动截图时系统请求权限。所有屏幕并行取图，选区面板在最后一张完成后才出现。
     @MainActor static func captureAll(excludingWindowIDs: Set<CGWindowID> = []) async throws -> [FrozenScreen] {
+        // 冻结前立刻快照系统光标位置与图像，供本次截图按需切换显示光标（M / 工具栏按钮）。
+        let pointerScreenLoc = NSEvent.mouseLocation
+        let systemCursor = NSCursor.currentSystem
+        let cursorScale = CaptureCursorImage.magnification(in: UserDefaults(suiteName: "com.apple.universalaccess"))
         async let shareable = SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let (rawWindows, dockPID) = CaptureWindowSnapshot.rawWindows()
         let screens = ScreenGeometry.screens()
@@ -79,13 +86,33 @@ struct FrozenScreen {
                 ownPID: ownPID,
                 dockBarRect: dockBarRect
             )
+            let cursorOverlay: CapturedCursorOverlay?
+            if let systemCursor, frame.contains(pointerScreenLoc) {
+                let backingScale = max(1, CGFloat(photo.image.width) / max(1, frame.width))
+                if let cursorImg = CaptureCursorImage(cursor: systemCursor, magnification: cursorScale, backingScale: backingScale) {
+                    let localX = pointerScreenLoc.x - frame.minX
+                    let localY = pointerScreenLoc.y - frame.minY
+                    let drawRect = CGRect(
+                        x: localX - cursorImg.anchor.x * cursorImg.size.width,
+                        y: localY - cursorImg.anchor.y * cursorImg.size.height,
+                        width: cursorImg.size.width,
+                        height: cursorImg.size.height
+                    )
+                    cursorOverlay = CapturedCursorOverlay(image: cursorImg.bitmap, drawRect: drawRect)
+                } else {
+                    cursorOverlay = nil
+                }
+            } else {
+                cursorOverlay = nil
+            }
             return FrozenScreen(
                 frame: frame,
                 photo: photo,
                 windowRects: targets.map(\.localRect),
                 windowTargets: targets,
                 axFrame: screen.frame,
-                displayID: screen.id
+                displayID: screen.id,
+                capturedCursor: cursorOverlay
             )
         }
     }

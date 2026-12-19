@@ -18,12 +18,19 @@ struct FileNameSearch {
     var within: FileSearchFolder? = nil
     var options: FileSearchOptions = .init()
     var network: [NetworkSearchSnapshot] = []
+    /// 用户排除的文件夹（标准路径）。仅在全局搜索时跳过，主动进入或输入具体路径时仍可访问。
+    var excludedFolders: [String] = []
 
     func run(in folders: IndexedFolders, isCancelled: () -> Bool) -> Page? {
-        guard let exact = matchingPage(in: folders, isCancelled: isCancelled) else { return nil }
-        guard exact.results.isEmpty, !isCancelled(), let spoken = query.withHomophones() else { return exact }
+        let resolvedQuery = query.resolvingScopedDirectory(in: folders)
+        let active = resolvedQuery.scopedDirectory == query.scopedDirectory
+            ? self
+            : Self(query: resolvedQuery, limit: limit, boosts: boosts, preferredFolder: preferredFolder,
+                   within: within, options: options, network: network, excludedFolders: excludedFolders)
+        guard let exact = active.matchingPage(in: folders, isCancelled: isCancelled) else { return nil }
+        guard exact.results.isEmpty, !isCancelled(), let spoken = resolvedQuery.withHomophones() else { return exact }
         let fallback = Self(query: spoken, limit: limit, boosts: boosts, preferredFolder: preferredFolder,
-                            within: within, options: options, network: network)
+                            within: within, options: options, network: network, excludedFolders: excludedFolders)
         guard let page = fallback.matchingPage(in: folders, isCancelled: isCancelled) else { return nil }
         return Page(results: page.results.map { result in
             var result = result
@@ -32,15 +39,29 @@ struct FileNameSearch {
         }, directory: page.directory)
     }
 
+    private func isExcluded(_ path: String) -> Bool {
+        guard !excludedFolders.isEmpty else { return false }
+        return excludedFolders.contains { SearchVolume.contains(path, under: $0) }
+    }
+
     private func matchingPage(in folders: IndexedFolders, isCancelled: () -> Bool) -> Page? {
         guard !isCancelled() else { return nil }
-        let scopedNetwork = within.flatMap { networkSnapshot(for: $0.path) }
-        if let within, scopedNetwork == nil, !within.rootIsAvailable { return Page(results: [], directory: .unavailable) }
+        let effectiveWithin: FileSearchFolder?
+        if let scoped = query.scopedDirectory {
+            if let within, !within.includes(scoped) { return Page(results: [], directory: .outsideFolder) }
+            effectiveWithin = FileSearchFolder(path: scoped)
+        } else {
+            effectiveWithin = within
+        }
+        let scopedNetwork = effectiveWithin.flatMap { networkSnapshot(for: $0.path) }
+        if let within = effectiveWithin, scopedNetwork == nil, !within.rootIsAvailable {
+            return Page(results: [], directory: .unavailable)
+        }
         let since = options.modified.since(Date())
         let emptyQuery = query.terms.isEmpty && query.filters.isEmpty && query.directoryInput == nil
             && !options.hasFilters && !options.recursive
         var input = query.directoryInput
-        if let within, emptyQuery || query.absolutePath.map({
+        if let within = effectiveWithin, query.scopedDirectory == nil, emptyQuery || query.absolutePath.map({
             $0 == within.path || (scopedNetwork == nil && $0.caseInsensitiveCompare(within.path) == .orderedSame
                 && within.canonicalSpelling(of: $0) == within.path)
         }) == true {
@@ -104,12 +125,15 @@ struct FileNameSearch {
             // 复制的路径若包含已改名的上级，继续按原来的方式找同名文件。
         }
         var best = BestFileResults(limit: limit, byName: query.terms.isEmpty, order: options.order)
-        if let within {
+        if let within = effectiveWithin {
             var pending = [within.path]
             var partial = false
             while let folder = pending.popLast() {
                 guard !isCancelled() else { return nil }
-                let entries = scopedNetwork == nil ? within.entries(in: folder, snapshot: folders, isCancelled: isCancelled)
+                // 主动进入或直接指定排除目录本身时允许浏览；若仅从其上级递归搜索，则跳过排除的子目录。
+                if folder != within.path && isExcluded(folder) { continue }
+                let entries = scopedNetwork == nil
+                    ? within.entries(in: folder, snapshot: folders, isCancelled: isCancelled)
                     : scopedNetwork?.folders[folder]
                 guard let entries else {
                     if isCancelled() { return nil }
@@ -133,12 +157,14 @@ struct FileNameSearch {
         let partials = Locked([[FileSearchResult]]())
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
             let matcher = Self(query: workers > 1 ? query.workerCopy() : query, limit: limit, boosts: boosts,
-                               preferredFolder: preferredFolder, within: within, options: options, network: network)
+                               preferredFolder: preferredFolder, within: within, options: options, network: network,
+                               excludedFolders: excludedFolders)
             var local = BestFileResults(limit: limit, byName: query.terms.isEmpty, order: options.order)
             for source in sources {
                 for part in stride(from: worker, to: source.partitions.count, by: workers) {
                     for (offset, pair) in source.partitions[part].enumerated() {
                         if offset.isMultiple(of: 64), isCancelled() { return }
+                        if matcher.isExcluded(pair.key) { continue }
                         matcher.match(pair.value, in: pair.key, using: &local, direct: false, since: since,
                                       folderMaxBoost: boostedFolders[pair.key] ?? 0, isCancelled: isCancelled)
                     }
@@ -157,9 +183,10 @@ struct FileNameSearch {
     private func match(_ entries: FolderEntries, in folder: String, using best: inout BestFileResults, direct: Bool,
                        since: Double?, folderMaxBoost: Double, isCancelled: () -> Bool) {
         let mixed = query.isPlainName && !query.terms.isEmpty && (query.terms.count > 1 || !query.filters.suffixes.isEmpty)
-        if !mixed, query.nameTerms == nil, query.terms.count == 1, !entries.mightMatch(query.terms[0]) { return }
+        if !mixed, query.nameTerms == nil, !query.terms.isEmpty, !query.terms.allSatisfy(entries.mightMatch) { return }
         // 搜索范围以上的祖先目录不参与混合词匹配或相对路径加分。
-        lazy var folderWords = within.map { ($0.path as NSString).lastPathComponent + folder.dropFirst($0.path.count) } ?? folder
+        let activeScopePath = query.scopedDirectory ?? within?.path
+        lazy var folderWords = activeScopePath.map { ($0 as NSString).lastPathComponent + folder.dropFirst($0.count) } ?? folder
         let folderTerms = mixed ? wordsInFolder(folderWords) : []
         let depth = folder.utf8.reduce(0) { $1 == 0x2F ? $0 + 1 : $0 }
         lazy var folderBonus = direct || query.folders.isEmpty ? 0 : query.folderBonus(folderWords)
@@ -173,6 +200,8 @@ struct FileNameSearch {
             if !exact && !best.couldAcceptPartial(maxScore: score + folderMaxBoost) { return }
             let name = entries.name(at: i)
             let path = Self.child(name, in: folder)
+            // 全局搜索或在其上级目录递归搜索时，跳过排除目录本身及其下级；直接进入或定位该目录时仍可访问。
+            if !direct && isExcluded(path) && (activeScopePath == nil || path != activeScopePath) { return }
             let penalty = !asksForDotName && (insideDotFolder || name.hasPrefix(".")) ? 8.0 : 0
             let boost = boosts.isEmpty ? 0 : (boosts[path] ?? 0)
             var hit = FileSearchResult(path: path, name: entries.displayName(at: i) ?? name, isDirectory: entries.isDirectory(at: i),

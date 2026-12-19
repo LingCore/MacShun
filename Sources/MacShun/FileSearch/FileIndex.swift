@@ -54,6 +54,9 @@ struct FolderEntries: Equatable {
     private(set) var count = 0
 
     private var namePairs: UInt64 = 0
+    /// 文件夹内所有小写文件名与拼音音节包含的 ASCII 字符位图（a-z / 0-9 / 常用符号），
+    /// 让含中文的文件夹也能对 ASCII 查询做 O(1) 位运算剪枝。
+    private var asciiCharMask: UInt64 = 0
     private var hasPronunciations = false
     /// 读取索引时的目录标记，只用于判断是否要再列一次，不参与名称结果比较。
     var directoryFingerprint = 0
@@ -72,8 +75,31 @@ struct FolderEntries: Equatable {
         return mask
     }
 
+    /// 将小写 ASCII 字母/数字/点号等常用字符映射为 64 位位图；拼音里的 `v` 同时点亮 `u`（与 u/v 互通规则一致）。
+    static func charMask<S: Sequence>(_ bytes: S, mapVToU: Bool = false) -> UInt64 where S.Element == UInt8 {
+        var mask: UInt64 = 0
+        for b in bytes {
+            if b >= 0x61 && b <= 0x7A { // a-z -> bits 0...25
+                mask |= 1 << UInt64(b - 0x61)
+                if mapVToU && b == 0x76 { mask |= 1 << UInt64(0x75 - 0x61) } // 'v' -> 'u'
+            } else if b >= 0x30 && b <= 0x39 { // 0-9 -> bits 26...35
+                mask |= 1 << UInt64(26 + (b - 0x30))
+            } else if b == 0x2E { // '.' -> bit 36
+                mask |= 1 << 36
+            } else if b == 0x2D { // '-' -> bit 37
+                mask |= 1 << 37
+            } else if b == 0x5F { // '_' -> bit 38
+                mask |= 1 << 38
+            } else if b == 0x20 { // ' ' -> bit 39
+                mask |= 1 << 39
+            }
+        }
+        return mask
+    }
+
     func mightMatch(_ term: FileMatcher.Term) -> Bool {
         if !hasPronunciations && !term.isASCII { return false }
+        if term.isASCII && (asciiCharMask & term.asciiCharMask != term.asciiCharMask) { return false }
         if hasPronunciations && (term.isASCII || term.pronunciation != nil) { return true }
         return namePairs & term.namePairs == term.namePairs
     }
@@ -98,6 +124,18 @@ struct FolderEntries: Equatable {
         count = fields.count
         namePairs = fields.namePairs
         hasPronunciations = fields.hasPronunciations
+        var mask: UInt64 = 0
+        for item in fields.items {
+            let lStart = Int(item.lowerStart)
+            let lEnd = min(fields.bytes.count, lStart + Int(item.lowerLength))
+            if lStart < lEnd { mask |= Self.charMask(fields.bytes[lStart..<lEnd]) }
+            if item.pinyinLength > 0 {
+                let pStart = Int(item.pinyinStart)
+                let pEnd = min(fields.bytes.count, pStart + Int(item.pinyinLength))
+                if pStart < pEnd { mask |= Self.charMask(fields.bytes[pStart..<pEnd], mapVToU: true) }
+            }
+        }
+        asciiCharMask = mask
     }
 
     func serializedFields() -> SerializedFields {
@@ -235,6 +273,7 @@ struct FolderEntries: Equatable {
         // 小写、合成形式（NFC）：名字可能是分解形式存的（“デ” 存成 “テ” 加浊点），输入法打出来的是合成形式
         let lower = Array(Self.matchForm(text, isASCII: !name.contains(where: { $0 >= 0x80 })).utf8.prefix(limit))
         namePairs |= Self.pairMask(lower)
+        asciiCharMask |= Self.charMask(lower)
         var lowerStart = nameStart
         if lower != name {
             lowerStart = bytes.count
@@ -246,6 +285,7 @@ struct FolderEntries: Equatable {
         if name.contains(where: { $0 >= 0x80 }) {
             hasPronunciations = true
             let pinyin = Self.encodePinyin(text).prefix(limit)
+            asciiCharMask |= Self.charMask(pinyin, mapVToU: true)
             pinyinStart = bytes.count
             pinyinLength = pinyin.count
             bytes.append(contentsOf: pinyin)
@@ -300,10 +340,15 @@ struct FileSearchResult: Identifiable, Equatable {
 /// 打分和排序。纯函数，方便测试。
 enum FileMatcher {
     /// 一个搜索词和一个名字的匹配程度，0 表示不匹配。
-    /// 全名一样 > 去掉扩展名后一样 > 开头一样 > 某个词的开头 > 名字里包含 > 拼音或首字母。
+    /// 全名一样 > 去掉扩展名后一样 > 点号后缀精确匹配 > 开头一样 > 某个词的开头 > 名字里包含 > 拼音或首字母。
     static func score(term: Term, lower: UnsafeBufferPointer<UInt8>, stemLength: Int,
                       pinyin: UnsafeBufferPointer<UInt8>) -> Double {
         if lower.count == term.bytes.count && lower.elementsEqual(term.bytes) { return 100 }
+        // 点号后缀查询（如 `.ts`、`.md`）：精确匹配末尾扩展名优先排在前缀或子串匹配之前（#751）。
+        if term.isDottedSuffix, lower.count > term.bytes.count,
+           lower.suffix(term.bytes.count).elementsEqual(term.bytes) {
+            return 90
+        }
         if let position = find(term.bytes, in: lower) {
             if position == 0 { return term.bytes.count == stemLength ? 95 : 80 }
             return isWordStart(lower, at: position) ? 60 : 40
@@ -377,13 +422,19 @@ enum FileMatcher {
         private(set) var bytes: [UInt8]
         let isASCII: Bool
         let namePairs: UInt64
+        let asciiCharMask: UInt64
+        /// 类似 `.ts` / `.md` 的扩展名后缀查询（点号开头且后接合法扩展名字符）。
+        let isDottedSuffix: Bool
         private(set) var pronunciation: [UInt8]?
 
         init(_ text: String, pronunciation: [UInt8]? = nil) {
             self.text = FolderEntries.matchForm(text, isASCII: text.utf8.allSatisfy { $0 < 0x80 })
             bytes = Array(self.text.utf8)
             namePairs = FolderEntries.pairMask(bytes)
+            asciiCharMask = FolderEntries.charMask(bytes)
             isASCII = bytes.allSatisfy { $0 < 0x80 }
+            isDottedSuffix = bytes.count >= 2 && bytes[0] == 0x2E
+                && bytes.dropFirst().allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2E || $0 == 0x5F || $0 == 0x2D || $0 == 0x2B }
             self.pronunciation = pronunciation
         }
 
@@ -416,6 +467,10 @@ enum FileMatcher {
         let isPlainName: Bool
         private let isLiteral: Bool
         let directoryInput: DirectoryInput?
+        /// 路径后接空格与多词（例如 `~/Desktop 报告 2025`）时，限定递归搜索的根目录。
+        let scopedDirectory: String?
+        /// 在主线程构建查询且路径未以 `/` 结尾时，先保存候选路径，交由后台搜索线程验证是否存在，避免主线程 `stat()` 阻塞。
+        let pendingScopedPath: (folder: String, rest: String)?
         let terms: [Term]
         /// 路径里的文件夹，一段一段（比较用的形式），每段是能对上的写法（本来的、对应的真名）
         let folders: [Set<String>]
@@ -425,24 +480,151 @@ enum FileMatcher {
         /// 整个查询再按名字搜一遍，取好的那个
         let nameTerms: [Term]?
 
+        private static func looksLikeCopiedPath(_ value: String) -> Bool {
+            if value.hasPrefix("/") || value.hasPrefix("~/") || value == "~" || value.hasPrefix("\\\\") || value.hasPrefix("file://") {
+                return true
+            }
+            let chars = Array(value.prefix(3))
+            return chars.count >= 2 && chars[0].isASCII && chars[0].isLetter && chars[1] == ":" && (chars.count == 2 || chars[2] == "\\" || chars[2] == "/")
+        }
+
+        /// 识别 `~/Desktop 报告 2025` 或 `/Users/me/Desktop/ 报告 2025`：
+        /// 路径以 `/` 结尾时直接确认；否则优先查内存索引，仅在后台线程执行磁盘目录检测，绝不在主线程同步 `stat()`。
+        private static func splitScopedPath(_ text: String, allowDiskStat: Bool) -> (folder: String, rest: String, confirmed: Bool)? {
+            guard text.hasPrefix("/") || text.hasPrefix("~/") || text.hasPrefix("~ ") else { return nil }
+            var splitIndex: String.Index?
+            var i = text.startIndex
+            var escaped = false
+            while i < text.endIndex {
+                let ch = text[i]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch.isWhitespace {
+                    splitIndex = i
+                    break
+                }
+                i = text.index(after: i)
+            }
+            guard let splitIndex else { return nil }
+            let rawHead = String(text[..<splitIndex])
+            let rest = String(text[splitIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rest.isEmpty else { return nil }
+            let unescaped = rawHead.replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
+            let endsWithSlash = unescaped.hasSuffix("/")
+            let expanded = (unescaped == "~" || unescaped.hasPrefix("~/")) ? (NSHomeDirectory() + unescaped.dropFirst()) : unescaped
+            var parts: [String] = []
+            for raw in expanded.split(separator: "/") {
+                let p = String(raw)
+                if p == ".." { _ = parts.popLast() } else if !p.isEmpty && p != "." { parts.append(p) }
+            }
+            let normalized = parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
+            if endsWithSlash || FileIndex.shared.hasIndexedDirectory(normalized) {
+                return (normalized, rest, true)
+            }
+            if allowDiskStat {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue else {
+                    return nil
+                }
+                return (normalized, rest, true)
+            }
+            return (normalized, rest, false)
+        }
+
+        private init(scopedFolder: String, rest: String) {
+            let parsed = FileSearchFilters.parseTokens(rest, literal: false)
+            filters = parsed.filters
+            contentText = parsed.words
+            fullName = Term(parsed.words)
+            isPlainName = true
+            isLiteral = false
+            directoryInput = nil
+            scopedDirectory = scopedFolder
+            pendingScopedPath = nil
+            terms = parsed.tokens.map { Term($0.text) }
+            folders = []
+            absolutePath = nil
+            nameTerms = nil
+        }
+
+        /// 在后台搜索线程解析主线程延后的候选目录作用域。
+        func resolvingScopedDirectory(in folders: IndexedFolders?) -> Self {
+            guard scopedDirectory == nil, let candidate = pendingScopedPath else { return self }
+            if folders?[candidate.folder] != nil {
+                return Self(scopedFolder: candidate.folder, rest: candidate.rest)
+            }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate.folder, isDirectory: &isDir), isDir.boolValue {
+                return Self(scopedFolder: candidate.folder, rest: candidate.rest)
+            }
+            return self
+        }
+
         init(_ query: String) {
             var text = query.trimmingCharacters(in: .whitespacesAndNewlines)
             var literal = false
-            // 只移除成对的外层引号，保留文件名末尾真正的撇号。
+            // 仅当整段查询被一对完整外层引号包裹（内部不含闭合引号）时才按整体字面量剥离，
+            // 避免把 `"annual report" "!draft"` 这类多段引号误剥成单个含引号的字面量。
             if let first = text.first, let last = text.last, text.count >= 2,
                ["\"": "\"", "'": "'", "“": "”", "‘": "’"][String(first)] == String(last) {
-                text = String(text.dropFirst().dropLast())
-                literal = true
+                let inner = String(text.dropFirst().dropLast())
+                if !inner.contains(last) {
+                    text = inner
+                    literal = true
+                }
             }
-            isPlainName = !text.contains("/") && !text.contains("\\")
+            if literal && !Self.looksLikeCopiedPath(text) {
+                filters = FileSearchFilters()
+                contentText = text
+                fullName = Term(text)
+                isPlainName = true
+                isLiteral = true
+                directoryInput = nil
+                scopedDirectory = nil
+                pendingScopedPath = nil
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                terms = trimmed.isEmpty ? [] : [Term(trimmed)]
+                folders = []
+                absolutePath = nil
+                nameTerms = nil
+                return
+            }
+            // 检查 `~/Desktop 报告 2025`（路径 + 空格 + 多词，递归搜索该目录）。
+            var deferredScoped: (folder: String, rest: String)?
+            if !literal, let scoped = Self.splitScopedPath(text, allowDiskStat: !Thread.isMainThread) {
+                if scoped.confirmed {
+                    let parsed = FileSearchFilters.parseTokens(scoped.rest, literal: false)
+                    filters = parsed.filters
+                    contentText = parsed.words
+                    fullName = Term(parsed.words)
+                    isPlainName = true
+                    isLiteral = false
+                    directoryInput = nil
+                    scopedDirectory = scoped.folder
+                    pendingScopedPath = nil
+                    terms = parsed.tokens.map { Term($0.text) }
+                    folders = []
+                    absolutePath = nil
+                    nameTerms = nil
+                    return
+                }
+                deferredScoped = (scoped.folder, scoped.rest)
+            }
+            let rawTokens = literal ? [FileSearchFilters.Token(text: text, isQuoted: false)] : FileSearchFilters.tokenize(text)
+            let hasUnquotedSlash = rawTokens.contains { !$0.isQuoted && ($0.text.contains("/") || $0.text.contains("\\")) }
+            isPlainName = !hasUnquotedSlash
             isLiteral = literal
+            scopedDirectory = nil
+            pendingScopedPath = deferredScoped
             if isPlainName {
-                let parsed = FileSearchFilters.parse(text, literal: literal)
+                let parsed = FileSearchFilters.parseTokens(text, literal: literal)
                 filters = parsed.filters
                 contentText = parsed.words
                 fullName = Term(parsed.words)
                 directoryInput = nil
-                (terms, folders, absolutePath, nameTerms) = (FileMatcher.terms(of: parsed.words), [], nil, nil)
+                (terms, folders, absolutePath, nameTerms) = (parsed.tokens.map { Term($0.text) }, [], nil, nil)
                 return
             }
             var endsInSlash = text.hasSuffix("/")
@@ -476,7 +658,7 @@ enum FileMatcher {
                 if part == ".." { _ = parts.popLast() } else if !part.isEmpty && part != "." { parts.append(part) }
             }
             let absolute = text.hasPrefix("/") ? "/" + parts.joined(separator: "/") : nil
-            let parsed = FileSearchFilters.parse(parts.last ?? "", literal: literal || endsInSlash)
+            let parsed = FileSearchFilters.parseTokens(parts.last ?? "", literal: literal || endsInSlash)
             filters = parsed.filters
             contentText = filters.isEmpty ? query : parsed.words
             absolutePath = filters.isEmpty ? absolute.flatMap { $0.count > 1 ? $0 : nil } : nil
@@ -488,7 +670,7 @@ enum FileMatcher {
                 directoryInput = nil
             }
             nameTerms = !filters.isEmpty || looksAbsolute || query.contains("\\") ? nil : FileMatcher.terms(of: text.replacingOccurrences(of: "/", with: ":"))
-            terms = FileMatcher.terms(of: parsed.words)
+            terms = parsed.tokens.map { Term($0.text) }
             folders = parts.dropLast().map { part in
                 let form = FolderEntries.matchForm(part, isASCII: part.utf8.allSatisfy { $0 < 0x80 })
                 return Set([form] + (FileMatcher.folderAliases[form].map { [$0] } ?? []))
@@ -519,6 +701,8 @@ enum FileMatcher {
             isPlainName = query.isPlainName
             isLiteral = query.isLiteral
             directoryInput = query.directoryInput
+            scopedDirectory = query.scopedDirectory
+            pendingScopedPath = query.pendingScopedPath
             self.terms = terms
             folders = query.folders
             absolutePath = query.absolutePath
@@ -867,11 +1051,38 @@ final class FileIndex: ObservableObject {
         flushPendingLocalChanges()
     }
 
+    /// 供搜索过滤的用户排除文件夹（标准化路径，主线程更新，搜索线程只读）。
+    private let excludedFoldersLock = Locked<[String]>([])
+
+    func setExcludedFolders(_ paths: [String]) {
+        let normalized = Array(Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })).sorted()
+        let changed = excludedFoldersLock.update { old in
+            guard old != normalized else { return false }
+            old = normalized
+            return true
+        }
+        if changed {
+            queue.async {
+                self.contentIndex?.setExcludedFolders(normalized)
+            }
+        }
+    }
+
+    var excludedFolders: [String] { excludedFoldersLock.get() }
+
+    /// 纯内存判断路径是否已在当前索引快照中，避免在主线程触发磁盘 `stat()`。
+    func hasIndexedDirectory(_ path: String) -> Bool {
+        let snapshot = searchable.get()
+        if snapshot.folders[path] != nil { return true }
+        return snapshot.network.values.contains { $0.folders[path] != nil }
+    }
+
     private func flushPendingLocalChanges() {
         let gen = generation
         queue.async {
             guard self.activeGeneration == gen else { return }
             self.applyPendingLocalChanges()
+            self.applyPendingDriveChanges()
         }
     }
 
@@ -1482,6 +1693,7 @@ final class FileIndex: ObservableObject {
             self.contentIndex = index
             guard let index else { return }
             index.setSearchRoots(self.plannedRoots)
+            index.setExcludedFolders(self.excludedFoldersLock.get())
             if !self.scannedRoots.isEmpty {
                 self.sendContent(self.folders, scopes: self.scannedRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
             }
@@ -1693,8 +1905,10 @@ final class FileIndex: ObservableObject {
                 folders = self.withRecentListings(snapshot, finderPaths: finderPaths, within: requested, isCancelled: isCancelled)
             }
             let preferred = finderPaths.count == 1 ? finderPaths.first : nil
+            let excluded = self.excludedFoldersLock.get()
             let search = FileNameSearch(query: query, limit: limit, boosts: boosts, preferredFolder: preferred,
-                                        within: folder, options: options, network: Array(snapshot.network.values))
+                                        within: folder, options: options, network: Array(snapshot.network.values),
+                                        excludedFolders: excluded)
             guard let page = search.run(in: folders, isCancelled: isCancelled) else { return }
             DispatchQueue.main.async { if !isCancelled() { completion(page) } }
         }
@@ -1989,13 +2203,15 @@ final class FileIndex: ObservableObject {
     }
 
     /// 使用从第一条通知算起的固定窗口；连续写入也不会一直推迟搜索结果更新。
+    /// 休眠/息屏/锁屏时暂存，唤醒后统一合并。
     private func enqueueDriveChanges(_ batch: FileIndexChanges) {
         let schedule = pendingDriveChanges.isEmpty
         pendingDriveChanges.merge(batch)
+        if isBackgroundPaused.get() { return }
         guard schedule, !pendingDriveChanges.isEmpty else { return }
         let gen = activeGeneration
         queue.asyncAfter(deadline: .now() + .milliseconds(100)) {
-            guard self.activeGeneration == gen else { return }
+            guard self.activeGeneration == gen, !self.isBackgroundPaused.get() else { return }
             self.applyPendingDriveChanges()
         }
     }

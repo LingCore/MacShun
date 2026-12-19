@@ -931,7 +931,7 @@ struct CaptureAnnotationTests {
         canvas.toolbar.perform?(.undo)
 
         canvas.toolbar.perform?(.tool(.arrow))
-        #expect(!canvas.toolbar.makeStyleMenu().items.contains { $0.title == AnnotationLineMode.polyline.title })
+        #expect(canvas.toolbar.makeStyleMenu().items.contains { $0.title == AnnotationLineMode.polyline.title })
         try chooseStyle(AnnotationLineMode.curve.title, in: canvas.toolbar)
         try gesture(canvas, from: start, to: rawEnd, modifiers: .shift)
         let curve = try #require(canvas.marks.first)

@@ -177,6 +177,60 @@ enum CaptureLineShape: Equatable {
                                             secondControl: clamped(control(2 / 3, bend: bend), in: bounds), end: end)])
     }
 
+    /// 向心 Catmull-Rom 样条（alpha = 0.5，移植自 WinShun `splineSegments` #785）：
+    /// 精确穿过所有点击节点且无尖点或自交环，直接转为原生三次贝塞尔段，保留全部句柄可编辑能力。
+    static func spline(through rawPoints: [CGPoint], closed: Bool = false) -> [CaptureBezierSegment] {
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(rawPoints.count)
+        for p in rawPoints {
+            if let last = pts.last, hypot(p.x - last.x, p.y - last.y) < 1e-4 { continue }
+            pts.append(p)
+        }
+        if closed, pts.count >= 2, let first = pts.first, let last = pts.last,
+           hypot(first.x - last.x, first.y - last.y) < 1e-4 {
+            pts.removeLast()
+        }
+        let n = pts.count
+        guard n >= 2 else { return [] }
+        if n == 2 {
+            let p0 = pts[0], p1 = pts[1]
+            let c1 = CGPoint(x: p0.x + (p1.x - p0.x) / 3, y: p0.y + (p1.y - p0.y) / 3)
+            let c2 = CGPoint(x: p0.x + (p1.x - p0.x) * (2 / 3), y: p0.y + (p1.y - p0.y) * (2 / 3))
+            return [CaptureBezierSegment(start: p0, firstControl: c1, secondControl: c2, end: p1)]
+        }
+        let loop = closed && n >= 3
+        let segCount = loop ? n : n - 1
+        var segments: [CaptureBezierSegment] = []
+        segments.reserveCapacity(segCount)
+        func knot(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            max(sqrt(hypot(b.x - a.x, b.y - a.y)), 1e-4)
+        }
+        for i in 0..<segCount {
+            let q1 = pts[i]
+            let q2 = pts[(i + 1) % n]
+            let q0 = loop ? pts[(i + n - 1) % n] : (i > 0 ? pts[i - 1] : CGPoint(x: q1.x * 2 - q2.x, y: q1.y * 2 - q2.y))
+            let q3 = loop ? pts[(i + 2) % n] : (i + 2 < n ? pts[i + 2] : CGPoint(x: q2.x * 2 - q1.x, y: q2.y * 2 - q1.y))
+            let d1 = knot(q0, q1)
+            let d2 = knot(q1, q2)
+            let d3 = knot(q2, q3)
+            let d1sq = d1 * d1, d2sq = d2 * d2, d3sq = d3 * d3
+            let denom1 = 3 * d1 * (d1 + d2)
+            let denom2 = 3 * d3 * (d3 + d2)
+            let w1 = 2 * d1sq + 3 * d1 * d2 + d2sq
+            let w2 = 2 * d3sq + 3 * d3 * d2 + d2sq
+            let c1 = CGPoint(
+                x: (q2.x * d1sq - q0.x * d2sq + q1.x * w1) / denom1,
+                y: (q2.y * d1sq - q0.y * d2sq + q1.y * w1) / denom1
+            )
+            let c2 = CGPoint(
+                x: (q1.x * d3sq - q3.x * d2sq + q2.x * w2) / denom2,
+                y: (q1.y * d3sq - q3.y * d2sq + q2.y * w2) / denom2
+            )
+            segments.append(CaptureBezierSegment(start: q1, firstControl: c1, secondControl: c2, end: q2, weight: 1 / CGFloat(segCount)))
+        }
+        return segments
+    }
+
     func translated(dx: CGFloat, dy: CGFloat) -> Self {
         func move(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x + dx, y: point.y + dy) }
         switch self {

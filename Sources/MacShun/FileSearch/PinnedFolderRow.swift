@@ -3,11 +3,12 @@
 import SwiftUI
 
 enum DialogFolderSource {
-    case finder, pinned, recent
+    case finder, clipboard, pinned, recent
 
     var title: String {
         switch self {
         case .finder: L("访达当前目录")
+        case .clipboard: L("剪贴板路径")
         case .pinned: L("常用项目夹")
         case .recent: L("最近前往")
         }

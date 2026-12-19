@@ -35,6 +35,7 @@ struct SearchField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
     let focusToken: Int
+    var selectAllToken: Int = 0
     var fontSize: CGFloat = 16
     let onMove: (Int) -> Void
     let onSubmit: () -> Void
@@ -65,9 +66,23 @@ struct SearchField: NSViewRepresentable {
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
+            let shouldSelectAll = context.coordinator.lastSelectAllToken != selectAllToken
+            if shouldSelectAll { context.coordinator.lastSelectAllToken = selectAllToken }
             DispatchQueue.main.async { [weak field] in
-                guard let field, field.currentEditor() == nil else { return }
+                guard let field else { return }
+                if field.currentEditor() == nil {
+                    field.window?.makeFirstResponder(field)
+                }
+                if shouldSelectAll, !field.stringValue.isEmpty {
+                    field.selectText(nil)
+                }
+            }
+        } else if context.coordinator.lastSelectAllToken != selectAllToken {
+            context.coordinator.lastSelectAllToken = selectAllToken
+            DispatchQueue.main.async { [weak field] in
+                guard let field, !field.stringValue.isEmpty else { return }
                 field.window?.makeFirstResponder(field)
+                field.selectText(nil)
             }
         }
     }
@@ -75,6 +90,7 @@ struct SearchField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: SearchField
         var lastFocusToken = -1
+        var lastSelectAllToken = 0
         var lastSyncedText: String
         var isApplyingQuery = false
         private var driftCheckScheduled = false
