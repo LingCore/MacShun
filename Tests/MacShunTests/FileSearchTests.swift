@@ -152,11 +152,18 @@ struct FolderEntriesTests {
 
     @Test func compactReleasesSpareCapacity() {
         var folder = FolderEntries()
-        for i in 0 ..< 3000 { folder.append(FileEntry(name: "文件\(i).txt", isDirectory: false, isPackage: false)) }
+        // 超过 4096 触发二倍扩容，确保 compact 前存在明显富余容量（跨 macOS 分配器档位稳定复现）
+        for i in 0 ..< 4200 { folder.append(FileEntry(name: "文件\(i).txt", isDirectory: false, isPackage: false)) }
+        let bytesBefore = folder.bytes.capacity
+        let itemsBefore = folder.items.capacity
         folder.compact()
-        // 系统分配内存按档位取整，会多一点，但不会像按两倍增长那样多出一大截
-        #expect(Double(folder.bytes.capacity) <= Double(folder.bytes.count) * 1.15 + 64)
-        #expect(Double(folder.items.capacity) <= Double(folder.items.count) * 1.15 + 4)
+        #expect(folder.bytes.capacity < bytesBefore)
+        #expect(folder.items.capacity < itemsBefore)
+        // 不同 macOS 版本的 libmalloc 分桶档位不同（例如 macOS 15 的 128 KiB 档位），紧缩后应贴近系统能给出的最小紧凑容量
+        let tightBytes = Array(repeating: UInt8(0), count: folder.bytes.count).capacity
+        let tightItems = Array(repeating: folder.items[0], count: folder.items.count).capacity
+        #expect(folder.bytes.capacity <= tightBytes + 64)
+        #expect(folder.items.capacity <= tightItems + 4)
     }
 
     @Test func byteSyllableMatchAgreesWithCharacterVersion() {
