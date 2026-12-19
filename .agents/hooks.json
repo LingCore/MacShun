@@ -1,0 +1,34 @@
+{
+  "turn-baseline": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B ./hooks/turn-baseline.py",
+        "timeout": 15
+      }
+    ]
+  },
+  "macshun-fence": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./hooks/macshun-fence.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "macshun-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -B ./hooks/stop-gate.py",
+        "timeout": 300
+      }
+    ]
+  }
+}

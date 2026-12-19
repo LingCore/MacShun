@@ -1,0 +1,12 @@
+# Files that govern verification, safety gates, release identity, or high-risk input interception.
+/.github/                                      @LingCore
+/.agents/                                      @LingCore
+/.claude/                                      @LingCore
+/scripts/check.sh                              @LingCore
+/scripts/test.sh                               @LingCore
+/scripts/release.sh                            @LingCore
+/scripts/build-app.sh                          @LingCore
+/Resources/Info.plist                          @LingCore
+/REVIEW.md                                     @LingCore
+/Sources/MacShun/Shared/EventTapService.swift  @LingCore
+/Sources/MacShun/App/Updater.swift             @LingCore

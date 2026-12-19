@@ -1,0 +1,50 @@
+{
+  "permissions": {
+    "ask": [
+      "Bash(git push *)",
+      "Bash(git -C * push *)"
+    ],
+    "deny": [
+      "Read(/.env)",
+      "Read(/.env.local)",
+      "Read(/.env.production)",
+      "Edit(/.agents/hooks/**)",
+      "Edit(/.agents/hooks.json)",
+      "Edit(/.claude/settings*.json)",
+      "Edit(/scripts/check.sh)",
+      "Edit(/scripts/test.sh)",
+      "Edit(/.github/workflows/ci.yml)",
+      "Edit(/.github/CODEOWNERS)",
+      "Bash(git * --hard*)",
+      "Bash(git clean *)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore *)",
+      "Bash(git stash drop *)",
+      "Bash(git stash clear*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f *)",
+      "Bash(scripts/release.sh --publish*)",
+      "Bash(gh release create *)",
+      "Bash(gh release delete *)",
+      "Bash(gh release upload *)",
+      "Bash(* /opt/gleaning*)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash",
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/scripts/check.sh",
+              "--claude-hook"
+            ],
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}
