@@ -80,7 +80,7 @@
 - **尺寸预设、最近选区与历史回看**：按 **F** 或点击选区尺寸气泡可原地输入像素宽高、锁定比例或套用常用尺寸预设；再次截图时按 **R / ⇧R** 循环恢复最近 10 个选区，按 **, / .** 翻看最近截图历史。方向键移动 1 个实际像素，Shift 加方向键调整宽高。
 - **长截图**：框住网页、文档或聊天记录里需要滚动的内容，点「长截图」或按 **⌘L / Ctrl+L**。等蓝框旁提示可以滚动后，用鼠标或触控板慢慢向下滚，点「完成」预览。要在长图上写说明或遮住一行，点「标注」，滚动到对应位置编辑，点「完成标注」后再复制、保存 PNG 或贴到屏幕。允许辅助功能后也可用 Enter 完成、Esc 取消。选区尽量只框正文，避开固定侧栏；如果画面中有大面积视频，先暂停播放。如果提示找不到重叠内容，往回滚一些再继续。
 - **贴图**：选好截图后按 **F3** 或点「贴到屏幕」，含标注的图片会留在原处。也可从菜单栏「贴出剪贴板图片」，或在历史图片上右键贴出。拖动移动、拖角或滚轮缩放、双击恢复原始大小，Ctrl 加滚轮调透明度。右键支持贴图内 OCR 取字、原地二次标注编辑、90° 旋转、水平/垂直翻转、鼠标穿透（可从菜单栏「恢复贴图交互」一键恢复）、复制、保存和关闭；点中贴图后按 Esc 也能关闭。
-- 两个操作都可以在 **设置 › 键盘 › 截图快捷键** 录入快捷键，默认留空。首次使用按系统提示允许屏幕录制。
+- 两个操作都可以在 **设置 › 截图 › 截图快捷键** 录入快捷键，默认留空。首次使用按系统提示允许屏幕录制。
 
 #### 🔍 文件搜索（像 Everything）
 
@@ -151,14 +151,15 @@
   </picture>
 </p>
 
-#### 📊 性能监控
+#### 📊 性能监控与菜单栏收纳
 
-- 菜单栏默认每 5 秒显示 **CPU 和内存占用**，可在 **设置 › 性能监控** 按需开启 **GPU 与芯片温度**、切换 **每 2 / 5 / 10 秒** 刷新间隔（低电量模式自动进一步放缓），或选择 **文字读数、纯图标仪表、折线走势** 样式（图标与折线样式支持合并显示 CPU 和 GPU），关闭后停止采集。
-- 点菜单栏图标可查看实时仪表盘，包括 CPU、GPU、内存占用、已用与总内存、芯片温度，以及每把风扇的实际转速（RPM）。收起菜单后仅采集勾选的菜单栏指标。
+- 菜单栏默认每 5 秒显示 **CPU 和内存占用**，可在 **设置 › 性能监控** 按需开启 **GPU、实时网速与芯片温度**、切换 **每 2 / 5 / 10 秒** 刷新间隔（低电量模式自动进一步放缓），或选择 **文字读数、纯图标仪表、折线走势** 样式（图标与折线样式支持合并显示 CPU 和 GPU），关闭后停止采集。
+- 点菜单栏图标可查看实时仪表盘，包括 CPU、GPU、内存占用、已用与总内存、实时网速、芯片温度，以及每把风扇的实际转速（RPM）。收起菜单后仅采集勾选的菜单栏指标。
+- **菜单栏图标折叠收纳**：在 **设置 › 通用 › 菜单栏** 可开启折叠收纳（按住 **⌘** 将图标拖到分隔线左侧，一键折叠或展开，并支持自动重新折叠），也可隐藏 Mac顺 自身图标（隐藏后自动暂停监控采样，从“应用程序”或搜索重新打开即可进入设置）。
 - 内存显示应用、联动和压缩内存占用，不包含可回收的文件缓存；多块 GPU 时显示占用最高的一块。
 - 温度取已识别的 CPU/GPU 传感器最高读数，不代表机身温度。部分机型可能无法读取 GPU 或温度，此时显示“暂不可用”。全程在本机读取，不需要管理员权限。
 
-#### ⌨️ 快捷键像 Windows
+#### ⌨️ 快捷键像 Windows 与按应用切换输入法
 
 - **Ctrl 组合键**：Ctrl+C/V/X 复制、粘贴、剪切，Ctrl+A 全选，Ctrl+Z 撤销，Ctrl+Y 重做，Ctrl+S 保存，Ctrl+F 查找。
 - **文字编辑**：Home/End 到行首行尾，Ctrl+←/→ 按词移动，Ctrl+Backspace/Delete 按词删除；配合 Shift 选择文字。
@@ -167,8 +168,9 @@
 - **终端**：Ctrl+C 等控制键保留原样，用 Ctrl+Shift+C/V 复制、粘贴。
 - **远程桌面和虚拟机**：保留原生按键行为，包括 ToDesk、向日葵和 UU 远程。
 - **两种键盘都能用**：Windows 键盘和 Mac 键盘上 Ctrl、Option、⌘ 的位置不同，Mac顺 自动识别，不用设置。
+- **按应用自动切换默认输入法**：在 **设置 › 键盘 › 输入法自动切换** 独立开启（无需额外系统权限），可为终端、编辑器、聊天软件等单独指定英文或中文输入法；未配置规则的应用支持保持当前、记住各应用上次或统一默认输入法，并提供不抢焦点的轻量切换浮标提示，密码输入框安全输入时自动跳过。
 
-所有选项都能用设置窗口顶部的**搜索框**找到（⌘F，支持拼音）。
+所有选项都能用设置窗口顶部的**搜索框**找到（⌘F，支持拼音），并在 **设置 › 键盘** 提供快捷键总览与冲突检测、在 **设置 › 通用** 支持脱敏配置 JSON 导入导出。
 
 ### 下载安装
 
@@ -311,7 +313,7 @@ When you open Settings, Software Update, or File Search, the window opens on the
 - **Size presets, recent regions, and history.** Press **F** or click the dimension badge to type exact pixel dimensions, lock aspect ratios, or apply common presets. Press **R / ⇧R** to cycle through the last 10 regions on that display, and **, / .** to browse recent captures. Arrow keys move the selection by one physical pixel, and Shift with an arrow adjusts its width or height.
 - **Scrolling screenshots**: select the scrollable content of a page, document or chat and press **⌘L / Ctrl+L**. When the controls are ready, scroll slowly down inside the blue frame. Click **Finish** to review. Choose **Annotate** to mark any part of the long image, then **Done** to return to the preview and copy, save a PNG or float it. With Accessibility access, Enter finishes and Esc cancels. Select the scrolling body to avoid repeating a fixed sidebar, and pause large videos before capturing. If an overlap is lost, scroll back slightly and continue.
 - **Float an image** with F3 or the Float on Screen button after making a selection. You can also float a clipboard image from the menu bar or an image entry in history. Drag to move, drag a corner or scroll to zoom, double-click for actual size, and Control-scroll for opacity. Right-click for in-pin OCR text copy, in-place re-annotation, 90° rotation, horizontal/vertical flip, click-through mode (restore anytime via **Restore Pin Interaction** in the menu bar), copy, save, or close.
-- Both actions have optional shortcuts under **Settings › Keyboard › Screenshot shortcuts**. Allow screen recording when prompted on first use.
+- Both actions have optional shortcuts under **Settings › Capture › Screenshot shortcuts**. Allow screen recording when prompted on first use.
 
 #### 🔍 File search (like Everything)
 
@@ -382,14 +384,15 @@ When you open Settings, Software Update, or File Search, the window opens on the
   </picture>
 </p>
 
-#### 📊 Performance monitor
+#### 📊 Performance monitor & menu bar folding
 
-- See **CPU and memory usage** in the menu bar every 5 seconds by default; turn on **GPU and chip temperature** as needed, choose **Every 2 / 5 / 10 seconds** refresh intervals (slowed further in Low Power Mode), or switch between **Text, Icons, and Trend** styles in **Settings › Performance Monitor** (icon and trend styles can combine CPU and GPU); disabled readings stop collecting.
-- Click the menu bar icon to see live CPU, GPU and memory gauges, used and total memory, chip temperature, and each fan’s measured speed in RPM. Closing the menu returns sampling to the selected menu bar readings.
+- See **CPU and memory usage** in the menu bar every 5 seconds by default; turn on **GPU, live network speed, and chip temperature** as needed, choose **Every 2 / 5 / 10 seconds** refresh intervals (slowed further in Low Power Mode), or switch between **Text, Icons, and Trend** styles in **Settings › Performance Monitor** (icon and trend styles can combine CPU and GPU); disabled readings stop collecting.
+- Click the menu bar icon to see live CPU, GPU and memory gauges, used and total memory, live network speed, chip temperature, and each fan’s measured speed in RPM. Closing the menu returns sampling to the selected menu bar readings.
+- **Menu bar icon folding**: enable folding in **Settings › General › Menu Bar** (⌘-drag icons left of the separator to hide or reveal them with one click, with optional auto-collapse), or hide MacShun's own menu bar icon (pausing monitoring until reopened from Applications or Spotlight).
 - Memory includes app, wired and compressed memory, excluding reclaimable file caches. With multiple GPUs, the busiest GPU is shown.
 - Temperature is the highest reading from recognized CPU/GPU sensors, rather than the enclosure temperature. Unsupported GPU or temperature readings show “Unavailable.” All readings stay on the Mac and require no administrator access.
 
-#### ⌨️ Windows keyboard shortcuts on Mac
+#### ⌨️ Windows keyboard shortcuts & automatic input source
 
 - **Ctrl shortcuts**: Ctrl+C/V/X copies, pastes and cuts, Ctrl+A selects all, Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves and Ctrl+F finds.
 - **Text editing**: Home/End goes to the start/end of a line, Ctrl+←/→ moves by word, and Ctrl+Backspace/Delete deletes a word. Hold Shift to select text.
@@ -398,8 +401,9 @@ When you open Settings, Software Update, or File Search, the window opens on the
 - **Terminals**: Ctrl+C and other control keys stay native; use Ctrl+Shift+C/V to copy and paste.
 - **Remote desktops and virtual machines** receive their original keyboard input.
 - **Works with both keyboard types**: Windows and Mac keyboards put Ctrl, Option and ⌘ in different places — MacShun detects which one you are typing on.
+- **Per-app automatic input source**: enable independently in **Settings › Keyboard › Automatic Input Source** (no extra permissions required) to assign preferred English or Chinese input sources per app, with keep-current, remember-per-app, or default fallback behavior, an optional click-through HUD indicator on switch, and automatic Secure Input skip for password fields.
 
-Every option can be found with the **search box** at the top of the settings window (⌘F).
+Every option can be found with the **search box** at the top of the settings window (⌘F), alongside a cross-module shortcut overview with conflict detection in **Settings › Keyboard** and sanitized JSON config export/import in **Settings › General**.
 
 ### Download and install
 
