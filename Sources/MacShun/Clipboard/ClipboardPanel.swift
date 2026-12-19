@@ -1007,7 +1007,7 @@ struct ClipboardPanelView: View {
                 } else if model.isEditingGroup {
                     groupEditor
                 } else {
-                    searchControls(showsCount: geometry.size.width >= 325)
+                    searchControls(width: geometry.size.width)
                 }
             }
             .frame(maxHeight: .infinity)
@@ -1016,8 +1016,10 @@ struct ClipboardPanelView: View {
         .frame(height: Self.searchBarHeight)
     }
 
-    private func searchControls(showsCount: Bool) -> some View {
-        HStack(spacing: 8) {
+    private func searchControls(width: CGFloat) -> some View {
+        let compactConfirm = model.confirmingClear && width < 380
+        let showsCount = width >= 325 && !model.confirmingClear
+        return HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -1029,12 +1031,15 @@ struct ClipboardPanelView: View {
                 onSubmit: { model.pasteSelected() },
                 onCancel: { model.cancel() }
             )
+            .frame(minWidth: 96)
             .help(L("搜索剪贴板，支持拼音、首字母和 @应用名"))
-            if !model.sourceApps.isEmpty || model.sourceApp != nil { sourceMenu }
-            if model.activeGroupID == nil && model.filter != .pinned { sortOrderButton }
-            pinWindowButton
+            if !compactConfirm {
+                if !model.sourceApps.isEmpty || model.sourceApp != nil { sourceMenu }
+                if model.activeGroupID == nil && model.filter != .pinned { sortOrderButton }
+                pinWindowButton
+            }
             // 等着确认清除时，按钮变宽，条数先不显示
-            if showsCount && !model.results.isEmpty && !model.confirmingClear {
+            if showsCount && !model.results.isEmpty {
                 Text(L("%ld 条", model.results.count))
                     .font(.caption)
                     .monospacedDigit()
@@ -1314,9 +1319,13 @@ struct ClipboardPanelView: View {
                     .lineLimit(1)
                     .help(feedback)
                 if model.canUndo {
-                    Button(L("撤销")) { model.undoDelete() }
-                        .font(.caption.weight(.medium))
-                        .buttonStyle(.chip())
+                    Button { model.undoDelete() } label: {
+                        Text(L("撤销"))
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 22)
+                    }
+                    .buttonStyle(.chip())
                 }
             } else if !model.batchIDs.isEmpty {
                 Text(L("已选 %ld 条", model.batchIDs.count))
@@ -1336,9 +1345,13 @@ struct ClipboardPanelView: View {
                 .help(L("点击切换合并粘贴分隔符"))
             } else if model.canRememberMovedPosition {
                 HStack(spacing: 6) {
-                    Button(L("记住这个位置")) { model.onRememberMovedPosition() }
-                        .font(.caption.weight(.medium))
-                        .buttonStyle(.chip())
+                    Button { model.onRememberMovedPosition() } label: {
+                        Text(L("记住这个位置"))
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 22)
+                    }
+                    .buttonStyle(.chip())
                     RowButton(symbol: "xmark", help: L("暂不记住")) {
                         model.canRememberMovedPosition = false
                     }

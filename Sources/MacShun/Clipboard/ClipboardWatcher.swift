@@ -12,6 +12,9 @@ final class ClipboardWatcher {
     private let config: () -> ClipboardConfig
     private var timer: Timer?
     private var quickCheckWork: DispatchWorkItem?
+    private var stormSettleWork: DispatchWorkItem?
+    private var stormGuard = ClipboardStormGuard()
+    private var pendingStormChangeCount: Int?
     private var running = false
     private var asleep = false
     private var screenAsleep = false
@@ -72,6 +75,7 @@ final class ClipboardWatcher {
     deinit {
         timer?.invalidate()
         quickCheckWork?.cancel()
+        stormSettleWork?.cancel()
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
@@ -100,6 +104,10 @@ final class ClipboardWatcher {
         timer = nil
         quickCheckWork?.cancel()
         quickCheckWork = nil
+        stormSettleWork?.cancel()
+        stormSettleWork = nil
+        pendingStormChangeCount = nil
+        stormGuard.reset()
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers = []
         distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
@@ -149,6 +157,10 @@ final class ClipboardWatcher {
             timer = nil
             quickCheckWork?.cancel()
             quickCheckWork = nil
+            stormSettleWork?.cancel()
+            stormSettleWork = nil
+            pendingStormChangeCount = nil
+            stormGuard.reset()
         } else {
             check()
             scheduleTimer()
@@ -216,9 +228,32 @@ final class ClipboardWatcher {
         lastChangeCount = pasteboard.changeCount
     }
 
-    private func check(sourceAppOverride: String? = nil) {
+    /// 脱敏风暴保护状态（不含任何剪贴板内容）。
+    var stormStatus: (active: Bool, episodes: Int, throttled: Int) {
+        (stormGuard.isStormActive, stormGuard.stormEpisodes, stormGuard.throttledChanges)
+    }
+
+    private func scheduleStormSettle(delay: TimeInterval) {
+        stormSettleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.stormSettleWork = nil
+                self.stormGuard.finishSettle(now: ProcessInfo.processInfo.systemUptime)
+                let hadPending = self.pendingStormChangeCount != nil
+                self.pendingStormChangeCount = nil
+                if self.running, !self.paused, hadPending {
+                    self.check(bypassStorm: true, forceReadCurrent: true)
+                }
+            }
+        }
+        stormSettleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func check(sourceAppOverride: String? = nil, bypassStorm: Bool = false, forceReadCurrent: Bool = false) {
         let count = pasteboard.changeCount
-        guard count != lastChangeCount else { return }
+        guard forceReadCurrent || count != lastChangeCount else { return }
         lastChangeCount = count
         if pasteboard === NSPasteboard.general { CaptureClipboard.general.refreshIfNeeded() }
         if count == ownChangeCount { return }
@@ -229,6 +264,17 @@ final class ClipboardWatcher {
         let frontBundle = sourceAppOverride ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         // 排除列表里的应用连剪贴板都不读，既保护隐私又避免触发专业软件延迟渲染。
         if let frontBundle, cfg.excludedApps.contains(frontBundle) { return }
+        if !bypassStorm {
+            let decision = stormGuard.recordChange(now: ProcessInfo.processInfo.systemUptime)
+            if case .deferForSettle(let delay) = decision {
+                if pendingStormChangeCount == nil {
+                    Log.clipboard.notice("剪贴板监听：检测到高频连续写入，暂缓采集并等待稳定后补采最终内容")
+                }
+                pendingStormChangeCount = count
+                scheduleStormSettle(delay: delay)
+                return
+            }
+        }
         guard let capture = Self.capture(from: pasteboard, recordImages: cfg.recordImages, sourceApp: frontBundle) else { return }
         guard pasteboard.changeCount == count else {
             // 读取期间用户又复制了新内容：立刻安排短延迟补采，不白等下一轮长轮询。

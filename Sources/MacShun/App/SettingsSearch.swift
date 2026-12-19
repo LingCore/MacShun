@@ -7,7 +7,7 @@ import SwiftUI
 /// 首字母和额外的关键词都能匹配，不管界面是哪种语言。
 struct SettingsItem: Identifiable {
     enum ID: String {
-        case keyboardEnabled, keyboardMode, ctrlAsCommand, textNavigation, systemShortcuts, finderShortcuts
+        case keyboardEnabled, keyboardMode, ctrlAsCommand, textNavigation, systemShortcuts, finderShortcuts, shortcutOverview
         case captureShortcuts, captureSaveDirectory, captureFilenameTemplate, captureIncludeCursor, captureShutterSound, captureHoverAnimation
         case terminal, remoteDesktop, excludedApps
         case fileSearchEnabled, fileSearchOpenMode, fileSearchRepeatShortcut, fileSearchClearOnOpen
@@ -24,7 +24,7 @@ struct SettingsItem: Identifiable {
         case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
         case clipboardPrivacy, clipboardExcludedApps, clipboardBackup, showInFinder, clearHistory
         case grantAll, accessibility, inputMonitoring, pasteboardPermission, fullDiskAccess, relaunch, launchAtLogin, language, version
-        case autoUpdate, tilingConflict, stats
+        case autoUpdate, tilingConflict, shortcutConflicts, configTransfer, diagnosticsSummary, stats
         case works, feedback
     }
 
@@ -87,24 +87,27 @@ extension SettingsItem {
               keywords: "alt+tab alt+f4 win+e win+d win+l win+s 切换程序 关闭窗口 显示桌面 锁屏 输入法 switch apps close lock desktop input source"),
         .init(id: .finderShortcuts, tab: .keyboard, title: "Finder",
               keywords: "访达 文件 剪切 移动 重命名 删除 f2 files rename move"),
-        .init(id: .captureShortcuts, tab: .keyboard, title: "截图快捷键",
-              keywords: "截图 截屏 识别屏幕文字 取字 screenshot capture screen text ocr"),
-        .init(id: .captureSaveDirectory, tab: .keyboard, title: "默认保存目录",
-              keywords: "截图 保存 文件夹 路径 快速保存 自动保存 screenshot save folder directory"),
-        .init(id: .captureFilenameTemplate, tab: .keyboard, title: "文件名格式",
-              keywords: "截图 命名 模板 日期 时间 应用 尺寸 filename template format stem yyyyMMdd"),
-        .init(id: .captureIncludeCursor, tab: .keyboard, title: "截图包含鼠标指针",
-              keywords: "光标 指针 鼠标 截图 cursor pointer mouse include M"),
-        .init(id: .captureShutterSound, tab: .keyboard, title: "截图提示音",
-              keywords: "快门 声音 音效 提示音 shutter sound audio chime"),
-        .init(id: .captureHoverAnimation, tab: .keyboard, title: "悬停识别框平滑过渡",
-              keywords: "悬停 动画 弹簧 识别框 平滑 防闪烁 hover animation smooth spring"),
+        .init(id: .shortcutOverview, tab: .keyboard, title: "快捷键总览",
+              keywords: "快捷键 热键 一览 汇总 冲突 表 overview hotkeys cheatsheet map conflict"),
         .init(id: .terminal, tab: .keyboard, title: "终端",
               keywords: "terminal iterm shell ctrl+shift+c ctrl+shift+v 中断 interrupt"),
         .init(id: .remoteDesktop, tab: .keyboard, title: "远程桌面、虚拟机",
               keywords: "todesk 向日葵 parallels vmware rdp remote vm"),
         .init(id: .excludedApps, tab: .keyboard, title: "另外不改写按键的应用",
               keywords: "例外 排除 忽略 添加应用 exclude ignore apps"),
+
+        .init(id: .captureShortcuts, tab: .capture, title: "截图快捷键",
+              keywords: "截图 截屏 识别屏幕文字 取字 screenshot capture screen text ocr"),
+        .init(id: .captureSaveDirectory, tab: .capture, title: "默认保存目录",
+              keywords: "截图 保存 文件夹 路径 快速保存 自动保存 screenshot save folder directory"),
+        .init(id: .captureFilenameTemplate, tab: .capture, title: "文件名格式",
+              keywords: "截图 命名 模板 日期 时间 应用 尺寸 filename template format stem yyyyMMdd"),
+        .init(id: .captureIncludeCursor, tab: .capture, title: "截图包含鼠标指针",
+              keywords: "光标 指针 鼠标 截图 cursor pointer mouse include M"),
+        .init(id: .captureShutterSound, tab: .capture, title: "截图提示音",
+              keywords: "快门 声音 音效 提示音 shutter sound audio chime"),
+        .init(id: .captureHoverAnimation, tab: .capture, title: "悬停识别框平滑过渡",
+              keywords: "悬停 动画 弹簧 识别框 平滑 防闪烁 hover animation smooth spring"),
 
         .init(id: .mouseEnabled, tab: .mouse, title: "鼠标像 Windows",
               keywords: "mouse 鼠标 开关 enable"),
@@ -134,7 +137,7 @@ extension SettingsItem {
         .init(id: .fileSearchRepeatShortcut, tab: .fileSearch, title: "打开时再按一次快捷键",
               keywords: "连按 ctrl 展开 收起 关闭 重复 repeat shortcut toggle close expand"),
         .init(id: .fileSearchClearOnOpen, tab: .fileSearch, title: "每次呼出清空搜索框",
-              keywords: "清空 保留 上次 关键词 clear query keep remember on open"),
+              keywords: "清空 保留 上次 关键词 范围 全部 文件 clear query keep remember scope on open"),
         .init(id: .fileIndex, tab: .fileSearch, title: "重新建立索引",
               keywords: "索引 收录 权限 桌面 文稿 下载 index rebuild permission"),
 
@@ -245,6 +248,12 @@ extension SettingsItem {
               keywords: "full disk access 指针大小 光标大小 权限 permission"),
         .init(id: .tilingConflict, tab: .general, title: "冲突检测",
               keywords: "冲突 打架 系统 拖动分屏 平铺 窗口 conflict tiling drag snap macos"),
+        .init(id: .shortcutConflicts, tab: .general, title: "快捷键冲突检测",
+              keywords: "快捷键 热键 重复 冲突 遮挡 shortcut hotkey duplicate conflict"),
+        .init(id: .configTransfer, tab: .general, title: "配置导入与导出",
+              keywords: "配置 导出配置 导入配置 备份 还原 导出 导入 迁移 json settings export import transfer"),
+        .init(id: .diagnosticsSummary, tab: .general, title: "排错摘要",
+              keywords: "排错 诊断 日志 健康 状态 脱敏 反馈 diagnostics health troubleshoot summary"),
         .init(id: .relaunch, tab: .general, title: "重新启动 Mac顺",
               keywords: "重启 restart relaunch"),
         .init(id: .launchAtLogin, tab: .general, title: "登录时自动启动",

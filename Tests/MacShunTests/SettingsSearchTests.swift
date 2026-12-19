@@ -65,4 +65,15 @@ struct SettingsSearchTests {
     @Test func idsAreUnique() {
         #expect(Set(SettingsItem.all.map(\.id)).count == SettingsItem.all.count)
     }
+
+    @Test func captureAndManagementItems() {
+        let captureShortcut = SettingsItem.all.first { $0.id == .captureShortcuts }
+        #expect(captureShortcut?.tab == .capture)
+        let captureTemplate = SettingsItem.all.first { $0.id == .captureFilenameTemplate }
+        #expect(captureTemplate?.tab == .capture)
+        #expect(finds("快捷键总览", .shortcutOverview))
+        #expect(finds("冲突", .shortcutConflicts))
+        #expect(finds("导出配置", .configTransfer))
+        #expect(finds("排错", .diagnosticsSummary))
+    }
 }

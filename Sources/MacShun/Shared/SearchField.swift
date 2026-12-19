@@ -42,11 +42,18 @@ struct SearchField: NSViewRepresentable {
     let onCancel: () -> Void
     /// Tab（false）、Shift+Tab（true）。nil 时照常处理
     var onTab: ((Bool) -> Void)? = nil
+    /// 可选左右键拦截（如画廊网格导航），返回 true 表示已消费，false 交给输入框正常移动光标。
+    var onHorizontalMove: ((Int) -> Bool)? = nil
+    /// 用户点击搜索框准备编辑文字时触发（用于退出画廊网格导航状态）。
+    var onFocusClick: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
+        let field = ClickAwareSearchTextField()
+        field.onMouseClick = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onFocusClick?()
+        }
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -64,25 +71,40 @@ struct SearchField: NSViewRepresentable {
         context.coordinator.parent = self
         context.coordinator.syncFromBinding(in: field)
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
+        let windowVisible = field.window?.isVisible == true
         if context.coordinator.lastFocusToken != focusToken {
+            guard windowVisible else { return }
             context.coordinator.lastFocusToken = focusToken
             let shouldSelectAll = context.coordinator.lastSelectAllToken != selectAllToken
             if shouldSelectAll { context.coordinator.lastSelectAllToken = selectAllToken }
-            DispatchQueue.main.async { [weak field] in
-                guard let field else { return }
+            let expectedGeneration = context.coordinator.editGeneration
+            DispatchQueue.main.async { [weak field, weak coordinator = context.coordinator] in
+                guard let field, let coordinator, let window = field.window, window.isVisible else { return }
                 if field.currentEditor() == nil {
-                    field.window?.makeFirstResponder(field)
+                    window.makeFirstResponder(field)
                 }
-                if shouldSelectAll, !field.stringValue.isEmpty {
-                    field.selectText(nil)
+                guard shouldSelectAll, coordinator.editGeneration == expectedGeneration, !field.stringValue.isEmpty else { return }
+                if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
+                field.selectText(nil)
+                if let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText() {
+                    editor.selectedRange = NSRange(location: 0, length: (editor.string as NSString).length)
                 }
             }
         } else if context.coordinator.lastSelectAllToken != selectAllToken {
+            guard windowVisible else { return }
             context.coordinator.lastSelectAllToken = selectAllToken
-            DispatchQueue.main.async { [weak field] in
-                guard let field, !field.stringValue.isEmpty else { return }
-                field.window?.makeFirstResponder(field)
+            let expectedGeneration = context.coordinator.editGeneration
+            DispatchQueue.main.async { [weak field, weak coordinator = context.coordinator] in
+                guard let field, let coordinator, let window = field.window, window.isVisible,
+                      coordinator.editGeneration == expectedGeneration, !field.stringValue.isEmpty else { return }
+                if field.currentEditor() == nil {
+                    window.makeFirstResponder(field)
+                }
+                if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
                 field.selectText(nil)
+                if let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText() {
+                    editor.selectedRange = NSRange(location: 0, length: (editor.string as NSString).length)
+                }
             }
         }
     }
@@ -91,6 +113,7 @@ struct SearchField: NSViewRepresentable {
         var parent: SearchField
         var lastFocusToken = -1
         var lastSelectAllToken = 0
+        var editGeneration = 0
         var lastSyncedText: String
         var isApplyingQuery = false
         private var driftCheckScheduled = false
@@ -114,6 +137,7 @@ struct SearchField: NSViewRepresentable {
         func controlTextDidChange(_ note: Notification) {
             guard !isApplyingQuery,
                   let field = note.object as? NSTextField, let query = field.committedSearchQuery else { return }
+            editGeneration += 1
             lastSyncedText = query
             guard query != parent.text else { return }
             parent.text = query
@@ -133,6 +157,10 @@ struct SearchField: NSViewRepresentable {
             switch selector {
             case #selector(NSResponder.moveUp(_:)): parent.onMove(-1); return true
             case #selector(NSResponder.moveDown(_:)): parent.onMove(1); return true
+            case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveBackward(_:)):
+                return parent.onHorizontalMove?(-1) ?? false
+            case #selector(NSResponder.moveRight(_:)), #selector(NSResponder.moveForward(_:)):
+                return parent.onHorizontalMove?(1) ?? false
             case #selector(NSResponder.insertNewline(_:)): parent.onSubmit(); return true
             // Alt+Enter（⌥↩）、Ctrl+Enter、⌥Tab 会往一行的搜索框里插入真的换行、Tab，不要
             case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), #selector(NSResponder.insertLineBreak(_:)),
@@ -150,5 +178,27 @@ struct SearchField: NSViewRepresentable {
             default: return false
             }
         }
+    }
+}
+
+private final class ClickAwareSearchTextField: NSTextField {
+    var onMouseClick: (() -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        if hit != nil, let event = NSApp.currentEvent, event.type == .leftMouseDown {
+            onMouseClick?()
+        }
+        return hit
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseClick?()
+        super.mouseDown(with: event)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        onMouseClick?()
+        return super.becomeFirstResponder()
     }
 }

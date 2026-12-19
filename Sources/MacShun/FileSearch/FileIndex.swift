@@ -811,14 +811,18 @@ final class FileIndex: ObservableObject {
     private var deferredChanges: [String: Bool] = [:]
     private var pendingLocalChanges: [String: Bool] = [:]
     private var pendingLocalFlushWork: DispatchWorkItem?
+    private var scheduledLocalDebounce: TimeInterval = 0
+    private var stormGuard = EventStormGuard()
     private var pendingDriveChanges = FileIndexChanges()
     private var driveIdentities: [String: DriveIdentity] = [:]
     private var dirtyDriveRoots: Set<String> = []
+    private var driveCacheGate = DriveCacheSaveGate()
     private var driveCacheFlushWork: DispatchWorkItem?
-    /// 外接盘增量变更后延迟落盘，避免频繁重写大卷缓存；未落盘前依赖上次快照的 eventID 重放。
-    private static let driveCacheFlushDebounce: TimeInterval = 60.0
-    /// 后台收起面板时合并本地目录事件，避免高频日志/构建写入反复触发目录重读与字典拷贝。
-    private static let backgroundLocalDebounce: TimeInterval = 3.0
+    private var driveCacheFlushDeadline: TimeInterval = 0
+    /// 非阻塞运行健康快照（在 queue 上更新，主线程/排错摘要随时读取，绝不阻塞主线程）。
+    private let healthMetrics = Locked<(health: RuntimeDiagnostics.FileIndexHealth, lastStormEventAt: TimeInterval?)>(
+        (RuntimeDiagnostics.FileIndexHealth(), nil)
+    )
     /// 搜索面板是否处于显示状态（主线程写，索引队列读）。
     private let isPanelActive = Locked(false)
     /// 睡眠、息屏或锁屏时暂存本地目录变化，醒来后统一合并刷新。
@@ -1083,6 +1087,9 @@ final class FileIndex: ObservableObject {
             guard self.activeGeneration == gen else { return }
             self.applyPendingLocalChanges()
             self.applyPendingDriveChanges()
+            if !self.dirtyDriveRoots.isEmpty && self.driveCacheFlushWork == nil {
+                self.scheduleDriveCacheFlush(delay: DriveCacheSaveGate.quietDebounce)
+            }
         }
     }
 
@@ -1123,13 +1130,18 @@ final class FileIndex: ObservableObject {
             self.deferredChanges = [:]
             self.pendingLocalFlushWork?.cancel()
             self.pendingLocalFlushWork = nil
+            self.scheduledLocalDebounce = 0
             self.pendingLocalChanges = [:]
+            self.stormGuard.reset()
             self.pendingDriveChanges = FileIndexChanges()
             self.driveIdentities = [:]
             self.dirtyDriveRoots = []
+            self.driveCacheGate.reset()
             self.driveCacheFlushWork?.cancel()
             self.driveCacheFlushWork = nil
+            self.driveCacheFlushDeadline = 0
             self.plannedRoots = []
+            self.syncHealthMetrics()
         }
         fileCount = 0
         isIndexing = false
@@ -1152,8 +1164,11 @@ final class FileIndex: ObservableObject {
         queue.sync {
             self.driveCacheFlushWork?.cancel()
             self.driveCacheFlushWork = nil
+            self.driveCacheFlushDeadline = 0
             let dirty = self.dirtyDriveRoots
             self.dirtyDriveRoots.removeAll()
+            self.driveCacheGate.reset()
+            self.syncHealthMetrics()
             for root in dirty {
                 guard let identity = self.driveIdentities[root] else { continue }
                 let subset = self.extractDriveFolders(under: root)
@@ -1249,7 +1264,9 @@ final class FileIndex: ObservableObject {
                 for root in removedRoots {
                     self.driveIdentities[root] = nil
                     self.dirtyDriveRoots.remove(root)
+                    self.driveCacheGate.remove(root: root)
                 }
+                self.syncHealthMetrics()
                 var removedAny = false
                 for (folder, _) in self.folders where removedRoots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
                     self.folders[folder] = nil
@@ -1316,9 +1333,12 @@ final class FileIndex: ObservableObject {
             self.deferredChanges = [:]
             self.pendingLocalFlushWork?.cancel()
             self.pendingLocalFlushWork = nil
+            self.scheduledLocalDebounce = 0
             self.pendingLocalChanges = [:]
+            self.stormGuard.reset()
             self.pendingDriveChanges = FileIndexChanges()
             self.contentIndex?.setSearchRoots(roots)
+            self.syncHealthMetrics()
             if !retired.isEmpty {
                 for (folder, _) in self.folders where !roots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
                     self.folders[folder] = nil
@@ -1572,8 +1592,10 @@ final class FileIndex: ObservableObject {
                     guard let identity = identities[root] else { continue }
                     let eventID = max(scanStartEventIDs[root] ?? 0, latestEvents[root] ?? 0)
                     let subset = self.extractDriveFolders(under: root)
+                    self.driveCacheGate.noteSaved(root: root, now: ProcessInfo.processInfo.systemUptime)
                     self.enqueueDriveCacheSave(root: root, identity: identity, eventID: eventID, folders: subset, generation: gen)
                 }
+                self.syncHealthMetrics()
             }
             let count = self.folders.fileCount
             Log.app.notice("文件索引：外接硬盘就绪（缓存 \(cachedRoots.count, privacy: .public) 块、扫描 \(toScan.count, privacy: .public) 块），共 \(count, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 1), privacy: .public) 秒")
@@ -1635,23 +1657,42 @@ final class FileIndex: ObservableObject {
         }
     }
 
-    /// 标记外接盘发生增量变更，防抖后在后台刷新磁盘缓存（仅在 queue 上调用）。
+    /// 标记外接盘发生增量变更，结合变更量与最小重写间隔门控在后台刷新磁盘缓存（仅在 queue 上调用）。
     private func markDriveDirty(for folder: String) {
         guard driveCache != nil else { return }
         guard let root = driveIdentities.keys.filter({ SearchVolume.contains(folder, under: $0) }).max(by: { $0.count < $1.count }) else {
             return
         }
         dirtyDriveRoots.insert(root)
-        guard driveCacheFlushWork == nil else { return }
+        driveCacheGate.recordDirty(root: root)
+        syncHealthMetrics()
+        scheduleDriveCacheFlush(delay: DriveCacheSaveGate.quietDebounce)
+    }
+
+    private func scheduleDriveCacheFlush(delay: TimeInterval) {
+        let clampedDelay = max(1.0, delay)
+        let now = ProcessInfo.processInfo.systemUptime
+        let targetDeadline = now + clampedDelay
+        if driveCacheFlushWork != nil && targetDeadline >= driveCacheFlushDeadline {
+            return
+        }
+        driveCacheFlushWork?.cancel()
+        driveCacheFlushDeadline = targetDeadline
         let gen = activeGeneration
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.activeGeneration == gen else { return }
             self.driveCacheFlushWork = nil
+            self.driveCacheFlushDeadline = 0
             guard !self.isBackgroundPaused.get() else { return }
-            let roots = self.dirtyDriveRoots
-            self.dirtyDriveRoots.removeAll()
-            guard !roots.isEmpty else { return }
-            let payloads: [(String, DriveIdentity, [String: FolderEntries])] = roots.compactMap { root in
+            let now = ProcessInfo.processInfo.systemUptime
+            let (readyRoots, nextRetryDelay) = self.driveCacheGate.evaluateFlush(now: now)
+            self.syncHealthMetrics()
+            if let retry = nextRetryDelay {
+                self.scheduleDriveCacheFlush(delay: retry)
+            }
+            guard !readyRoots.isEmpty else { return }
+            for root in readyRoots { self.dirtyDriveRoots.remove(root) }
+            let payloads: [(String, DriveIdentity, [String: FolderEntries])] = readyRoots.compactMap { root in
                 guard let identity = self.driveIdentities[root] else { return nil }
                 return (root, identity, self.extractDriveFolders(under: root))
             }
@@ -1666,7 +1707,7 @@ final class FileIndex: ObservableObject {
             }
         }
         driveCacheFlushWork = work
-        queue.asyncAfter(deadline: .now() + Self.driveCacheFlushDebounce, execute: work)
+        queue.asyncAfter(deadline: .now() + clampedDelay, execute: work)
     }
 
     /// MustScanSubDirs 已在索引队列上执行。单个遍历器分批更新，查询始终使用最近发布的快照。
@@ -1754,12 +1795,54 @@ final class FileIndex: ObservableObject {
         }
         let count = folders.fileCount + networkCount
         publishSearchSnapshot()
+        syncHealthMetrics()
         let gen = activeGeneration
         DispatchQueue.main.async {
             guard self.generation == gen else { return }
             self.fileCount = count
             then(count)
         }
+    }
+
+    private func syncHealthMetrics() {
+        let folderTotal = folders.partitions.reduce(0) { $0 + $1.count }
+        let storm = stormGuard.telemetry
+        let lastStormEventAt = stormGuard.lastEventAt
+        let pendingLocal = pendingLocalChanges.count
+        let flushed = driveCacheGate.flushedSaves
+        let deferred = driveCacheGate.deferredSaves
+        let dirtyDrives = driveCacheGate.dirtyRootCount
+        healthMetrics.update { state in
+            state.health.folderCount = folderTotal
+            state.health.stormLevel = storm.level
+            state.health.stormEpisodes = storm.stormEpisodes
+            state.health.collapsedBatches = storm.collapsedBatches
+            state.health.peakPendingChanges = storm.peakPendingCount
+            state.health.pendingLocalCount = pendingLocal
+            state.health.driveCacheFlushedSaves = flushed
+            state.health.driveCacheDeferredSaves = deferred
+            state.health.pendingDriveDirtyCount = dirtyDrives
+            state.lastStormEventAt = lastStormEventAt
+        }
+    }
+
+    /// 脱敏运行状态快照（非阻塞，供设置页排错摘要使用）。
+    @MainActor
+    func healthSnapshot() -> RuntimeDiagnostics.FileIndexHealth {
+        let cached = healthMetrics.get()
+        var snapshot = cached.health
+        if snapshot.stormLevel > 0, snapshot.pendingLocalCount == 0,
+           let lastAt = cached.lastStormEventAt,
+           ProcessInfo.processInfo.systemUptime - lastAt >= EventStormGuard.calmResetDuration {
+            snapshot.stormLevel = 0
+        }
+        snapshot.fileCount = fileCount
+        snapshot.externalDriveCount = currentDrives.count
+        snapshot.networkLocationCount = indexedLocations.filter { $0.share != nil }.count
+        snapshot.isIndexing = isIndexing
+        snapshot.isScanningDrives = isScanningDrives
+        snapshot.deniedFolderCount = deniedFolders.count
+        return snapshot
     }
 
     /// 空访达窗口有时只有标题。保留所有同名目录；有歧义时不指定排序优先位置。
@@ -2165,35 +2248,63 @@ final class FileIndex: ObservableObject {
 
     private func enqueueLocalChanges(_ directories: [String: Bool]) {
         guard !directories.isEmpty else { return }
+        var recursiveCount = 0
         for (folder, recursive) in directories {
+            if recursive { recursiveCount += 1 }
             pendingLocalChanges[folder] = (pendingLocalChanges[folder] ?? false) || recursive
         }
+        if pendingLocalChanges.count > EventStormGuard.defaultCollapseThreshold {
+            let (collapsed, didCollapse) = EventStormGuard.collapsePending(pendingLocalChanges)
+            if didCollapse {
+                pendingLocalChanges = collapsed
+                stormGuard.noteCollapsedBatch()
+            }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let previousLevel = stormGuard.level
+        let debounce = stormGuard.record(
+            directoryCount: directories.count,
+            recursiveCount: recursiveCount,
+            pendingTotal: pendingLocalChanges.count,
+            now: now
+        )
+        if stormGuard.level > previousLevel {
+            Log.app.notice("文件索引：检测到目录事件风暴，后台合并防抖升至 \(debounce, format: .fixed(precision: 0), privacy: .public) 秒（档位 \(self.stormGuard.level, privacy: .public)）")
+        }
+        syncHealthMetrics()
         if isBackgroundPaused.get() {
             pendingLocalFlushWork?.cancel()
             pendingLocalFlushWork = nil
+            scheduledLocalDebounce = 0
             return
         }
         if isPanelActive.get() {
             applyPendingLocalChanges()
             return
         }
-        guard pendingLocalFlushWork == nil else { return }
+        if pendingLocalFlushWork != nil && debounce <= scheduledLocalDebounce { return }
+        pendingLocalFlushWork?.cancel()
+        scheduledLocalDebounce = debounce
         let gen = activeGeneration
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.activeGeneration == gen else { return }
             self.pendingLocalFlushWork = nil
+            self.scheduledLocalDebounce = 0
             guard !self.isBackgroundPaused.get() else { return }
             self.applyPendingLocalChanges()
         }
         pendingLocalFlushWork = work
-        queue.asyncAfter(deadline: .now() + Self.backgroundLocalDebounce, execute: work)
+        queue.asyncAfter(deadline: .now() + debounce, execute: work)
     }
 
     private func applyPendingLocalChanges() {
         pendingLocalFlushWork?.cancel()
         pendingLocalFlushWork = nil
+        scheduledLocalDebounce = 0
         let changes = pendingLocalChanges
         pendingLocalChanges = [:]
+        stormGuard.noteFlush(now: ProcessInfo.processInfo.systemUptime)
+        syncHealthMetrics()
         if !changes.isEmpty { apply(changes) }
     }
 

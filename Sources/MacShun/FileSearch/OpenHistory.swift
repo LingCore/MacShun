@@ -53,6 +53,39 @@ final class OpenHistory {
         entries[path] != nil
     }
 
+    func rename(from oldPath: String, to newPath: String) {
+        var changed = false
+        if let entry = entries.removeValue(forKey: oldPath) {
+            entries[newPath] = entry
+            changed = true
+        }
+        let prefix = oldPath == "/" ? "/" : oldPath + "/"
+        var movedChildren: [(String, Entry)] = []
+        for (path, entry) in entries where path.hasPrefix(prefix) {
+            let suffix = path.dropFirst(oldPath.count)
+            movedChildren.append((newPath + suffix, entry))
+            entries.removeValue(forKey: path)
+            changed = true
+        }
+        for (path, entry) in movedChildren {
+            entries[path] = entry
+        }
+        var dialogsChanged = false
+        recentDialogFolders = recentDialogFolders.map { path in
+            if path == oldPath {
+                dialogsChanged = true
+                return newPath
+            }
+            if path.hasPrefix(prefix) {
+                dialogsChanged = true
+                return newPath + String(path.dropFirst(oldPath.count))
+            }
+            return path
+        }
+        if changed { save() }
+        if dialogsChanged { defaults?.set(recentDialogFolders, forKey: dialogFoldersKey) }
+    }
+
     /// 给搜索结果加的分：打开的次数（最多算 6 次），一周内打开过再加一点。
     /// 最多加 24 分，同一匹配等级里优先常用项；全名精确命中的优先级由文件名搜索单独保证。
     func boosts(now: Date = Date()) -> [String: Double] {

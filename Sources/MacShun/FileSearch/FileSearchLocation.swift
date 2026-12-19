@@ -13,6 +13,12 @@ struct FileSearchLocation: Codable, Equatable, Identifiable {
     let path: String
     let share: Share?
 
+    init(id: UUID, path: String, share: Share?) {
+        self.id = id
+        self.path = path
+        self.share = share
+    }
+
     init?(path: String, mounts: [SearchVolume] = SearchVolume.mounted()) {
         let path = URL(fileURLWithPath: path).standardizedFileURL.path
         guard path != "/", path != "/Volumes" else { return nil }

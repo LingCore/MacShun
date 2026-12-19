@@ -128,17 +128,32 @@ final class ContentIndex: ObservableObject {
     /// 同一已收录文件短时间内被连续反复改写（>= 3 次/60s）时进入 5 分钟冷却，避免日志/状态文件引发写放大循环。
     private var fileChurn: [String: (count: Int, windowStart: TimeInterval, cooldownUntil: TimeInterval)] = [:]
     private var consecutiveWriteFailures = 0
+    private var totalWriteFailures = 0
+    private var churnCooldownedCount = 0
+    private var reclaimCount = 0
+    private var thermalPauseCount = 0
+    private var wasThermalDeferred = false
+    private var slowReadCount = 0
+    private var maxReadDurationMs = 0
+    private var slowExtensions: [String: Int] = [:]
     private var backoffWork: DispatchWorkItem?
+    private var resumeWork: DispatchWorkItem?
     private static let reclaimMutationThreshold = 64
     private static let reclaimInterval: TimeInterval = 1800
     private static let churnWindow: TimeInterval = 60
     private static let churnThreshold = 3
     private static let churnCooldown: TimeInterval = 300
+    private static let slowReadThresholdMs = 3000
 
     /// 程序正在退出：不再开始读新的一批
     private let quitting = Locked(false)
     /// 搜索面板打开时暂停后台正文提取，避免与实时查询争抢 CPU/I/O。
     private let panelVisible = Locked(false)
+    /// 省电模式与系统热状态（非阻塞跨线程只读）。
+    private let isLowPowerMode = Locked(ProcessInfo.processInfo.isLowPowerModeEnabled)
+    private let thermalState = Locked(ProcessInfo.processInfo.thermalState)
+    private let healthMetrics = Locked(RuntimeDiagnostics.ContentIndexHealth())
+    private var systemObservers: [NSObjectProtocol] = []
     /// 启停代次：stop(deleteData:) 立即递增，阻止正在运行的 workBatch 在 terminateAllHelpers 之后拉起新一轮子进程。
     private let session = Locked(0)
     private let markerLock = Locked(())
@@ -153,6 +168,36 @@ final class ContentIndex: ObservableObject {
 
     init(directory: URL) {
         self.directory = directory
+        installPowerAndThermalObservers()
+    }
+
+    deinit {
+        systemObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    private func installPowerAndThermalObservers() {
+        let nc = NotificationCenter.default
+        systemObservers.append(nc.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.isLowPowerMode.set(ProcessInfo.processInfo.isLowPowerModeEnabled)
+            self.workQueue.async { self.syncHealthMetrics() }
+        })
+        systemObservers.append(nc.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let state = ProcessInfo.processInfo.thermalState
+            self.thermalState.set(state)
+            self.workQueue.async {
+                self.syncHealthMetrics()
+                if state != .serious && state != .critical {
+                    self.wasThermalDeferred = false
+                    self.scheduleWork()
+                }
+            }
+        })
     }
 
     // MARK: - 开始、停止
@@ -194,8 +239,12 @@ final class ContentIndex: ObservableObject {
             self.mutationsSinceReclaim = 0
             self.fileChurn.removeAll()
             self.consecutiveWriteFailures = 0
+            self.wasThermalDeferred = false
             self.backoffWork?.cancel()
             self.backoffWork = nil
+            self.resumeWork?.cancel()
+            self.resumeWork = nil
+            self.syncHealthMetrics()
             // 关闭搜索连接与删除索引目录放在同一 searchQueue.sync 内，防止并发搜索在删目录前重新打开旧 inode。
             self.searchQueue.sync {
                 self.reader = nil
@@ -226,15 +275,31 @@ final class ContentIndex: ObservableObject {
         if changed { DispatchQueue.main.async { self.resultsDidChange.send() } }
     }
 
-    /// 搜索框打开期间暂停后台正文读取，收起后立即恢复排队任务。
+    /// 搜索框打开期间暂停后台正文读取，收起后按队列体量决定立即恢复或留 2 秒静默缓冲避免频繁抖动。
     func setPanelVisible(_ visible: Bool) {
         let changed = panelVisible.update { old in
             guard old != visible else { return false }
             old = visible
             return true
         }
-        if changed && !visible {
-            workQueue.async { self.scheduleWork() }
+        guard changed else { return }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            self.resumeWork?.cancel()
+            self.resumeWork = nil
+            guard !visible else { return }
+            if self.todo.count > 16 {
+                let expected = self.session.get()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.session.get() == expected else { return }
+                    self.resumeWork = nil
+                    self.scheduleWork()
+                }
+                self.resumeWork = work
+                self.workQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
+            } else {
+                self.scheduleWork()
+            }
         }
     }
 
@@ -438,8 +503,10 @@ final class ContentIndex: ObservableObject {
             || (mutationsSinceReclaim > 0 && now - lastReclaimAt >= Self.reclaimInterval) else { return }
         mutationsSinceReclaim = 0
         lastReclaimAt = now
+        reclaimCount += 1
         database.execute("PRAGMA incremental_vacuum(200);")
         database.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        syncHealthMetrics()
     }
 
     // MARK: - 跟着文件变化更新
@@ -529,6 +596,8 @@ final class ContentIndex: ObservableObject {
                             let nextCount = record.count + 1
                             if nextCount >= Self.churnThreshold {
                                 fileChurn[path] = (nextCount, record.windowStart, now + Self.churnCooldown)
+                                churnCooldownedCount += 1
+                                syncHealthMetrics()
                                 Log.app.notice("内容索引：高频变动文件暂缓 5 分钟重读")
                                 continue
                             }
@@ -648,8 +717,24 @@ final class ContentIndex: ObservableObject {
     /// 大批量后台正文读取期间，打开搜索框时先暂停以免与检索争用 I/O；少量增量编辑仍即时入库。
     private var shouldDeferForVisiblePanel: Bool { panelVisible.get() && todo.count > 16 }
 
+    /// 系统处于高热（serious / critical）状态时暂停批量正文抽取，待温度回落自动恢复。
+    private var shouldDeferForThermal: Bool {
+        let state = thermalState.get()
+        return (state == .serious || state == .critical) && todo.count > 4
+    }
+
     private func scheduleWork() {
-        guard !working, !todo.isEmpty, !shouldDeferForVisiblePanel, backoffWork == nil else { return }
+        guard !working, !todo.isEmpty, !shouldDeferForVisiblePanel, backoffWork == nil, resumeWork == nil else { return }
+        if shouldDeferForThermal {
+            if !wasThermalDeferred {
+                wasThermalDeferred = true
+                thermalPauseCount += 1
+                Log.app.notice("内容索引：系统温度偏高，暂缓后台批量正文读取")
+            }
+            syncHealthMetrics()
+            return
+        }
+        wasThermalDeferred = false
         working = true
         let expectedSession = session.get()
         workQueue.async { self.workBatch(expectedSession: expectedSession) }
@@ -657,6 +742,8 @@ final class ContentIndex: ObservableObject {
 
     private func scheduleBackoffRetry(expectedSession: Int) {
         consecutiveWriteFailures = min(consecutiveWriteFailures + 1, 6)
+        totalWriteFailures += 1
+        syncHealthMetrics()
         let delays: [TimeInterval] = [2, 8, 30, 120, 300, 300]
         let delay = delays[min(consecutiveWriteFailures - 1, delays.count - 1)]
         backoffWork?.cancel()
@@ -670,16 +757,24 @@ final class ContentIndex: ObservableObject {
     }
 
     /// 读一批文件：先读快的（文本，再 Word、PowerPoint、Excel，最后 PDF）。一批里的文件几个核同时读，
-    /// 读完在一个事务里写进数据库；读满半秒就让出队列，让排在后面的文件变化先处理，搜索也能尽早搜到。
+    /// 读完在一个事务里写进数据库；读满半秒（省电模式下 0.2 秒）就让出队列，让排在后面的文件变化先处理。
     private func workBatch(expectedSession: Int) {
         working = false
         guard database != nil, session.get() == expectedSession else { return }
-        guard !shouldDeferForVisiblePanel else { return }
+        guard !shouldDeferForVisiblePanel, !shouldDeferForThermal else {
+            if shouldDeferForThermal && !wasThermalDeferred {
+                wasThermalDeferred = true
+                thermalPauseCount += 1
+            }
+            syncHealthMetrics()
+            return
+        }
         guard !todo.isEmpty else { publish(force: true); return }
         let begin = Date()
+        let sliceLimit: TimeInterval = isLowPowerMode.get() ? 0.2 : 0.5
         var writeFailed = false
-        while Date().timeIntervalSince(begin) < 0.5 {
-            guard !quitting.get(), !shouldDeferForVisiblePanel, session.get() == expectedSession else { break }
+        while Date().timeIntervalSince(begin) < sliceLimit {
+            guard !quitting.get(), !shouldDeferForVisiblePanel, !shouldDeferForThermal, session.get() == expectedSession else { break }
             let tasks = nextTasks()
             guard !tasks.isEmpty else { break }
             tasks.forEach { todo[$0.path] = nil }
@@ -696,13 +791,21 @@ final class ContentIndex: ObservableObject {
                 return true
             }
             guard canProceed else { break }
-            let results = Self.read(tasks)
+            let outcomes = Self.read(tasks)
+            for (task, outcome) in zip(tasks, outcomes) where outcome.elapsedMs >= Self.slowReadThresholdMs {
+                slowReadCount += 1
+                maxReadDurationMs = max(maxReadDurationMs, outcome.elapsedMs)
+                let ext = RuntimeDiagnostics.sanitizedExtension(forPath: task.path)
+                if slowExtensions[ext] != nil || slowExtensions.count < 16 {
+                    slowExtensions[ext, default: 0] += 1
+                }
+            }
             guard !quitting.get(), session.get() == expectedSession else {
                 break
             }
             let ok = transaction {
-                for (task, result) in zip(tasks, results) {
-                    switch result {
+                for (task, outcome) in zip(tasks, outcomes) {
+                    switch outcome.result {
                     case .missing:
                         if let doc = try document(at: task.path) { try remove(id: doc.id, hasText: doc.hasText) }
                     case .skipped: break
@@ -726,7 +829,14 @@ final class ContentIndex: ObservableObject {
         }
         try? FileManager.default.removeItem(at: readingMarker)
         guard !quitting.get(), session.get() == expectedSession else { return }
-        if shouldDeferForVisiblePanel && !writeFailed { return }
+        if (shouldDeferForVisiblePanel || shouldDeferForThermal) && !writeFailed {
+            if shouldDeferForThermal && !wasThermalDeferred {
+                wasThermalDeferred = true
+                thermalPauseCount += 1
+            }
+            syncHealthMetrics()
+            return
+        }
         if writeFailed {
             publish(force: false)
             scheduleBackoffRetry(expectedSession: expectedSession)
@@ -750,14 +860,16 @@ final class ContentIndex: ObservableObject {
     }
 
     /// 下一批：文本一次取 16 个；Office 文档解压 XML 内存较大，限制 4 并发；
-    /// PDF 在子进程里读，一次取 4 个；图片文字最慢，一次 2 张。
+    /// PDF 在子进程里读，一次取 4 个；图片文字最慢，一次 2 张。省电模式下并发减半。
     private func nextTasks() -> [Task] {
+        let lowPower = isLowPowerMode.get()
         for rank in buckets.indices {
-            let limit = switch ContentExtractor.Kind(rawValue: rank) {
+            let baseLimit = switch ContentExtractor.Kind(rawValue: rank) {
             case .docx, .pptx, .xlsx, .pdf: 4
             case .image: 2
             default: 16
             }
+            let limit = lowPower ? max(1, baseLimit / 2) : baseLimit
             var tasks: [Task] = []
             var seen = Set<String>()
             var later: [String] = []
@@ -790,11 +902,17 @@ final class ContentIndex: ObservableObject {
         case read(FileInfo, Data?, String?)
     }
 
+    private struct ReadOutcome {
+        let result: ReadResult
+        let elapsedMs: Int
+    }
+
     /// 几个核同时读一批文件（哪个线程都可以）。解析、压缩、分词都在这里做，写数据库的线程只管写。
-    private static func read(_ tasks: [Task]) -> [ReadResult] {
-        var results = [ReadResult](repeating: .skipped, count: tasks.count)
+    private static func read(_ tasks: [Task]) -> [ReadOutcome] {
+        var results = [ReadOutcome](repeating: ReadOutcome(result: .skipped, elapsedMs: 0), count: tasks.count)
         let lock = NSLock()
         DispatchQueue.concurrentPerform(iterations: tasks.count) { index in
+            let started = ProcessInfo.processInfo.systemUptime
             // 每个文件读完就释放临时对象，不然 Data、XML 解析器会堆在一起
             let result: ReadResult = autoreleasepool {
                 let task = tasks[index]
@@ -809,8 +927,9 @@ final class ContentIndex: ObservableObject {
                 let compressed = try? (Data(text.utf8) as NSData).compressed(using: .zlib) as Data
                 return .read(info, compressed, compressed == nil ? nil : ftsText(text))
             }
+            let elapsedMs = max(0, Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
             lock.lock()
-            results[index] = result
+            results[index] = ReadOutcome(result: result, elapsedMs: elapsedMs)
             lock.unlock()
         }
         return results
@@ -943,12 +1062,54 @@ final class ContentIndex: ObservableObject {
             let attributes = try? FileManager.default.attributesOfItem(atPath: databasePath + suffix)
             return total + ((attributes?[.size] as? NSNumber)?.int64Value ?? 0)
         }
+        syncHealthMetrics(diskSizeBytes: size)
         DispatchQueue.main.async {
             if self.documentCount != documents { self.documentCount = documents }
             if self.pendingCount != pending { self.pendingCount = pending }
             if self.diskSize != size { self.diskSize = size }
             if notifySearch { self.resultsDidChange.send() }
         }
+    }
+
+    private func syncHealthMetrics(diskSizeBytes: Int64? = nil) {
+        let docs = textCount
+        let pending = todo.count
+        let churn = churnCooldownedCount
+        let consecutive = consecutiveWriteFailures
+        let totalFail = totalWriteFailures
+        let reclaims = reclaimCount
+        let thermalDeferred = shouldDeferForThermal
+        let thermalPauses = thermalPauseCount
+        let lowPower = isLowPowerMode.get()
+        let slowCount = slowReadCount
+        let maxSlow = maxReadDurationMs
+        let slowExt = slowExtensions
+        healthMetrics.update { h in
+            h.documentCount = docs
+            h.pendingCount = pending
+            if let diskSizeBytes { h.diskSizeBytes = diskSizeBytes }
+            h.churnCooldownedCount = churn
+            h.consecutiveWriteFailures = consecutive
+            h.totalWriteFailures = totalFail
+            h.reclaimCount = reclaims
+            h.thermalDeferred = thermalDeferred
+            h.thermalPauseCount = thermalPauses
+            h.lowPowerThrottled = lowPower
+            h.slowReadCount = slowCount
+            h.maxReadDurationMs = maxSlow
+            h.slowExtensions = slowExt
+        }
+    }
+
+    /// 脱敏运行状态快照（非阻塞，供设置页排错摘要使用）。
+    @MainActor
+    func healthSnapshot() -> RuntimeDiagnostics.ContentIndexHealth {
+        var snapshot = healthMetrics.get()
+        snapshot.documentCount = documentCount
+        snapshot.pendingCount = pendingCount
+        snapshot.diskSizeBytes = diskSize
+        snapshot.lowPowerThrottled = isLowPowerMode.get()
+        return snapshot
     }
 
     private struct FileInfo {
@@ -1020,13 +1181,81 @@ final class ContentIndex: ObservableObject {
         }
     }
 
-    /// 测试用：等到排队的文件都读完（若因写盘失败进入退避等待，则视为当前批次已空闲）
+    /// 测试用：等到排队的文件都读完（若因写盘失败/高热退避或延迟恢复，则视为当前批次已空闲）
     func waitUntilIdle() {
-        while workQueue.sync(execute: { working || (!todo.isEmpty && backoffWork == nil) }) { usleep(5_000) }
+        while workQueue.sync(execute: { working || (!todo.isEmpty && backoffWork == nil && resumeWork == nil && !shouldDeferForThermal) }) { usleep(5_000) }
     }
 
     /// 测试用：收录了内容的文件数（不经过主线程）
     var documentCountNow: Int { workQueue.sync { textCount } }
+
+    /// 展开面板多处命中预览：在搜索队列上按路径解压已收录正文并抽取所有命中行与上下文。
+    func documentMatches(
+        forPath path: String,
+        terms: [String],
+        contextRadius: Int = 1,
+        maxMatches: Int = ContentMatchExtractor.defaultMaxMatches,
+        cancelled: Locked<Bool> = Locked(false),
+        completion: @escaping (ContentDocumentMatches?) -> Void
+    ) {
+        guard !terms.isEmpty else {
+            DispatchQueue.main.async { if !cancelled.get() { completion(nil) } }
+            return
+        }
+        searchQueue.async {
+            guard !cancelled.get() else { return }
+            let result = self.runDocumentMatches(forPath: path, terms: terms, contextRadius: contextRadius, maxMatches: maxMatches, cancelled: cancelled)
+            DispatchQueue.main.async { if !cancelled.get() { completion(result) } }
+        }
+    }
+
+    /// 测试用：同步提取单文档多处命中。
+    func documentMatchesNow(
+        forPath path: String,
+        terms: [String],
+        contextRadius: Int = 1,
+        maxMatches: Int = ContentMatchExtractor.defaultMaxMatches
+    ) -> ContentDocumentMatches? {
+        searchQueue.sync {
+            runDocumentMatches(forPath: path, terms: terms, contextRadius: contextRadius, maxMatches: maxMatches, cancelled: Locked(false))
+        }
+    }
+
+    private func runDocumentMatches(
+        forPath path: String,
+        terms: [String],
+        contextRadius: Int,
+        maxMatches: Int,
+        cancelled: Locked<Bool>
+    ) -> ContentDocumentMatches? {
+        guard !cancelled.get() else { return nil }
+        if reader == nil {
+            guard FileManager.default.fileExists(atPath: databasePath) else { return nil }
+            reader = SQLiteDatabase(path: databasePath, create: false)
+        }
+        guard let reader, let stmt = reader.prepare("SELECT text FROM docs WHERE path = ? LIMIT 1") else {
+            self.reader = nil
+            return nil
+        }
+        let candidates = [path, path.precomposedStringWithCanonicalMapping, path.decomposedStringWithCanonicalMapping]
+        var text: String?
+        for candidate in candidates {
+            stmt.reset()
+            stmt.bind(1, candidate)
+            if stmt.step(), let decoded = Self.decompress(stmt.data(0)) {
+                text = decoded
+                break
+            }
+        }
+        guard !cancelled.get(), let text else { return nil }
+        return ContentMatchExtractor.extract(
+            path: path,
+            text: text,
+            terms: terms,
+            contextRadius: contextRadius,
+            maxMatches: maxMatches
+        )
+    }
 
     private func runSearch(_ match: String, query: FileMatcher.Query, roots: [Scope], within folder: String?,
                            limit: Int, options: FileSearchOptions, cancelled: Locked<Bool>) -> [Hit] {
@@ -1223,7 +1452,7 @@ final class ContentIndex: ObservableObject {
     }
 
     /// FTS5 中文短语允许中间夹硬换行或空格；直接 range(of:) 未命中时回退按去空白字序列查找。
-    private static func findAcrossWhitespace(_ term: String, in text: String) -> String.Index? {
+    static func findAcrossWhitespace(_ term: String, in text: String) -> String.Index? {
         let chars = term.filter { !$0.isWhitespace }
         guard chars.count >= 2, chars.unicodeScalars.contains(where: isCJK), let first = chars.first else { return nil }
         let tail = Array(chars.dropFirst())

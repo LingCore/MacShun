@@ -256,6 +256,8 @@ struct ClipboardPreview: View {
                             Label(state.animationPaused ? L("播放动图") : L("暂停动图"),
                                   systemImage: state.animationPaused ? "play.fill" : "pause.fill")
                                 .font(.caption)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 22)
                         }
                         .buttonStyle(.chip())
                     }
@@ -276,10 +278,14 @@ struct ClipboardPreview: View {
                         }
                         .buttonStyle(.plain)
                         Spacer(minLength: 0)
-                        Button(L("复制文字")) {
+                        Button {
                             model.copyImageText(item)
+                        } label: {
+                            Text(L("复制文字"))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 22)
                         }
-                        .font(.caption)
                         .buttonStyle(.chip())
                     }
                     if !state.ocrCollapsed {
@@ -305,10 +311,14 @@ struct ClipboardPreview: View {
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
                     if state.fileSnippet != nil {
-                        Button(L("复制全部内容")) {
+                        Button {
                             copyFullFileText()
+                        } label: {
+                            Text(L("复制全部内容"))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 22)
                         }
-                        .font(.caption)
                         .buttonStyle(.chip())
                         .help(L("读取并复制该文本文件的全部内容"))
                     }
@@ -383,9 +393,13 @@ struct ClipboardPreview: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     if let copyFullAction {
-                        Button(L("复制全部内容"), action: copyFullAction)
-                            .font(.caption)
-                            .buttonStyle(.chip())
+                        Button(action: copyFullAction) {
+                            Text(L("复制全部内容"))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 22)
+                        }
+                        .buttonStyle(.chip())
                     }
                 }
             }
@@ -419,33 +433,44 @@ struct ClipboardPreview: View {
             }
             .controlSize(.regular)
         } else {
-            HStack(spacing: 8) {
-                Button { model.onCopy(item) } label: {
-                    Label(item.isPendingRemoteFiles ? L("接收并复制") : L("复制"), systemImage: "doc.on.doc")
-                }
-                if item.kind == .files && (item.isPendingRemoteFiles || item.sourceDeviceID != nil) {
-                    Button { model.onSaveToDownloads(item) } label: {
-                        Label(L("存到下载"), systemImage: "arrow.down.circle")
-                    }
-                } else if item.isWebLink {
-                    Button { model.onOpenExternal(item) } label: {
-                        Label(L("打开链接"), systemImage: "safari")
-                    }
-                }
-                Spacer(minLength: 0)
-                Button { model.pastePreview(item) } label: {
-                    Label(
-                        model.hasPreviewSelection ? L("粘贴选中文字")
-                            : item.isPendingRemoteFiles ? L("接收并粘贴")
-                            : (model.pastePlainByDefault && item.kind == .text) ? L("纯文本粘贴")
-                            : L("粘贴"),
-                        systemImage: "return"
-                    )
-                }
-                .buttonStyle(.borderedProminent)
+            ViewThatFits(in: .horizontal) {
+                previewActionRow(compact: false)
+                previewActionRow(compact: true)
             }
-            .controlSize(.regular)
         }
+    }
+
+    private func previewActionRow(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 8) {
+            Button { model.onCopy(item) } label: {
+                Label(item.isPendingRemoteFiles ? L("接收并复制") : L("复制"), systemImage: "doc.on.doc")
+                    .lineLimit(1)
+            }
+            if item.kind == .files && (item.isPendingRemoteFiles || item.sourceDeviceID != nil) {
+                Button { model.onSaveToDownloads(item) } label: {
+                    Label(L("存到下载"), systemImage: "arrow.down.circle")
+                        .lineLimit(1)
+                }
+            } else if item.isWebLink {
+                Button { model.onOpenExternal(item) } label: {
+                    Label(L("打开链接"), systemImage: "safari")
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Button { model.pastePreview(item) } label: {
+                Label(
+                    model.hasPreviewSelection ? L("粘贴选中文字")
+                        : item.isPendingRemoteFiles ? L("接收并粘贴")
+                        : (model.pastePlainByDefault && item.kind == .text) ? L("纯文本粘贴")
+                        : L("粘贴"),
+                    systemImage: "return"
+                )
+                .lineLimit(1)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .controlSize(compact ? .small : .regular)
     }
 
     private final class PreviewState: ObservableObject {

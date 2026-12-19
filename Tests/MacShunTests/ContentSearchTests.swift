@@ -459,19 +459,21 @@ struct FileSearchScopeTests {
         return FileSearchModel(index: FileIndex.shared, contentIndex: index)
     }
 
-    @Test func defaultsToNamesAndFeaturesAndCyclesAvailableScopes() {
+    @Test func defaultsToAllWhenContentEnabledAndCyclesAvailableScopes() {
         let model = makeModel()
         model.searchesContent = true
         model.prepareForShow()
-        #expect(model.scope == .files)
-        for expected: FileSearchScope in [.contents, .system, .all, .files] {
+        #expect(model.scope == .all)
+        for expected: FileSearchScope in [.files, .contents, .system, .all] {
             model.cycleScope(reverse: false)
             #expect(model.scope == expected)
         }
         model.cycleScope(reverse: true)
+        #expect(model.scope == .system)
+        model.prepareForShow(preserveQuery: true)
+        #expect(model.scope == .system)
+        model.prepareForShow(preserveQuery: false)
         #expect(model.scope == .all)
-        model.prepareForShow()
-        #expect(model.scope == .files)
     }
 
     @Test func contentOffStillOffersFilesAndSystem() {

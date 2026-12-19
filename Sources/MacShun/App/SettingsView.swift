@@ -5,14 +5,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
-    case keyboard, mouse, clipboard, fileSearch, window, display, performance, general
+    case keyboard, mouse, clipboard, fileSearch, capture, window, display, performance, general
     /// 作者的其他作品，见 Gleaning
     case gleaning
 
     var id: Self { self }
 
     /// 侧栏上半部分的设置项，“拾穗”单独放在下面。
-    static let settings: [SettingsTab] = [.keyboard, .mouse, .clipboard, .fileSearch, .window, .display, .performance, .general]
+    static let settings: [SettingsTab] = [.keyboard, .mouse, .clipboard, .fileSearch, .capture, .window, .display, .performance, .general]
 
     /// 侧边栏里的名字
     var title: String {
@@ -21,6 +21,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .mouse: L("鼠标")
         case .clipboard: L("剪贴板")
         case .fileSearch: L("文件搜索")
+        case .capture: L("截图")
         case .window: L("分屏")
         case .display: L("显示器")
         case .performance: L("性能监控")
@@ -36,6 +37,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .mouse: L("鼠标像 Windows")
         case .clipboard: L("剪贴板历史")
         case .fileSearch: L("文件搜索")
+        case .capture: L("截图与取字")
         case .window: L("分屏像 Windows")
         case .display: L("显示器缩放和刷新率")
         case .performance: L("性能监控")
@@ -50,6 +52,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .mouse: "computermouse.fill"
         case .clipboard: "doc.on.clipboard.fill"
         case .fileSearch: "doc.text.magnifyingglass"
+        case .capture: "viewfinder"
         case .window: "rectangle.split.2x1.fill"
         case .display: "display"
         case .performance: "gauge.with.dots.needle.50percent"
@@ -64,6 +67,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
         case .mouse: .indigo
         case .clipboard: .orange
         case .fileSearch: .green
+        case .capture: .pink
         case .window: .purple
         case .display: .teal
         case .performance: .cyan
@@ -320,15 +324,22 @@ struct SettingsView: View {
             }
             .padding(.bottom, 8)
             if selection.query.trimmingCharacters(in: .whitespaces).isEmpty {
-                ForEach(SettingsTab.settings) { sidebarButton($0) }
-                Spacer().frame(height: 16)
-                sidebarButton(.gleaning)
-            } else {
-                SettingsSearchResults(selection: selection, results: searchResults, warm: warm, palette: palette) {
-                    selection.open($0)
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(SettingsTab.settings) { sidebarButton($0) }
+                        Spacer().frame(height: 14)
+                        sidebarButton(.gleaning)
+                    }
                 }
+                .scrollIndicators(.never)
+            } else {
+                ScrollView(.vertical) {
+                    SettingsSearchResults(selection: selection, results: searchResults, warm: warm, palette: palette) {
+                        selection.open($0)
+                    }
+                }
+                .scrollIndicators(.never)
             }
-            Spacer(minLength: 0)
             SidebarVersion(updater: Updater.shared, ink: warm ? palette.inkSoft : .secondary) {
                 selection.reveal(.version, in: .general)
             }
@@ -369,19 +380,33 @@ struct SettingsView: View {
     private var page: some View {
         switch selection.tab {
         case .keyboard:
-            KeyboardSettings(config: $configStore.config.keyboard, capture: $configStore.config.capture, state: state)
+            KeyboardSettings(
+                config: $configStore.config.keyboard,
+                allConfig: configStore.config,
+                state: state
+            )
         case .mouse:
             MouseSettings(
                 config: $configStore.config.mouse, state: state, mice: state.mice,
                 systemSpeed: state.systemPointerSpeed, systemCursorScale: $state.systemCursorScale
             )
         case .clipboard:
-            ClipboardSettings(config: $configStore.config.clipboard, keyboardShortcuts: configStore.config.keyboard.enabled,
-                              store: clipboard.store, sync: clipboard.sync, state: state,
-                              onCopyInviteCode: { clipboard.copySensitiveTextLocally($0) },
-                              onRestoreBackup: { try await clipboard.restoreBackup(from: $0) })
+            ClipboardSettings(
+                config: $configStore.config.clipboard,
+                allConfig: configStore.config,
+                keyboardShortcuts: configStore.config.keyboard.enabled,
+                store: clipboard.store, sync: clipboard.sync, state: state,
+                onCopyInviteCode: { clipboard.copySensitiveTextLocally($0) },
+                onRestoreBackup: { try await clipboard.restoreBackup(from: $0) }
+            )
         case .fileSearch:
             FileSearchSettings(config: $configStore.config.fileSearch, index: FileIndex.shared, contentIndex: ContentIndex.shared)
+        case .capture:
+            CaptureSettings(
+                capture: $configStore.config.capture,
+                keyboard: $configStore.config.keyboard,
+                allConfig: configStore.config
+            )
         case .window:
             WindowSettings(config: $configStore.config.window, tiling: NativeTilingStatus.shared)
         case .display:
@@ -394,8 +419,13 @@ struct SettingsView: View {
             )
         case .general:
             GeneralSettings(
-                state: state, update: $configStore.config.update, updater: Updater.shared,
-                tiling: tiling, dragToSnap: dragToSnap
+                configStore: configStore,
+                state: state,
+                clipboard: clipboard,
+                updater: Updater.shared,
+                tiling: tiling,
+                dragToSnap: dragToSnap,
+                shortcutConflicts: activeShortcutConflicts
             )
         case .gleaning:
             GleaningPage(windowVisible: selection.windowVisible)
@@ -410,12 +440,22 @@ struct SettingsView: View {
     /// 我们的拖动分屏开着，系统自带的也开着
     private var tilingConflict: Bool { dragToSnap && tiling.conflicting }
 
+    private var activeShortcutConflicts: [ShortcutCatalog.Conflict] {
+        ShortcutCatalog.conflicts(
+            in: configStore.config,
+            layout: FrontAppTracker.shared.keyboardLayout.get()
+        )
+    }
+
     /// 侧栏上要不要亮橙点，亮的话鼠标停上去显示为什么
     private func attention(_ tab: SettingsTab) -> String? {
         switch tab {
         case .general where !state.allGood: L("需要授权")
         case .general where tilingConflict: L("和系统设置冲突")
+        case .general where !activeShortcutConflicts.isEmpty: L("检测到快捷键冲突")
+        case .capture where activeShortcutConflicts.contains(where: { $0.tab == .capture }): L("检测到快捷键冲突")
         case .clipboard where configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed: L("需要授权")
+        case .clipboard where activeShortcutConflicts.contains(where: { $0.tab == .clipboard }): L("检测到快捷键冲突")
         default: nil
         }
     }
@@ -430,15 +470,19 @@ private struct SidebarVersion: View {
     var body: some View {
         Button(action: action) {
             HoverReader { hovering in
-                HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(L("Mac顺 %@", AppVersion.display))
                         .foregroundStyle(ink)
+                        .lineLimit(1)
                     if let release = updater.available {
                         Text(L("· 有新版本 %@", release.version))
                             .foregroundStyle(.tint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
@@ -467,6 +511,8 @@ private struct SidebarRow: View {
                 IconBadge(symbol: tab.symbol, tint: tab.tint, size: 22)
             }
             Text(tab.title)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer(minLength: 0)
             if let attention {
                 Circle()
@@ -483,8 +529,22 @@ private struct SidebarRow: View {
 
 private struct KeyboardSettings: View {
     @Binding var config: KeyboardConfig
-    @Binding var capture: CaptureConfig
+    let allConfig: AppConfig
     @ObservedObject var state: AppState
+    @EnvironmentObject private var selection: SettingsSelection
+    @StateObject private var overviewUI = ShortcutOverviewUIState()
+
+    private var activeLayout: KeyboardLayoutKind {
+        FrontAppTracker.shared.keyboardLayout.get()
+    }
+
+    private var overviewEntries: [ShortcutCatalog.Entry] {
+        ShortcutCatalog.entries(for: allConfig, layout: activeLayout)
+    }
+
+    private var conflicts: [ShortcutCatalog.Conflict] {
+        ShortcutCatalog.conflicts(in: allConfig, layout: activeLayout)
+    }
 
     var body: some View {
         SearchableForm {
@@ -531,10 +591,192 @@ private struct KeyboardSettings: View {
             .disabled(!config.enabled)
 
             Section {
-                captureRow(.image, $config.captureShortcut, other: config.captureTextShortcut)
-                captureRow(.text, $config.captureTextShortcut, other: config.captureShortcut)
+                if !conflicts.isEmpty {
+                    ForEach(conflicts) { conflict in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Image(systemName: conflict.severity == .error ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
+                                .foregroundStyle(conflict.severity == .error ? .orange : .yellow)
+                                .frame(width: 18)
+                            Text(conflict.message)
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button(L("去修改")) {
+                                selection.reveal(conflict.item, in: conflict.tab)
+                            }
+                            .buttonStyle(.hoverLink)
+                            .font(.callout)
+                            .fixedSize()
+                        }
+                    }
+                }
+                DisclosureGroup(isExpanded: $overviewUI.expanded) {
+                    ForEach(ShortcutCatalog.Group.allCases) { group in
+                        let groupItems = overviewEntries.filter { $0.group == group }
+                        if !groupItems.isEmpty {
+                            Text(group.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 4)
+                            ForEach(groupItems) { entry in
+                                shortcutOverviewRow(entry)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(L("查看全部快捷键"))
+                        Spacer(minLength: 8)
+                        if conflicts.isEmpty {
+                            Label(L("无冲突"), systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Label(L("%ld 处冲突", conflicts.count), systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            } header: {
+                Text(L("快捷键总览")).settingsAnchor(.shortcutOverview)
+            } footer: {
+                Text(L("集中查看并跳转调整截图、剪贴板、文件搜索、分屏与鼠标侧键快捷键，实时检测重复或遮挡。"))
+                    .settingsFooter()
+            }
+            .onAppear {
+                if selection.highlight == .shortcutOverview || !conflicts.isEmpty {
+                    overviewUI.expanded = true
+                }
+            }
+            .onChange(of: selection.highlight) { _, target in
+                if target == .shortcutOverview { overviewUI.expanded = true }
+            }
+
+            Section {
+                InfoRow(symbol: "terminal", title: L("终端"), detail: L("Ctrl 组合键保持原样，用 Ctrl+Shift+C/V 复制粘贴"))
+                    .settingsAnchor(.terminal)
+                InfoRow(symbol: "display.2", title: L("远程桌面、虚拟机"), detail: L("不改写任何按键，例如 ToDesk、向日葵、微软远程桌面、Parallels"))
+                    .settingsAnchor(.remoteDesktop)
+                ExcludedAppsEditor(bundleIDs: $config.excludedApps)
+            } header: {
+                Text(L("例外的应用"))
+            }
+            .disabled(!config.enabled)
+        }
+    }
+
+    private func shortcutOverviewRow(_ entry: ShortcutCatalog.Entry) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(entry.title)
+                        .foregroundStyle(entry.enabled ? .primary : .secondary)
+                    if !entry.enabled {
+                        Text(L("未开启"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    if entry.conflict != nil {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .help(entry.conflict?.message ?? "")
+                    }
+                }
+                if let detail = entry.detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            Text(verbatim: entry.keys)
+                .font(.system(.caption, design: .rounded).weight(.medium))
+                .foregroundStyle(entry.enabled ? .primary : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.07)))
+                .lineLimit(1)
+            if entry.tab != .keyboard {
+                Button(L("去设置")) {
+                    selection.reveal(entry.item, in: entry.tab)
+                }
+                .buttonStyle(.hoverLink)
+                .font(.caption)
+                .fixedSize()
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func layoutBinding(_ keyboard: InputDevice) -> Binding<KeyboardLayoutKind> {
+        Binding(
+            get: { config.layout(for: keyboard) },
+            set: { config.layouts[keyboard.key] = $0 }
+        )
+    }
+
+    private func rule(_ title: String, _ detail: String, _ isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title)
+            Text(detail)
+        }
+    }
+}
+
+private final class ShortcutOverviewUIState: ObservableObject {
+    @Published var expanded = false
+}
+
+// MARK: - 截图
+
+private struct CaptureSettings: View {
+    @Binding var capture: CaptureConfig
+    @Binding var keyboard: KeyboardConfig
+    let allConfig: AppConfig
+
+    private var activeLayout: KeyboardLayoutKind {
+        FrontAppTracker.shared.keyboardLayout.get()
+    }
+
+    var body: some View {
+        SearchableForm {
+            Section {
+                SettingsPageHeader(tab: .capture, subtitle: L("自动框选窗口与控件，支持标注、打码、圆角、长截图、取字与屏幕贴图")) {
+                    Button(L("立即截图")) {
+                        NotificationCenter.default.post(name: .startScreenCapture, object: CaptureMode.image)
+                    }
+                    .nativeButtonHover()
+                }
+            }
+
+            Section {
+                captureRow(.image, slot: .captureImage, shortcut: $keyboard.captureShortcut)
+                captureRow(.text, slot: .captureText, shortcut: $keyboard.captureTextShortcut)
+            } header: {
+                Text(L("截图快捷键")).settingsAnchor(.captureShortcuts)
+            } footer: {
+                Text(L("也可以从菜单栏“快捷操作”直接截图或识别屏幕文字。"))
+                    .settingsFooter()
+            }
+
+            Section {
                 captureSaveDirectoryRow
                 captureFilenameTemplateRow
+            } header: {
+                Text(L("保存与命名"))
+            } footer: {
+                Text(L("设置默认保存目录后，截图内按 ⌘S 将直接静默保存，按 ⇧⌘S 仍可另存为。"))
+                    .settingsFooter()
+            }
+
+            Section(L("捕获与交互")) {
                 Toggle(isOn: $capture.includeCursor) {
                     Text(L("截图包含鼠标指针"))
                     Text(L("截图期间可随时按 M 临时开关，不影响此默认设置"))
@@ -556,22 +798,25 @@ private struct KeyboardSettings: View {
                     Text(L("移动鼠标自动框选界面元素时采用平滑弹簧动画，减少快速掠过时的闪烁"))
                 }
                 .settingsAnchor(.captureHoverAnimation)
-            } header: {
-                Text(L("截图快捷键")).settingsAnchor(.captureShortcuts)
-            } footer: {
-                Text(L("也可以从菜单栏直接截图或取字；设置默认保存目录后，⌘S 将直接保存，⇧⌘S 仍可另存为。")).settingsFooter()
             }
 
-            Section {
-                InfoRow(symbol: "terminal", title: L("终端"), detail: L("Ctrl 组合键保持原样，用 Ctrl+Shift+C/V 复制粘贴"))
-                    .settingsAnchor(.terminal)
-                InfoRow(symbol: "display.2", title: L("远程桌面、虚拟机"), detail: L("不改写任何按键，例如 ToDesk、向日葵、微软远程桌面、Parallels"))
-                    .settingsAnchor(.remoteDesktop)
-                ExcludedAppsEditor(bundleIDs: $config.excludedApps)
-            } header: {
-                Text(L("例外的应用"))
+            Section(L("截图内常用按键")) {
+                captureKeyHint("Space", L("拖动平移选区"))
+                captureKeyHint("Shift", L("正方选区，或合并多块区域"))
+                captureKeyHint("M", L("本次截图临时开关鼠标指针"))
+                captureKeyHint(",  /  .", L("翻看最近历史截图并重新标注"))
+                captureKeyHint("?", L("显示或隐藏完整快捷键提示"))
             }
-            .disabled(!config.enabled)
+        }
+    }
+
+    private func captureKeyHint(_ keys: String, _ title: String) -> some View {
+        LabeledContent(title) {
+            Text(verbatim: keys)
+                .font(.system(.callout, design: .rounded).weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.07)))
         }
     }
 
@@ -583,8 +828,9 @@ private struct KeyboardSettings: View {
                     .foregroundStyle(path.isEmpty ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .layoutPriority(-1)
                     .help(path.isEmpty ? L("未设置默认目录，按 ⌘S 时弹出保存对话框") : path)
-                Button(L("选择…")) {
+                Button {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = false
                     panel.canChooseDirectories = true
@@ -594,8 +840,14 @@ private struct KeyboardSettings: View {
                     if panel.runModal() == .OK, let url = panel.url {
                         capture.saveDirectory = url.path
                     }
+                } label: {
+                    Text(L("选择…"))
+                        .font(.callout)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 24)
                 }
                 .buttonStyle(.chip())
+                .fixedSize()
                 if !path.isEmpty {
                     Button { capture.saveDirectory = "" } label: {
                         Image(systemName: "xmark").font(.caption.weight(.medium)).frame(width: 24, height: 24)
@@ -613,9 +865,14 @@ private struct KeyboardSettings: View {
         VStack(alignment: .leading, spacing: 8) {
             LabeledContent(L("文件名格式")) {
                 HStack(spacing: 6) {
-                    TextField(CaptureFileNameTemplate.defaultTemplate, text: $capture.filenameTemplate)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 260)
+                    TextField(
+                        "",
+                        text: $capture.filenameTemplate,
+                        prompt: Text(CaptureFileNameTemplate.defaultTemplate)
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 200, maxWidth: 300)
                     if !capture.filenameTemplate.isEmpty {
                         Button { capture.filenameTemplate = "" } label: {
                             Image(systemName: "xmark").font(.caption.weight(.medium)).frame(width: 24, height: 24)
@@ -626,7 +883,7 @@ private struct KeyboardSettings: View {
                     }
                 }
             }
-            HStack(spacing: 6) {
+            WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
                 ForEach(CaptureFileNameTemplate.placeholders) { item in
                     Button {
                         let sep = capture.filenameTemplate.isEmpty || capture.filenameTemplate.hasSuffix("_")
@@ -635,12 +892,11 @@ private struct KeyboardSettings: View {
                     } label: {
                         Text("\(item.label) \(item.token)")
                             .font(.caption)
-                            .padding(.horizontal, 7)
-                            .frame(height: 22)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 22)
                     }
                     .buttonStyle(.chip())
                 }
-                Spacer(minLength: 0)
             }
             let sample = CaptureFileNameTemplate.formatStem(
                 capture.filenameTemplate,
@@ -656,15 +912,11 @@ private struct KeyboardSettings: View {
         .settingsAnchor(.captureFilenameTemplate)
     }
 
-    private func captureRow(_ mode: CaptureMode, _ shortcut: Binding<WinShortcut?>, other: WinShortcut?) -> some View {
+    private func captureRow(_ mode: CaptureMode, slot: ShortcutCatalog.Slot, shortcut: Binding<WinShortcut?>) -> some View {
         LabeledContent(mode.title) {
             HStack(spacing: 8) {
                 ShortcutRecorder(shortcut: shortcut) { value in
-                    if value == other { return L("两种截图操作需要不同的快捷键。") }
-                    if !value.canStartCapture(layout: FrontAppTracker.shared.keyboardLayout.get()) {
-                        return L("请使用带修饰键的组合或功能键，并避开系统和聊天截图快捷键。")
-                    }
-                    return nil
+                    ShortcutCatalog.validationMessage(for: value, slot: slot, in: allConfig, layout: activeLayout)
                 }
                 .fixedSize()
                 .nativeButtonHover()
@@ -677,20 +929,6 @@ private struct KeyboardSettings: View {
                     .accessibilityLabel(L("清除快捷键"))
                 }
             }
-        }
-    }
-
-    private func layoutBinding(_ keyboard: InputDevice) -> Binding<KeyboardLayoutKind> {
-        Binding(
-            get: { config.layout(for: keyboard) },
-            set: { config.layouts[keyboard.key] = $0 }
-        )
-    }
-
-    private func rule(_ title: String, _ detail: String, _ isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            Text(title)
-            Text(detail)
         }
     }
 }
@@ -981,6 +1219,7 @@ private struct ClipboardSettings: View {
     private static let retentionPresets = [0, 7, 30, 90]
 
     @Binding var config: ClipboardConfig
+    let allConfig: AppConfig
     let keyboardShortcuts: Bool
     @ObservedObject var store: ClipboardStore
     @ObservedObject var sync: ClipboardSyncService
@@ -1052,16 +1291,16 @@ private struct ClipboardSettings: View {
                 shortcutRow(
                     title: L("呼出剪贴板历史"),
                     detail: config.openShortcut == nil ? L("留空时默认使用 ⌥V（Mac 键盘）或 Win+V（Windows 键盘）") : nil,
-                    shortcut: $config.openShortcut,
-                    other: config.pastePlainShortcut
+                    slot: .clipboardOpen,
+                    shortcut: $config.openShortcut
                 )
                 .disabled(!config.enabled)
 
                 shortcutRow(
                     title: L("全局纯文本粘贴"),
                     detail: L("在任意应用里直接去掉当前剪贴板格式并粘贴，无需打开历史面板"),
-                    shortcut: $config.pastePlainShortcut,
-                    other: config.openShortcut
+                    slot: .clipboardPastePlain,
+                    shortcut: $config.pastePlainShortcut
                 )
                 .settingsAnchor(.clipboardShortcuts)
             }
@@ -1231,15 +1470,16 @@ private struct ClipboardSettings: View {
         }
     }
 
-    private func shortcutRow(title: String, detail: String?, shortcut: Binding<WinShortcut?>, other: WinShortcut?) -> some View {
+    private func shortcutRow(title: String, detail: String?, slot: ShortcutCatalog.Slot, shortcut: Binding<WinShortcut?>) -> some View {
         LabeledContent {
             HStack(spacing: 8) {
                 ShortcutRecorder(shortcut: shortcut) { value in
-                    if value == other { return L("两个剪贴板操作需要不同的快捷键。") }
-                    if !value.canBeGlobalHotkey(layout: FrontAppTracker.shared.keyboardLayout.get()) {
-                        return L("请使用带修饰键的组合或功能键。")
-                    }
-                    return nil
+                    ShortcutCatalog.validationMessage(
+                        for: value,
+                        slot: slot,
+                        in: allConfig,
+                        layout: FrontAppTracker.shared.keyboardLayout.get()
+                    )
                 }
                 .fixedSize()
                 .nativeButtonHover()
@@ -1370,7 +1610,7 @@ private struct FileSearchSettings: View {
                 .settingsAnchor(.fileSearchRepeatShortcut)
                 Toggle(isOn: $config.clearOnOpen) {
                     Text(L("每次呼出清空搜索框"))
-                    Text(L("关闭后再次呼出会保留上次输入的关键词并全选，方便直接改写或继续找"))
+                    Text(L("默认关闭：再次呼出会保留上次关键词（自动全选，直接打字即覆盖）、搜索范围与筛选条件"))
                 }
                 .settingsAnchor(.fileSearchClearOnOpen)
                 InfoRow(
@@ -1602,6 +1842,8 @@ private struct FileSearchSettings: View {
 extension Notification.Name {
     /// 设置里点“现在试试”，打开文件搜索
     static let openFileSearch = Notification.Name("MacShun.openFileSearch")
+    /// 设置里点“立即截图”，启动截图或取字
+    static let startScreenCapture = Notification.Name("MacShun.startScreenCapture")
 }
 
 // MARK: - 分屏
@@ -1812,12 +2054,16 @@ private struct DisplaySettings: View {
 // MARK: - 通用
 
 private struct GeneralSettings: View {
+    @ObservedObject var configStore: ConfigStore
     @ObservedObject var state: AppState
-    @Binding var update: UpdateConfig
+    let clipboard: ClipboardController
     @ObservedObject var updater: Updater
     @ObservedObject var tiling: NativeTilingStatus
     /// 我们的拖动分屏开着
     let dragToSnap: Bool
+    let shortcutConflicts: [ShortcutCatalog.Conflict]
+    @EnvironmentObject private var selection: SettingsSelection
+    @StateObject private var ui = GeneralSettingsUIState()
     @AppStorage(InstallReport.enabledKey) private var sendStats = true
 
     /// 还没授权的几项，按页面上的顺序
@@ -1902,8 +2148,57 @@ private struct GeneralSettings: View {
             Section {
                 TilingConflictRow(tiling: tiling, dragToSnap: dragToSnap)
                     .settingsAnchor(.tilingConflict)
+                ShortcutConflictRow(conflicts: shortcutConflicts) { tab, item in
+                    selection.reveal(item, in: tab)
+                }
+                .settingsAnchor(.shortcutConflicts)
             } header: {
                 Text(L("冲突检测"))
+            }
+
+            Section {
+                LabeledContent(L("配置导入与导出")) {
+                    HStack(spacing: 8) {
+                        Button(L("导出配置…"), action: exportConfig)
+                            .nativeButtonHover()
+                        Button(L("导入配置…"), action: importConfig)
+                            .nativeButtonHover()
+                    }
+                }
+                .settingsAnchor(.configTransfer)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent {
+                        HStack(spacing: 8) {
+                            Button(L("复制摘要"), action: copyDiagnostics)
+                                .nativeButtonHover()
+                            Button(L("导出摘要…"), action: exportDiagnostics)
+                                .nativeButtonHover()
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("脱敏排错摘要"))
+                            Text(ui.degradedReasons.isEmpty
+                                 ? L("后台运行正常 · 仅含计数与状态，不含路径、剪贴板正文和网络地址")
+                                 : L("当前已触发后台自保护：%@", ui.degradedReasons.joined(separator: L("、"))))
+                                .font(.callout)
+                                .foregroundStyle(ui.degradedReasons.isEmpty ? Color.secondary : Color.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .settingsAnchor(.diagnosticsSummary)
+
+                if let message = ui.transferMessage {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text(L("配置与排错"))
+            } footer: {
+                Text(L("导出覆盖键鼠、快捷键、搜索排除目录、截图模板、分屏、性能监控与剪贴板偏好，不含剪贴板历史正文、搜索记录和同步密钥。"))
+                    .settingsFooter()
             }
 
             Section {
@@ -1939,7 +2234,7 @@ private struct GeneralSettings: View {
             Section {
                 UpdateRow(updater: updater)
                     .settingsAnchor(.version)
-                Toggle(L("自动检查更新"), isOn: $update.automatic)
+                Toggle(L("自动检查更新"), isOn: $configStore.config.update.automatic)
                     .settingsAnchor(.autoUpdate)
             } header: {
                 Text(L("更新"))
@@ -1952,7 +2247,174 @@ private struct GeneralSettings: View {
                 }
             }
         }
-        .onAppear { tiling.refresh() }
+        .onAppear {
+            tiling.refresh()
+            refreshDiagnosticsStatus()
+        }
+    }
+
+    private func captureDiagnosticsSnapshot() -> RuntimeDiagnostics.Snapshot {
+        RuntimeDiagnostics.capture(
+            config: configStore.config,
+            state: state,
+            tilingConflicting: tiling.conflicting,
+            shortcutConflictCount: shortcutConflicts.count,
+            clipboard: clipboard
+        )
+    }
+
+    private func refreshDiagnosticsStatus() {
+        ui.degradedReasons = captureDiagnosticsSnapshot().degradedReasons
+    }
+
+    private func copyDiagnostics() {
+        let snapshot = captureDiagnosticsSnapshot()
+        ui.degradedReasons = snapshot.degradedReasons
+        let report = RuntimeDiagnostics.formatReport(snapshot)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+        ui.show(L("已复制脱敏排错摘要"))
+    }
+
+    private func exportDiagnostics() {
+        let snapshot = captureDiagnosticsSnapshot()
+        ui.degradedReasons = snapshot.degradedReasons
+        let report = RuntimeDiagnostics.formatReport(snapshot)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = RuntimeDiagnostics.defaultFileName()
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try Data(report.utf8).write(to: dest, options: .atomic)
+            ui.show(L("已导出脱敏排错摘要"))
+            NSWorkspace.shared.activateFileViewerSelecting([dest])
+        } catch {
+            ui.show(error.localizedDescription)
+        }
+    }
+
+    private func exportConfig() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = ConfigTransfer.defaultFileName()
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let snapshot = configStore.config
+        Task {
+            do {
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try ConfigTransfer.exportData(from: snapshot)
+                }.value
+                try data.write(to: dest, options: .atomic)
+                ui.show(L("已导出配置文件"))
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                ui.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func importConfig() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let src = panel.url else { return }
+        let document: ConfigTransfer.Document
+        do {
+            document = try ConfigTransfer.load(from: src)
+        } catch {
+            ui.show(error.localizedDescription)
+            return
+        }
+        let preview = ConfigTransfer.preview(of: document)
+        let alert = NSAlert()
+        alert.messageText = L("导入 Mac顺 配置？")
+        alert.informativeText = L("将应用来自 Mac顺 %@ 的全局设置（含 %ld 组自定义快捷键、%ld 个排除目录、%ld 个排除应用）。剪贴板历史与跨设备配对信息不会受到影响。",
+                                  preview.appVersion, preview.customShortcutCount, preview.excludedFolderCount, preview.excludedAppCount)
+        alert.addButton(withTitle: L("导入"))
+        alert.addButton(withTitle: L("取消"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        configStore.config = ConfigTransfer.mergedConfig(importing: document.config, into: configStore.config)
+        ui.show(L("已导入并应用配置"))
+    }
+}
+
+@MainActor
+private final class GeneralSettingsUIState: ObservableObject {
+    @Published var transferMessage: String?
+    @Published var degradedReasons: [String] = []
+    private var clearTask: Task<Void, Never>?
+
+    func show(_ message: String) {
+        clearTask?.cancel()
+        transferMessage = message
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.transferMessage == message else { return }
+            self.transferMessage = nil
+        }
+    }
+}
+
+/// 跨模块快捷键冲突巡检行：与系统分屏冲突行保持一致视觉语言。
+private struct ShortcutConflictRow: View {
+    let conflicts: [ShortcutCatalog.Conflict]
+    let openSettings: (SettingsTab, SettingsItem.ID) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 15))
+                    .foregroundStyle(conflicts.isEmpty ? Color.secondary : Color.orange)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("快捷键冲突检测"))
+                    Text(conflicts.isEmpty
+                         ? L("当前已设置的快捷键之间没有重复或遮挡")
+                         : L("发现 %ld 处快捷键冲突或遮挡，建议调整以免快捷键失效", conflicts.count))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                if conflicts.isEmpty {
+                    Label(L("没有冲突"), systemImage: "checkmark.circle.fill")
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(.green)
+                        .font(.callout)
+                } else {
+                    Button(L("查看总览")) {
+                        openSettings(.keyboard, .shortcutOverview)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .nativeButtonHover()
+                    .controlSize(.small)
+                }
+            }
+            if !conflicts.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(conflicts) { conflict in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text(conflict.message)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button(L("去修改")) {
+                                openSettings(conflict.tab, conflict.item)
+                            }
+                            .buttonStyle(.hoverLink)
+                            .font(.callout)
+                            .fixedSize()
+                        }
+                    }
+                }
+                .padding(.leading, 34)
+            }
+        }
     }
 }
 

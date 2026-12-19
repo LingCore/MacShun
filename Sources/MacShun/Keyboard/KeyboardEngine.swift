@@ -147,6 +147,14 @@ final class KeyboardEngine {
         }
 
         let fileSearchPanelActive = environment.fileSearchPanelActive.get()
+        // 文件搜索面板里 F2 留给原地重命名，F3 / Shift+F3 留给正文多处命中跳转，不被全局热键抢走。
+        if fileSearchPanelActive && !clipboardPanelActive {
+            let mods = event.flags.intersection(.modifierKeys)
+            if (keyCode == KeyCode.f2 && mods.isEmpty)
+                || (keyCode == KeyCode.f3 && (mods.isEmpty || mods == .maskShift)) {
+                return Unmanaged.passUnretained(event)
+            }
+        }
         let searchPanelActive = clipboardPanelActive || fileSearchPanelActive
         let panelActive = searchPanelActive || environment.snapAssistActive.get()
         let frontApp = environment.current.get()

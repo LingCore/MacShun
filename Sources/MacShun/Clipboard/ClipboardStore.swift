@@ -230,7 +230,8 @@ final class ClipboardStore: ObservableObject {
     private var indexes: [UUID: [UInt8]] = [:]
     private var sourceIndexes: [String: [UInt8]] = [:]
     private var undoStack: [UndoEntry] = []
-    private var saveScheduled = false
+    private var saveWork: DispatchWorkItem?
+    private var saveCoalescer = AdaptiveSaveCoalescer()
     private var replacedFiles = Set<String>()
     private var recognizesImages = false
     private var recognizing = false
@@ -638,7 +639,8 @@ final class ClipboardStore: ObservableObject {
     func setBackgroundWorkSuspended(_ suspended: Bool) {
         backgroundWorkSuspended = suspended
         if suspended {
-            saveScheduled = false
+            saveWork?.cancel()
+            saveWork = nil
             for task in pendingReads.values { task.cancel() }
             pendingReads.removeAll()
         } else {
@@ -1185,7 +1187,8 @@ final class ClipboardStore: ObservableObject {
 
     /// 从磁盘重新加载（还原备份后调用）。
     func reloadFromDisk() {
-        saveScheduled = false
+        saveWork?.cancel()
+        saveWork = nil
         saveQueue.sync {}
         undoStack.removeAll()
         canUndo = false
@@ -1240,18 +1243,33 @@ final class ClipboardStore: ObservableObject {
     }
 
     private func scheduleSave() {
-        guard !backgroundWorkSuspended, !saveScheduled else { return }
-        saveScheduled = true
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard let self, self.saveScheduled else { return }
-            self.saveScheduled = false
-            self.enqueueSave(sync: false)
+        guard !backgroundWorkSuspended else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if saveWork != nil {
+            saveCoalescer.noteCoalescedRequest(now: now)
+            return
         }
+        let delay = saveCoalescer.nextDelay(now: now)
+        scheduleSaveWork(after: delay)
+    }
+
+    private func scheduleSaveWork(after delay: TimeInterval) {
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.saveWork = nil
+                guard !self.backgroundWorkSuspended else { return }
+                self.enqueueSave(sync: false)
+            }
+        }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.1, delay), execute: work)
     }
 
     func saveNow() {
-        saveScheduled = false
+        saveWork?.cancel()
+        saveWork = nil
         enqueueSave(sync: true)
     }
 
@@ -1266,7 +1284,7 @@ final class ClipboardStore: ObservableObject {
         let file = historyFile
         let gFile = groupsFile
         let blobs = blobDirectory
-        let writeBlock: @Sendable () -> Bool = {
+        let writeBlock: @Sendable () -> (ok: Bool, bytes: Int) = {
             do {
                 try Self.createPrivateDirectory(dir)
                 let encoder = JSONEncoder()
@@ -1282,23 +1300,73 @@ final class ClipboardStore: ObservableObject {
                 for name in removable {
                     try? FileManager.default.removeItem(at: blobs.appendingPathComponent(name))
                 }
-                return true
+                return (true, data.count)
             } catch {
                 Log.clipboard.error("保存剪贴板历史失败：\(error.localizedDescription, privacy: .public)")
-                return false
+                return (false, 0)
             }
         }
         if sync {
-            let ok = saveQueue.sync(execute: writeBlock)
-            if !ok && !removable.isEmpty { replacedFiles.formUnion(removable) }
+            let result = saveQueue.sync(execute: writeBlock)
+            if result.ok {
+                saveCoalescer.recordSuccess(bytesWritten: result.bytes)
+            } else {
+                if !removable.isEmpty { replacedFiles.formUnion(removable) }
+                _ = saveCoalescer.recordFailure()
+            }
         } else {
             saveQueue.async { [weak self] in
-                let ok = writeBlock()
-                if !ok && !removable.isEmpty {
-                    Task { @MainActor [weak self] in self?.replacedFiles.formUnion(removable) }
+                let result = writeBlock()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if result.ok {
+                        self.saveCoalescer.recordSuccess(bytesWritten: result.bytes)
+                    } else {
+                        if !removable.isEmpty { self.replacedFiles.formUnion(removable) }
+                        let retryDelay = self.saveCoalescer.recordFailure()
+                        if !self.backgroundWorkSuspended && self.saveWork == nil {
+                            self.scheduleSaveWork(after: retryDelay)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// 脱敏运行健康状态（不含任何历史正文、附件名或路径）。
+    func healthSnapshot(
+        enabled: Bool,
+        recordingPaused: Bool,
+        watcherStorm: (active: Bool, episodes: Int, throttled: Int),
+        syncEnabled: Bool,
+        syncPeerCount: Int
+    ) -> RuntimeDiagnostics.ClipboardHealth {
+        let pinnedCount = items.reduce(0) { $0 + ($1.pinned ? 1 : 0) }
+        let pendingOCR = recognizesImages ? items.reduce(0) { total, item in
+            let needs = item.kind == .image && item.imageText == nil && item.imageFile != nil && !failedImages.contains(item.id)
+            return total + (needs ? 1 : 0)
+        } : 0
+        let pendingTIFF = items.reduce(0) { $0 + (needsArchiving($1) ? 1 : 0) }
+        return RuntimeDiagnostics.ClipboardHealth(
+            enabled: enabled,
+            itemCount: items.count,
+            groupCount: groups.count,
+            pinnedCount: pinnedCount,
+            pendingOCRCount: pendingOCR,
+            pendingTIFFCount: pendingTIFF,
+            recordingPaused: recordingPaused,
+            watcherStormActive: watcherStorm.active,
+            watcherStormEpisodes: watcherStorm.episodes,
+            watcherThrottledChanges: watcherStorm.throttled,
+            saveCount: saveCoalescer.saveCount,
+            coalescedSaveRequests: saveCoalescer.coalescedRequests,
+            lastManifestBytes: saveCoalescer.lastManifestBytes,
+            consecutiveSaveFailures: saveCoalescer.consecutiveFailures,
+            totalSaveFailures: saveCoalescer.totalFailures,
+            currentSaveDelaySeconds: saveCoalescer.lastScheduledDelay,
+            syncEnabled: syncEnabled,
+            syncPeerCount: syncPeerCount
+        )
     }
 
     /// 目录只允许当前用户读写。

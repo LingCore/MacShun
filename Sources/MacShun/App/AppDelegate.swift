@@ -144,6 +144,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.fileSearch.show()
             }
         })
+        appObservers.append(NotificationCenter.default.addObserver(forName: .startScreenCapture, object: nil, queue: .main) { [weak self] note in
+            let mode = (note.object as? CaptureMode) ?? .image
+            MainActor.assumeIsolated {
+                self?.screenCapture.start(mode, fromMenu: true)
+            }
+        })
 
         applyConfig(configStore.config, includePointer: false)
         startEventTapsIfPossible()
@@ -209,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PerformanceMonitor.shared.stop()
         pointer.restore()
         cursor.restore()
+        fileSearch.prepareForQuit()
         FileIndex.shared.prepareForQuit()
         ContentIndex.shared.prepareForQuit()
         ContentExtractor.terminateAllHelpers()

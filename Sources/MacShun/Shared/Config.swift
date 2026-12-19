@@ -381,8 +381,8 @@ struct FileSearchConfig: Codable, Equatable {
     var excludedFolders: [String] = []
     /// 呼出文件搜索时的默认形态（紧凑搜索栏 / 展开面板）。
     var defaultOpenMode: FileSearchOpenMode = .compact
-    /// 每次重新呼出文件搜索时清空上次输入；关闭时保留上次关键词并全选便于直接覆盖或续改。
-    var clearOnOpen = true
+    /// 每次重新呼出文件搜索时清空上次输入；默认关闭，再次呼出保留上次关键词（全选可立即覆盖）、范围与筛选。
+    var clearOnOpen = false
     /// 搜索框已经打开时再次连按两下 Ctrl 的动作。
     var repeatShortcutAction: FileSearchRepeatAction = .keep
     /// F2：也按文件内容搜（文本、代码、Word、Excel、PowerPoint、PDF、RTF、EPUB）
@@ -609,6 +609,7 @@ final class ConfigStore: ObservableObject {
     static let shared = ConfigStore()
 
     private static let defaultsKey = "config.v1"
+    private static let clearOnOpenDefaultMigrationKey = "fileSearch.clearOnOpenDefaultV2"
 
     /// 给事件拦截线程读的副本。
     let snapshot: Locked<AppConfig>
@@ -623,18 +624,29 @@ final class ConfigStore: ObservableObject {
 
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, migrateDefaults: Bool? = nil) {
         self.defaults = defaults
+        let existingData = defaults.data(forKey: Self.defaultsKey)
         var loaded = AppConfig()
-        if let data = defaults.data(forKey: Self.defaultsKey) {
+        if let existingData {
             do {
-                loaded = try JSONDecoder().decode(AppConfig.self, from: data)
+                loaded = try JSONDecoder().decode(AppConfig.self, from: existingData)
             } catch {
                 Log.app.error("配置读取失败，使用默认值：\(error.localizedDescription, privacy: .public)")
             }
         }
+        let shouldMigrate = migrateDefaults ?? (defaults === UserDefaults.standard)
+        var migrated = false
+        if shouldMigrate && !defaults.bool(forKey: Self.clearOnOpenDefaultMigrationKey) {
+            defaults.set(true, forKey: Self.clearOnOpenDefaultMigrationKey)
+            if existingData != nil && loaded.fileSearch.clearOnOpen {
+                loaded.fileSearch.clearOnOpen = false
+                migrated = true
+            }
+        }
         config = loaded
         snapshot = Locked(loaded)
+        if migrated { save() }
     }
 
     private func save() {

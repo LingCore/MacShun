@@ -94,6 +94,17 @@ final class ClipboardController {
         watcher.scheduleQuickCheck()
     }
 
+    /// 脱敏运行状态快照（不含任何剪贴板正文、附件名、设备名或 IP 地址）。
+    func healthSnapshot(config: ClipboardConfig) -> RuntimeDiagnostics.ClipboardHealth {
+        store.healthSnapshot(
+            enabled: config.enabled,
+            recordingPaused: isRecordingPaused,
+            watcherStorm: watcher.stormStatus,
+            syncEnabled: config.sync.enabled,
+            syncPeerCount: sync.connectedPeers.count
+        )
+    }
+
     /// 按配置开始或停止记录与跨设备共享。
     func applyConfig() {
         let cfg = configStore.config.clipboard

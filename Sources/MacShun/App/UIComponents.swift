@@ -302,3 +302,59 @@ enum AppInfo {
         return name
     }
 }
+
+/// 自动换行的水平流式布局：大字号、英文界面或紧凑窗口下芯片按钮自动折行，避免挤压或截断。
+struct WrappingHStack: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var lineWidth: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        var widest: CGFloat = 0
+
+        let itemProposal = maxWidth.isFinite ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
+
+        for subview in subviews {
+            let rawSize = subview.sizeThatFits(itemProposal)
+            let size = CGSize(width: maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width, height: rawSize.height)
+            if lineWidth > 0 && lineWidth + horizontalSpacing + size.width > maxWidth {
+                widest = max(widest, lineWidth)
+                totalHeight += lineHeight + verticalSpacing
+                lineWidth = size.width
+                lineHeight = size.height
+            } else {
+                if lineWidth > 0 { lineWidth += horizontalSpacing }
+                lineWidth += size.width
+                lineHeight = max(lineHeight, size.height)
+            }
+        }
+        widest = max(widest, lineWidth)
+        totalHeight += lineHeight
+        let finalWidth = maxWidth.isFinite ? min(maxWidth, widest) : widest
+        return CGSize(width: finalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+        let maxWidth = bounds.width
+        let itemProposal = maxWidth > 0 ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
+
+        for subview in subviews {
+            let rawSize = subview.sizeThatFits(itemProposal)
+            let size = CGSize(width: maxWidth > 0 ? min(rawSize.width, maxWidth) : rawSize.width, height: rawSize.height)
+            if x > bounds.minX && x + size.width > bounds.maxX + 0.5 {
+                x = bounds.minX
+                y += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}

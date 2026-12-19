@@ -27,6 +27,7 @@ struct CompactSearchPresentation: Equatable {
 final class FileSearchController {
     private let configStore: ConfigStore
     private let history = OpenHistory(defaults: SelfTest.isRequested ? nil : .standard)
+    private let queryHistory = SearchQueryHistory(defaults: SelfTest.isRequested ? nil : .standard)
     private let index = FileIndex.shared
     private let contentIndex = ContentIndex.shared
     private lazy var model = makeModel()
@@ -85,6 +86,12 @@ final class FileSearchController {
             index.stop(clearDriveCache: true)
             hide()
             history.clear()
+            queryHistory.clear()
+            if modelLoaded {
+                model.clearPersistedSession()
+            } else {
+                FileSearchModel.clearPersistedSession(in: SelfTest.isRequested ? nil : .standard)
+            }
         }
         // 内容索引里有文件的原文，不用了就删掉
         let searchesContent = cfg.enabled && cfg.activated && cfg.searchContents
@@ -208,6 +215,15 @@ final class FileSearchController {
             resize()
         }
         panel.makeKeyAndOrderFront(nil)
+        let composing = (panel.firstResponder as? NSTextView)?.hasMarkedText() == true
+        if !model.isRenaming && !composing {
+            model.finalizeFocusAfterShow(selectAll: !model.query.isEmpty)
+        }
+    }
+
+    func prepareForQuit() {
+        guard modelLoaded, model.isShown, configStore.config.fileSearch.enabled else { return }
+        model.saveSessionForHide()
     }
 
     func show(at pointer: CGPoint = NSEvent.mouseLocation) {
@@ -215,7 +231,8 @@ final class FileSearchController {
         guard cfg.enabled else { return }
         cancelFileTypesFade()
         let screen = WindowPlacement.pointerScreen(at: pointer)
-        if !cfg.activated {
+        let activatedNow = !cfg.activated
+        if activatedNow {
             configStore.config.fileSearch.activated = true
         }
         index.includeExternalDrives = cfg.includeExternalDrives
@@ -223,23 +240,34 @@ final class FileSearchController {
         index.setExcludedFolders(cfg.excludedFolders)
         model.indexedLocations = cfg.indexedLocations
         model.repeatShortcutExpandsPanel = cfg.repeatShortcutAction == .expandPanel
+        let searchesContent = cfg.enabled && cfg.searchContents
+        if activatedNow && searchesContent {
+            contentIndex.start()
+            index.setContentIndex(contentIndex)
+        }
+        model.searchesContent = searchesContent
         index.start()
         dialogNavigation?.cancel()
         dialog = FileDialogTarget.focused()
         model.finderFolder = dialog == nil ? FinderSearchFolder.current() : nil
         let dialogFolder = dialog == nil ? nil : FinderSearchFolder.forFileDialog()
         let clipboardFolder = dialog == nil ? nil : FileDialogTarget.clipboardFolderSuggestion()
+        model.isShown = true
         model.prepareForShow(
             inFileDialog: dialog != nil,
             isSavePanel: dialog?.isSavePanel == true,
             dialogFinderFolder: dialogFolder,
             dialogClipboardFolder: clipboardFolder,
             preserveQuery: !cfg.clearOnOpen && dialog == nil,
-            openExpanded: cfg.defaultOpenMode == .panel && dialog == nil
+            openExpanded: cfg.defaultOpenMode == .panel && dialog == nil,
+            triggersFocus: false
         )
         let target = model.preferredCompactHeights
-        model.compactPresentation = .init(visible: animatesCompactTypeStrip ? .init() : target, target: target)
-        model.isShown = true
+        let initialVisible = CompactSearchHeights(
+            fileTypes: (animatesCompactTypeStrip && target.results == 0) ? 0 : target.fileTypes,
+            results: target.results
+        )
+        model.compactPresentation = .init(visible: initialVisible, target: target)
         if !SelfTest.isRequested, let data = UserDefaults.standard.data(forKey: FileSearchExpandedGeometry.defaultsKey),
            let saved = try? JSONDecoder().decode(FileSearchExpandedGeometry.self, from: data),
            saved.size.width.isFinite, saved.size.width > 0, saved.size.height.isFinite, saved.size.height > 0 {
@@ -249,6 +277,7 @@ final class FileSearchController {
         FrontAppTracker.shared.fileSearchPanelActive.set(true)
         panel.makeKeyAndOrderFront(nil)
         resize()
+        model.finalizeFocusAfterShow(selectAll: !cfg.clearOnOpen && dialog == nil && !model.query.isEmpty)
         if let dialogFolder, dialogFolder.path == nil, let id = dialogFolder.windowID {
             readFinderWindow(id, onSelection: false)
         }
@@ -263,11 +292,22 @@ final class FileSearchController {
             return
         }
         if panelLoaded { panel.endHandleDrag() }
-        // 先关闭模型状态（停止在途搜索并拆除 QuickLook），再隐藏窗口；避免窗口先隐掉导致 QLPreviewView 析构顺序异常。
-        if modelLoaded { model.isShown = false }
+        // 先丢弃未上屏的输入法组字并结束编辑，防止退出编辑时把半截拼音提交进 model.query。
         if panelLoaded && panel.isVisible {
-            // orderOut 会保留正在组字的编辑器；下次打开面板应从空查询开始。
+            if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() {
+                editor.inputContext?.discardMarkedText()
+                if editor.hasMarkedText() { editor.unmarkText() }
+            }
             panel.endEditing(for: nil)
+        }
+        // 仅在面板仍处于打开状态时保存一次会话，避免 orderOut 触发 resignKey 二次写盘或停用后重写。
+        if modelLoaded {
+            if model.isShown {
+                model.saveSessionForHide()
+            }
+            model.isShown = false
+        }
+        if panelLoaded && panel.isVisible {
             panel.orderOut(nil)
         }
         dialog = nil
@@ -281,6 +321,7 @@ final class FileSearchController {
             return
         }
         if case .trash = action { return trash(url) }
+        model.recordCurrentQuery()
         hide()
         history.record(result.path)
         switch action {
@@ -316,6 +357,7 @@ final class FileSearchController {
                 showSearchAlert(L("无法前往这个位置，请检查文件夹是否仍然可用。"))
                 return
             }
+            model.recordCurrentQuery()
             hide()
             switch await dialog.navigate(to: destination) {
             case .submitted:
@@ -389,12 +431,14 @@ final class FileSearchController {
         model.repeatShortcutExpandsPanel = cfg.repeatShortcutAction == .expandPanel
         model.searchesContent = cfg.enabled && cfg.activated && cfg.searchContents
         model.history = history
+        model.queryHistory = queryHistory
         model.onAction = { [weak self] result, action in self?.perform(action, on: result) }
         model.onDialogFolder = { [weak self] folder in
             self?.goToDialogFolder(for: URL(fileURLWithPath: folder.path, isDirectory: true), requiresDirectory: true)
         }
         model.onFinderWindow = { [weak self] id in self?.readFinderWindow(id, onSelection: true) }
         model.onFeature = { [weak self] feature in
+            self?.model.recordCurrentQuery()
             if NSWorkspace.shared.open(feature.destination.url) { self?.hide() }
             else { NSSound.beep() }
         }
@@ -436,7 +480,7 @@ final class FileSearchController {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.resize() }
             .store(in: &subscriptions)
-        model.$excludedBanner
+        model.$excludedBanner.combineLatest(model.$renameError)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.resize() }
             .store(in: &subscriptions)
@@ -465,6 +509,7 @@ final class FileSearchController {
         // 本程序的事件监听在那之前，在这里接住。⌘+Enter 输入框不处理，也在这里接。
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
             guard let self, let panel, event.window === panel, !self.showingModal else { return event }
+            if self.model.isRenaming { return event }
             let composing = (panel.firstResponder as? NSTextView)?.hasMarkedText() == true
             if !composing {
                 if self.model.handleQuickLookKey(event) { return nil }
@@ -498,8 +543,8 @@ final class FileSearchController {
         showingModal = true
         menu.popUp(positioning: nil, at: point, in: view)
         showingModal = false
-        if panel.isKeyWindow { model.focusSearch() }
-        else if panel.isVisible { hide() }
+        if panel.isKeyWindow && !model.isRenaming { model.focusSearch() }
+        else if !panel.isKeyWindow && panel.isVisible { hide() }
     }
 
     private func chooseFolder() {
@@ -611,7 +656,8 @@ final class FileSearchController {
         if model.isExpanded { return expandedGeometry?.size.height ?? FileSearchExpandedGeometry.defaultSize.height }
         let visible = model.compactLayout.visible
         let header = FileSearchView.compactHeaderHeight(inFolder: model.folder != nil, typeAreaHeight: visible.fileTypes,
-                                                        hasExcludedBanner: model.excludedBanner != nil)
+                                                        hasExcludedBanner: model.excludedBanner != nil,
+                                                        hasRenameError: model.renameError != nil)
         return header + FileSearchView.margin * 2 + visible.results
     }
 
@@ -630,7 +676,8 @@ final class FileSearchController {
         var target = model.preferredCompactHeights
         if let workArea = screen?.visibleFrame, !model.isExpanded {
             let header = FileSearchView.compactHeaderHeight(inFolder: model.folder != nil, typeAreaHeight: target.fileTypes,
-                                                            hasExcludedBanner: model.excludedBanner != nil)
+                                                            hasExcludedBanner: model.excludedBanner != nil,
+                                                            hasRenameError: model.renameError != nil)
                 + FileSearchView.margin * 2
             let usableBelow = min(position.point.y, workArea.maxY) - workArea.minY
             // Allow one row and its footer even at the bottom of a display. More rows scroll inside that space.
@@ -844,7 +891,7 @@ final class FileSearchPanel: NSPanel {
     }
 }
 
-/// 默认按文件名与系统功能搜索；“全部”另含文件正文。
+/// 启用内容搜索时默认“全部”（同时匹配文件名、系统功能与正文），未启用时默认“文件与功能”。
 enum FileSearchScope: Int, CaseIterable, Identifiable {
     case all, files, contents, system
 
@@ -891,6 +938,16 @@ final class FileSearchModel: ObservableObject {
     @Published var query = "" {
         didSet {
             if !changingFolder { pageLimit = Self.pageSize }
+            cancelRename(refocus: false)
+            isNavigatingGrid = false
+            contentInspectorTermFilter = nil
+            contentInspectorMatchIndex = 0
+            if !isApplyingHistoryQuery {
+                queryHistoryNav.reset()
+                if queryHistoryCursor != nil { queryHistoryCursor = nil }
+                historyArrowBrowseActive = false
+                lastRecordedQuery = nil
+            }
             clearDeferredRefresh()
             closeQuickLook(refocus: false)
             cancelDelete()
@@ -959,14 +1016,89 @@ final class FileSearchModel: ObservableObject {
     /// File-only view used by file search diagnostics.
     var results: [FileSearchResult] { rows.compactMap(\.file) }
     private var featureResults: [SystemFeature] = []
-    @Published var selection = 0
+    @Published var selection = 0 {
+        didSet {
+            if selection != oldValue {
+                refreshContentInspectorForSelection()
+            }
+        }
+    }
     @Published private(set) var isPreviewing = false
     @Published private(set) var focusToken = 0
     @Published private(set) var selectAllToken = 0
     @Published private(set) var isExpanded = false
+    private(set) var openedDirectlyExpanded = false
     @Published var repeatShortcutExpandsPanel = false
+    @Published var expandedViewMode: FileSearchExpandedViewMode = .list {
+        didSet {
+            if expandedViewMode != oldValue {
+                panelDefaults?.set(expandedViewMode.rawValue, forKey: "fileSearch.expandedViewMode")
+                isNavigatingGrid = false
+                merge(resetSelection: false)
+            }
+        }
+    }
+    @Published var galleryTileSize: CGFloat = 132 {
+        didSet {
+            let clamped = min(max(galleryTileSize, 96), 220)
+            if clamped != galleryTileSize { galleryTileSize = clamped; return }
+            if galleryTileSize != oldValue {
+                panelDefaults?.set(Double(galleryTileSize), forKey: "fileSearch.galleryTileSize")
+            }
+        }
+    }
+    var galleryColumns = 4
+    private(set) var isNavigatingGrid = false
+    let thumbnailCache = FileThumbnailCache()
+    @Published var showsContentInspector = false {
+        didSet {
+            if showsContentInspector != oldValue {
+                if showsContentInspector {
+                    refreshContentInspectorForSelection(immediate: true)
+                } else {
+                    cancelContentInspectorLoad()
+                }
+            }
+        }
+    }
+    private var contentInspectorUserDismissed = false
+    @Published private(set) var contentMatches: ContentDocumentMatches?
+    @Published private(set) var loadingContentMatches = false
+    @Published var contentInspectorMatchIndex = 0
+    @Published private(set) var contentInspectorTermFilter: String?
+    @Published private(set) var contentContextRadius = 1
+    private var pendingContentMatchWork: DispatchWorkItem?
+    private var contentMatchCancelled = Locked(false)
+    private var contentMatchCache: [String: ContentDocumentMatches] = [:]
     @Published private(set) var hasDeferredRefresh = false
     @Published private(set) var excludedBanner: ExcludedFolderBanner?
+    @Published private(set) var queryHistoryCursor: Int?
+    @Published private(set) var renamingPath: String?
+    @Published var renameDraft = ""
+    @Published private(set) var renameError: String?
+    @Published private(set) var renameFocusToken = 0
+    @Published private(set) var statusNotice: String?
+    var isRenaming: Bool { renamingPath != nil }
+    private var queryHistoryNav = SearchQueryHistory.Navigation()
+    private var isApplyingHistoryQuery = false
+    private var historyArrowBrowseActive = false
+    private var lastRecordedQuery: String?
+    private var statusNoticeTimeout: DispatchWorkItem?
+    private static let lastScopeKey = "fileSearch.lastScope"
+    private static let lastQueryKey = "fileSearch.lastQuery"
+    private var rememberedScope: FileSearchScope?
+    private var lastNormalQuery = ""
+    private var lastNormalSelectedID: LauncherRow.ID?
+    private var lastNormalExpanded = false
+    private var lastNormalInspectorOpen = false
+    private var lastNormalFolder: FileSearchFolder?
+    private var lastNormalFolderScope: FileSearchScope?
+    private var lastNormalFilterFolder: FileSearchFolder?
+    private var lastNormalPanelOptions = FileSearchOptions()
+    private var lastNormalFileScopeKinds = false
+    private var lastNormalReturnPoints: [ReturnPoint] = []
+    private var hasSavedNormalSession = false
+    @Published private(set) var recentQueries: [String] = []
     private let panelDefaults: UserDefaults?
     @Published var showsPanelFilters = true {
         didSet { panelDefaults?.set(showsPanelFilters, forKey: "fileSearch.panelFiltersVisible") }
@@ -1014,12 +1146,40 @@ final class FileSearchModel: ObservableObject {
     @Published var searchesContent = false {
         didSet {
             guard searchesContent != oldValue else { return }
-            if !availableScopes.contains(scope) { scope = .files }
-            else { refreshScope() }
+            if !availableScopes.contains(scope) {
+                changingFolder = true
+                scope = .files
+                changingFolder = false
+                if isShown { refreshScope() }
+            } else if searchesContent && !isShown && folder == nil && !inFileDialog {
+                let preferred = resolvedNormalScope()
+                if scope != preferred {
+                    changingFolder = true
+                    scope = preferred
+                    changingFolder = false
+                }
+            } else if isShown {
+                refreshScope()
+            }
         }
     }
     @Published var scope: FileSearchScope = .files {
-        didSet { if scope != oldValue && !changingFolder { refreshScope() } }
+        didSet {
+            guard scope != oldValue && !changingFolder else { return }
+            if !inFileDialog && folder == nil {
+                rememberedScope = scope
+                persistLastScope(scope)
+            }
+            refreshScope()
+        }
+    }
+    var defaultScope: FileSearchScope { searchesContent ? .all : .files }
+
+    private func resolvedNormalScope() -> FileSearchScope {
+        if let remembered = rememberedScope, availableScopes.contains(remembered) {
+            return remembered
+        }
+        return availableScopes.contains(defaultScope) ? defaultScope : (availableScopes.first ?? .files)
     }
     @Published private(set) var folder: FileSearchFolder?
     private struct ReturnPoint {
@@ -1111,6 +1271,8 @@ final class FileSearchModel: ObservableObject {
                 contentIndex.setPanelVisible(isShown)
             }
             if !isShown {
+                cancelRename(refocus: false)
+                clearStatusNotice()
                 clearDeferredRefresh()
                 dismissExcludedBanner()
                 closeQuickLook(refocus: false)
@@ -1120,19 +1282,12 @@ final class FileSearchModel: ObservableObject {
                 pendingIndexRefresh?.cancel()
                 pendingIndexRefresh = nil
                 invalidateContentSearch()
-                if folder != nil {
-                    activeNameSearch?.set(true)
-                    activeNameSearch = nil
-                    folder = nil
-                }
-                if filterFolder != nil {
-                    activeNameSearch?.set(true)
-                    activeNameSearch = nil
-                    filterFolder = nil
-                }
-                returnPoints.removeAll()
                 restoreFolderSelection = nil
                 iconCache.removeAllObjects()
+                thumbnailCache.clear()
+                cancelContentInspectorLoad()
+                contentMatches = nil
+                contentMatchCache.removeAll()
             }
         }
     }
@@ -1143,6 +1298,10 @@ final class FileSearchModel: ObservableObject {
     @Published private(set) var savedSearches: SavedFileSearches
     /// 打开过的文件排在前面
     var history: OpenHistory?
+    /// 搜索词历史（空框 ↑ 与 ⌥↑/⌥↓ 回溯）
+    var queryHistory: SearchQueryHistory? {
+        didSet { syncRecentQueries() }
+    }
     var onAction: (FileSearchResult, FileAction) -> Void = { _, _ in }
     var onDialogFolder: (PinnedSearchFolder) -> Void = { _ in }
     var onFinderWindow: (CGWindowID) -> Void = { _ in }
@@ -1200,6 +1359,18 @@ final class FileSearchModel: ObservableObject {
         panelDefaults = pinDefaults
         showsPanelFilters = pinDefaults?.object(forKey: "fileSearch.panelFiltersVisible") as? Bool ?? true
         filtersOnTop = pinDefaults?.bool(forKey: "fileSearch.panelFiltersOnTop") ?? false
+        if let rawMode = pinDefaults?.string(forKey: "fileSearch.expandedViewMode"),
+           let mode = FileSearchExpandedViewMode(rawValue: rawMode) {
+            expandedViewMode = mode
+        }
+        if let storedTile = pinDefaults?.object(forKey: "fileSearch.galleryTileSize") as? Double, storedTile >= 96, storedTile <= 220 {
+            galleryTileSize = CGFloat(storedTile)
+        }
+        if let rawScope = pinDefaults?.object(forKey: Self.lastScopeKey) as? Int,
+           let savedScope = FileSearchScope(rawValue: rawScope) {
+            rememberedScope = savedScope
+        }
+        lastNormalQuery = pinDefaults?.string(forKey: Self.lastQueryKey) ?? ""
         pins = PinnedSearchFolders(defaults: pinDefaults)
         savedSearches = SavedFileSearches(defaults: pinDefaults)
         // 索引建好、文件有变化时，按现在的关键词重新搜一次。扫描外接硬盘时一秒会有好几次，合并防抖且选中的那条不动。
@@ -1317,30 +1488,304 @@ final class FileSearchModel: ObservableObject {
             && rows.isEmpty
     }
 
+    static func clearPersistedSession(in defaults: UserDefaults?) {
+        defaults?.removeObject(forKey: lastScopeKey)
+        defaults?.removeObject(forKey: lastQueryKey)
+    }
+
+    func clearPersistedSession() {
+        rememberedScope = nil
+        lastNormalQuery = ""
+        lastNormalSelectedID = nil
+        lastNormalExpanded = false
+        lastNormalInspectorOpen = false
+        lastNormalFolder = nil
+        lastNormalFolderScope = nil
+        lastNormalFilterFolder = nil
+        lastNormalPanelOptions = FileSearchOptions()
+        lastNormalFileScopeKinds = false
+        lastNormalReturnPoints.removeAll()
+        hasSavedNormalSession = false
+        lastRecordedQuery = nil
+        returnPoints.removeAll()
+        isExpanded = false
+        usesPanelResults = false
+        showsContentInspector = false
+        changingFolder = true
+        folder = nil
+        filterFolder = nil
+        fileScopeKinds = false
+        panelOptions = FileSearchOptions()
+        scope = defaultScope
+        query = ""
+        changingFolder = false
+        activeNameSearch?.set(true)
+        activeNameSearch = nil
+        nameResults = []
+        nameResultsQuery = nil
+        contentResults = []
+        contentResultsQuery = nil
+        rows = []
+        selection = 0
+        Self.clearPersistedSession(in: panelDefaults)
+        syncRecentQueries()
+    }
+
+    func saveSessionForHide() {
+        recordCurrentQuery()
+        guard !inFileDialog else { return }
+        hasSavedNormalSession = true
+        lastNormalSelectedID = selectedRow?.id
+        lastNormalExpanded = isExpanded
+        lastNormalInspectorOpen = showsContentInspector
+        lastNormalFolder = folder
+        lastNormalFolderScope = folder != nil ? effectiveScope : nil
+        lastNormalFilterFolder = filterFolder
+        lastNormalPanelOptions = panelOptions
+        lastNormalFileScopeKinds = fileScopeKinds
+        lastNormalReturnPoints = returnPoints
+        lastNormalQuery = query
+        if folder == nil {
+            // 内容搜索关闭时自动退回 .files 是系统降级，不要覆盖用户原本的偏好，避免日后开启内容搜索时被锁死在“文件”。
+            if searchesContent || effectiveScope != .files {
+                rememberedScope = effectiveScope
+                persistLastScope(effectiveScope)
+            }
+            persistLastQuery(query)
+        } else if let root = returnPoints.first {
+            if searchesContent || root.scope != .files {
+                rememberedScope = root.scope
+                persistLastScope(root.scope)
+            }
+            persistLastQuery(root.query)
+        }
+    }
+
+    private func persistLastScope(_ value: FileSearchScope) {
+        guard let panelDefaults else { return }
+        if (panelDefaults.object(forKey: Self.lastScopeKey) as? Int) != value.rawValue {
+            panelDefaults.set(value.rawValue, forKey: Self.lastScopeKey)
+        }
+    }
+
+    private func persistLastQuery(_ value: String) {
+        guard let panelDefaults else { return }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.count > SearchQueryHistory.maxLength {
+            if panelDefaults.object(forKey: Self.lastQueryKey) != nil {
+                panelDefaults.removeObject(forKey: Self.lastQueryKey)
+            }
+        } else if panelDefaults.string(forKey: Self.lastQueryKey) != value {
+            panelDefaults.set(value, forKey: Self.lastQueryKey)
+        }
+    }
+
+    private func restoredAccessibleFolder(_ saved: FileSearchFolder?) -> FileSearchFolder? {
+        guard let saved else { return nil }
+        let resolved = index.resolvedLocationPath(saved.path)
+        let mounts = SearchVolume.mounted()
+        if let mount = mounts.filter({ $0.contains(resolved) }).max(by: { $0.path.count < $1.path.count }), !mount.isLocal {
+            return FileSearchFolder(path: resolved)
+        }
+        if indexedLocations.contains(where: { $0.share != nil && SearchVolume.contains(saved.path, under: $0.path) }) {
+            return FileSearchFolder(path: resolved)
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        return FileSearchFolder(path: resolved)
+    }
+
+    func selectRow(at index: Int) {
+        restoreFolderSelection = nil
+        guard rows.indices.contains(index) else { return }
+        selection = index
+    }
+
+    private func syncRecentQueries() {
+        let next = queryHistory?.items ?? []
+        if recentQueries != next { recentQueries = next }
+    }
+
+    func finalizeFocusAfterShow(selectAll: Bool) {
+        focusToken += 1
+        if selectAll && !query.isEmpty {
+            selectAllToken += 1
+        }
+    }
+
+    func clearQuery() {
+        recordCurrentQuery()
+        query = ""
+        if !inFileDialog && folder == nil {
+            lastNormalQuery = ""
+            persistLastQuery("")
+        }
+        focusSearch()
+    }
+
+    func applyHistoryQuery(_ text: String) {
+        let cleaned = SearchQueryHistory.normalize(text)
+        guard !cleaned.isEmpty else { return }
+        queryHistoryNav.reset()
+        queryHistoryCursor = nil
+        historyArrowBrowseActive = false
+        query = cleaned
+        focusSearch()
+    }
+
+    func clearQueryHistory() {
+        queryHistory?.clear()
+        queryHistoryNav.reset()
+        queryHistoryCursor = nil
+        historyArrowBrowseActive = false
+        lastRecordedQuery = nil
+        syncRecentQueries()
+        focusSearch()
+    }
+
     func prepareForShow(inFileDialog: Bool = false, isSavePanel: Bool = false,
                         dialogFinderFolder: FinderSearchFolder? = nil, dialogClipboardFolder: URL? = nil,
-                        preserveQuery: Bool = false, openExpanded: Bool = false) {
-        let keptQuery = preserveQuery ? query : ""
+                        preserveQuery: Bool = false, openExpanded: Bool = false,
+                        triggersFocus: Bool = true) {
+        let wasInFileDialog = self.inFileDialog
         self.inFileDialog = inFileDialog
         self.isSavePanel = inFileDialog && isSavePanel
         self.dialogClipboardFolder = inFileDialog ? dialogClipboardFolder : nil
         finderAccessDenied = false
         dialogFolderRows = inFileDialog ? dialogSuggestions(finder: dialogFinderFolder) : []
-        returnPoints.removeAll()
         clearDeferredRefresh()
         dismissExcludedBanner()
+        cancelRename(refocus: false)
+        clearStatusNotice()
+        queryHistoryNav.reset()
+        queryHistoryCursor = nil
+        historyArrowBrowseActive = false
+        lastRecordedQuery = nil
         hoveredPath = nil
+        isNavigatingGrid = false
+        contentInspectorUserDismissed = false
+        contentMatches = nil
+        contentInspectorTermFilter = nil
+        contentInspectorMatchIndex = 0
+        syncRecentQueries()
+
+        if preserveQuery && !inFileDialog {
+            let restoredFolder: FileSearchFolder?
+            let restoredReturnPoints: [ReturnPoint]
+            let keptQuery: String
+            if hasSavedNormalSession, let savedFolder = lastNormalFolder {
+                if let validFolder = restoredAccessibleFolder(savedFolder) {
+                    restoredFolder = validFolder
+                    restoredReturnPoints = lastNormalReturnPoints
+                    keptQuery = lastNormalQuery
+                } else {
+                    restoredFolder = nil
+                    restoredReturnPoints = []
+                    keptQuery = lastNormalReturnPoints.first?.query ?? ""
+                }
+            } else {
+                restoredFolder = nil
+                restoredReturnPoints = []
+                keptQuery = (hasSavedNormalSession || wasInFileDialog)
+                    ? lastNormalQuery
+                    : (!query.isEmpty ? query : lastNormalQuery)
+            }
+
+            let restoredFilterFolder = hasSavedNormalSession ? restoredAccessibleFolder(lastNormalFilterFolder) : nil
+            let restoredOptions = hasSavedNormalSession ? lastNormalPanelOptions : FileSearchOptions()
+            let restoredFileScopeKinds = hasSavedNormalSession ? lastNormalFileScopeKinds : false
+            let targetScope: FileSearchScope = {
+                if let targetFolder = restoredFolder {
+                    let allowed: [FileSearchScope] = searchesContent && FileIndex.indexesContents(in: targetFolder.path)
+                        ? [.all, .files, .contents] : [.files]
+                    if let savedFolderScope = lastNormalFolderScope, allowed.contains(savedFolderScope) { return savedFolderScope }
+                    if let remembered = rememberedScope, allowed.contains(remembered) { return remembered }
+                    return allowed.contains(defaultScope) ? defaultScope : .files
+                }
+                return resolvedNormalScope()
+            }()
+
+            let hasRestoredFilters = restoredOptions.hasFilters || restoredFilterFolder != nil
+            let targetExpanded = openExpanded || (hasSavedNormalSession && lastNormalExpanded
+                && (!keptQuery.isEmpty || hasRestoredFilters || restoredFolder != nil))
+            let targetInspector = targetExpanded && hasSavedNormalSession && lastNormalInspectorOpen
+                && searchesContent && targetScope != .system
+
+            let canReuseLiveState = !wasInFileDialog
+                && folder?.path == restoredFolder?.path
+                && filterFolder?.path == restoredFilterFolder?.path
+                && effectiveScope == targetScope
+                && query == keptQuery
+                && panelOptions == restoredOptions
+                && fileScopeKinds == restoredFileScopeKinds
+                && isExpanded == targetExpanded
+                && (!rows.isEmpty || (keptQuery.isEmpty && !hasRestoredFilters && restoredFolder == nil))
+
+            openedDirectlyExpanded = openExpanded || targetExpanded
+            isExpanded = targetExpanded
+            usesPanelResults = targetExpanded
+            returnPoints = restoredReturnPoints
+
+            if canReuseLiveState {
+                changingFolder = true
+                folder = restoredFolder
+                filterFolder = restoredFilterFolder
+                fileScopeKinds = restoredFileScopeKinds
+                panelOptions = restoredOptions
+                scope = targetScope
+                changingFolder = false
+                refreshFolderCoverage()
+                updateFeatures()
+                if let id = lastNormalSelectedID, let idx = rows.firstIndex(where: { $0.id == id }) {
+                    selection = idx
+                }
+                restoreFolderSelection = lastNormalSelectedID
+                if !keptQuery.isEmpty || folder != nil || hasPanelFilters {
+                    searchNames(resetSelection: false)
+                    scheduleContentSearch()
+                } else {
+                    merge(resetSelection: false)
+                }
+                showsContentInspector = targetInspector
+                if showsContentInspector {
+                    refreshContentInspectorForSelection(immediate: true)
+                }
+                if triggersFocus { focusToken += 1 }
+            } else {
+                showsContentInspector = false
+                changingFolder = true
+                fileScopeKinds = restoredFileScopeKinds
+                panelOptions = restoredOptions
+                filterFolder = restoredFilterFolder
+                changingFolder = false
+                navigate(to: restoredFolder?.path, query: keptQuery, scope: targetScope, selecting: lastNormalSelectedID,
+                         triggersFocus: triggersFocus)
+                showsContentInspector = targetInspector
+            }
+            if triggersFocus && !keptQuery.isEmpty {
+                selectAllToken += 1
+            }
+            return
+        }
+
+        returnPoints.removeAll()
+        openedDirectlyExpanded = openExpanded
         isExpanded = openExpanded
         usesPanelResults = openExpanded
+        showsContentInspector = false
         changingFolder = true
         fileScopeKinds = false
         panelOptions = FileSearchOptions()
         filterFolder = nil
         changingFolder = false
-        navigate(to: nil, query: keptQuery, scope: .files, selecting: nil)
-        if preserveQuery && !keptQuery.isEmpty {
-            selectAllToken += 1
+        let resetScope: FileSearchScope = if inFileDialog {
+            searchesContent ? .all : .files
+        } else {
+            defaultScope
         }
+        navigate(to: nil, query: "", scope: resetScope, selecting: nil, triggersFocus: triggersFocus)
     }
 
     private func dialogSuggestions(finder: FinderSearchFolder?) -> [LauncherRow] {
@@ -1386,7 +1831,121 @@ final class FileSearchModel: ObservableObject {
                 scheduleContentSearch()
             }
         }
+        if isExpanded {
+            if expandedViewMode == .gallery { merge(resetSelection: false) }
+            refreshContentInspectorForSelection(immediate: true)
+        } else {
+            if expandedViewMode == .gallery { merge(resetSelection: false) }
+            cancelContentInspectorLoad()
+        }
         focusSearch()
+    }
+
+    var canUseGalleryView: Bool {
+        isExpanded && effectiveScope != .system && !showsPinnedFolders && !inFileDialog
+    }
+
+    var isGalleryViewActive: Bool {
+        canUseGalleryView && expandedViewMode == .gallery
+    }
+
+    func toggleContentInspector() {
+        guard isExpanded && effectiveScope != .system else { return }
+        showsContentInspector.toggle()
+        contentInspectorUserDismissed = !showsContentInspector
+        focusSearch()
+    }
+
+    func dismissContentInspector() {
+        showsContentInspector = false
+        contentInspectorUserDismissed = true
+        focusSearch()
+    }
+
+    func toggleContentInspectorTerm(_ term: String) {
+        if contentInspectorTermFilter?.caseInsensitiveCompare(term) == .orderedSame {
+            contentInspectorTermFilter = nil
+        } else {
+            contentInspectorTermFilter = term
+        }
+        contentInspectorMatchIndex = 0
+    }
+
+    func cycleContentContextRadius() {
+        contentContextRadius = (contentContextRadius + 1) % 3
+        contentMatchCache.removeAll()
+        refreshContentInspectorForSelection(immediate: true)
+    }
+
+    func stepContentMatch(_ delta: Int) {
+        guard let matches = contentMatches, matches.path == selectedResult?.path else { return }
+        let list: [ContentDocumentMatches.Occurrence]
+        if let term = contentInspectorTermFilter {
+            list = matches.occurrences.filter { occ in
+                occ.matchedTerms.contains { $0.caseInsensitiveCompare(term) == .orderedSame }
+            }
+        } else {
+            list = matches.occurrences
+        }
+        guard !list.isEmpty else { return }
+        contentInspectorMatchIndex = (contentInspectorMatchIndex + delta + list.count) % list.count
+    }
+
+    private func cancelContentInspectorLoad() {
+        pendingContentMatchWork?.cancel()
+        pendingContentMatchWork = nil
+        contentMatchCancelled.set(true)
+        contentMatchCancelled = Locked(false)
+        if loadingContentMatches { loadingContentMatches = false }
+    }
+
+    private func refreshContentInspectorForSelection(immediate: Bool = false) {
+        cancelContentInspectorLoad()
+        guard isExpanded, !isPreviewing, effectiveScope != .system, let result = selectedResult else {
+            if contentMatches != nil { contentMatches = nil }
+            return
+        }
+        if result.snippet != nil, !showsContentInspector, !contentInspectorUserDismissed {
+            showsContentInspector = true
+            return
+        }
+        guard showsContentInspector else { return }
+        let terms = contentHighlightTerms
+        guard !terms.isEmpty, !result.isDirectory else {
+            contentMatches = nil
+            contentInspectorMatchIndex = 0
+            return
+        }
+        let cacheKey = "\(result.path)|\(terms.joined(separator: "\u{1F}"))|\(contentContextRadius)"
+        if let cached = contentMatchCache[cacheKey] {
+            contentMatches = cached
+            contentInspectorMatchIndex = 0
+            loadingContentMatches = false
+            return
+        }
+        loadingContentMatches = true
+        let cancelled = contentMatchCancelled
+        let path = result.path
+        let radius = contentContextRadius
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !cancelled.get() else { return }
+            self.contentIndex.documentMatches(forPath: path, terms: terms, contextRadius: radius, cancelled: cancelled) { [weak self] loaded in
+                guard let self, self.contentMatchCancelled === cancelled else { return }
+                self.loadingContentMatches = false
+                if let loaded {
+                    if self.contentMatchCache.count >= 8 { self.contentMatchCache.removeAll(keepingCapacity: true) }
+                    self.contentMatchCache[cacheKey] = loaded
+                }
+                self.contentMatches = loaded
+                self.contentInspectorMatchIndex = 0
+            }
+        }
+        pendingContentMatchWork = work
+        if immediate {
+            work.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55), execute: work)
+        }
     }
 
     func focusSearch() { focusToken += 1 }
@@ -1501,15 +2060,146 @@ final class FileSearchModel: ObservableObject {
     }
 
     func cancelSearch() {
-        if isPreviewing { closeQuickLook() }
-        else if isExpanded { toggleExpanded() }
+        if isRenaming { cancelRename() }
+        else if isPreviewing { closeQuickLook() }
         else if folder != nil { leaveFolder() }
+        else if isExpanded && !openedDirectlyExpanded { toggleExpanded() }
         else { onClose() }
+    }
+
+    func recordCurrentQuery() {
+        guard folder == nil else { return }
+        let normalized = SearchQueryHistory.normalize(query)
+        guard SearchQueryHistory.isRecordable(normalized), normalized != lastRecordedQuery else { return }
+        queryHistory?.record(normalized)
+        lastRecordedQuery = normalized
+        syncRecentQueries()
+    }
+
+    @discardableResult
+    func recallQueryHistory(older: Bool) -> Bool {
+        guard !isRenaming, !isPreviewing, let items = queryHistory?.items, !items.isEmpty else { return false }
+        let next = older
+            ? queryHistoryNav.stepOlder(currentQuery: query, in: items)
+            : queryHistoryNav.stepNewer(in: items)
+        guard let next else { return false }
+        isApplyingHistoryQuery = true
+        query = next
+        isApplyingHistoryQuery = false
+        queryHistoryCursor = queryHistoryNav.cursor
+        historyArrowBrowseActive = queryHistoryNav.isActive
+        focusToken += 1
+        return true
+    }
+
+    var queryHistoryTotalCount: Int { queryHistory?.items.count ?? 0 }
+
+    func beginRenameSelected() {
+        guard let result = selectedResult else { return }
+        beginRename(result)
+    }
+
+    func beginRename(_ result: FileSearchResult) {
+        guard !inFileDialog, !isPreviewing,
+              let position = rows.firstIndex(where: { $0.id == .file(result.path) }) else { return }
+        selection = position
+        cancelDelete()
+        pendingSelectionAction = nil
+        renameError = nil
+        renameDraft = (result.path as NSString).lastPathComponent
+        renamingPath = result.path
+        renameFocusToken += 1
+    }
+
+    func commitRename() {
+        guard let oldPath = renamingPath else { return }
+        switch FileRename.perform(at: oldPath, toNewName: renameDraft) {
+        case .success(nil):
+            cancelRename(refocus: true)
+        case .success(let outcome?):
+            applyRenamedOutcome(outcome)
+            cancelRename(refocus: true)
+            showStatusNotice(L("已重命名为“%@”", outcome.newName))
+        case .failure(let error):
+            renameError = error.localizedDescription
+            renameFocusToken += 1
+        }
+    }
+
+    func cancelRename(refocus: Bool = true) {
+        guard renamingPath != nil || renameError != nil else { return }
+        renamingPath = nil
+        renameDraft = ""
+        renameError = nil
+        if refocus { focusToken += 1 }
+    }
+
+    private func applyRenamedOutcome(_ outcome: FileRename.Outcome) {
+        let oldPrefix = outcome.oldPath.hasSuffix("/") ? outcome.oldPath : outcome.oldPath + "/"
+        func rewritten(_ item: FileSearchResult) -> FileSearchResult {
+            if item.path == outcome.oldPath {
+                return FileSearchResult(
+                    path: outcome.newPath,
+                    name: outcome.newName,
+                    isDirectory: item.isDirectory,
+                    score: item.score,
+                    snippet: item.snippet,
+                    nameRank: item.nameRank,
+                    canSearchInside: item.canSearchInside,
+                    metadata: FileSearchMetadata.read(outcome.newPath) ?? item.metadata,
+                    isHomophone: item.isHomophone
+                )
+            }
+            if item.path.hasPrefix(oldPrefix) {
+                let updatedPath = outcome.newPath + "/" + String(item.path.dropFirst(oldPrefix.count))
+                return FileSearchResult(
+                    path: updatedPath,
+                    name: item.name,
+                    isDirectory: item.isDirectory,
+                    score: item.score,
+                    snippet: item.snippet,
+                    nameRank: item.nameRank,
+                    canSearchInside: item.canSearchInside,
+                    metadata: item.metadata,
+                    isHomophone: item.isHomophone
+                )
+            }
+            return item
+        }
+        nameResults = nameResults.map(rewritten)
+        contentResults = contentResults.map(rewritten)
+        contentMatchCache.removeAll()
+        thumbnailCache.clear()
+        history?.rename(from: outcome.oldPath, to: outcome.newPath)
+        merge(resetSelection: false)
+        if let idx = rows.firstIndex(where: { $0.id == .file(outcome.newPath) }) {
+            selection = idx
+        }
+        refreshContentInspectorForSelection(immediate: true)
+        index.refresh(folder: outcome.parentPath)
+    }
+
+    func showStatusNotice(_ message: String) {
+        statusNoticeTimeout?.cancel()
+        statusNotice = message
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.statusNotice == message else { return }
+            self.statusNotice = nil
+            self.statusNoticeTimeout = nil
+        }
+        statusNoticeTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
+    }
+
+    private func clearStatusNotice() {
+        statusNoticeTimeout?.cancel()
+        statusNoticeTimeout = nil
+        if statusNotice != nil { statusNotice = nil }
     }
 
 
     private func navigate(to path: String?, query text: String, scope requested: FileSearchScope, selecting: LauncherRow.ID?,
-                          limit: Int? = nil) {
+                          limit: Int? = nil, triggersFocus: Bool = true) {
         changingFolder = true
         folder = path.map(FileSearchFolder.init(path:))
         scope = availableScopes.contains(requested) ? requested : .files
@@ -1527,7 +2217,7 @@ final class FileSearchModel: ObservableObject {
         } else {
             restoreFolderSelection = selecting
         }
-        focusToken += 1
+        if triggersFocus { focusToken += 1 }
     }
 
     /// 打了字时从第一条选起；文件有变化重新搜时，选中的那条不动
@@ -1554,8 +2244,12 @@ final class FileSearchModel: ObservableObject {
             self.nameResultsQuery = self.query
             self.merge(resetSelection: resetSelection)
             if let id = self.restoreFolderSelection {
-                self.restoreFolderSelection = nil
-                if let i = self.rows.firstIndex(where: { $0.id == id }) { self.selection = i }
+                if let i = self.rows.firstIndex(where: { $0.id == id }) {
+                    self.selection = i
+                    self.restoreFolderSelection = nil
+                } else if !self.searchingContent {
+                    self.restoreFolderSelection = nil
+                }
             }
             self.finishSelectionAction()
             // 扫盘时同一个查询可连续收到多批更新。先显示已找到的结果，再补一次最新的。
@@ -1604,6 +2298,10 @@ final class FileSearchModel: ObservableObject {
                 self.contentResultsQuery = q
                 self.searchingContent = false
                 self.merge(resetSelection: false)
+                if let id = self.restoreFolderSelection {
+                    self.restoreFolderSelection = nil
+                    if let i = self.rows.firstIndex(where: { $0.id == id }) { self.selection = i }
+                }
                 self.finishSelectionAction()
                 if self.contentNeedsRefresh && self.isShown { self.scheduleContentSearch() }
             }
@@ -1627,6 +2325,7 @@ final class FileSearchModel: ObservableObject {
                 selection = 0
                 closeQuickLook()
             }
+            refreshContentInspectorForSelection()
         }
         if inFileDialog && showsHomeFolders {
             hasMoreResults = false
@@ -1639,11 +2338,26 @@ final class FileSearchModel: ObservableObject {
             return
         }
         let rawNamesFound = nameResultsQuery == query ? nameResults : []
+        let dialogAugmentedNames: [FileSearchResult] = {
+            guard inFileDialog && !showsHomeFolders && !nameHighlightTerms.isEmpty,
+                  folder == nil, filterFolder == nil, parsedQuery.filters.isEmpty,
+                  panelOptions.kinds.isEmpty, panelOptions.modified == .any, panelOptions.size == .any else { return rawNamesFound }
+            var existing = Set(rawNamesFound.map(\.path))
+            var extras: [FileSearchResult] = []
+            for row in dialogFolderRows {
+                guard case .dialogFolder(let folder, _) = row,
+                      !existing.contains(folder.path),
+                      TextHighlight.unmatchedTerms(in: folder.name, terms: nameHighlightTerms, includePinyin: true).isEmpty else { continue }
+                existing.insert(folder.path)
+                extras.append(FileSearchResult(path: folder.path, name: folder.name, isDirectory: true, score: 950, canSearchInside: true))
+            }
+            return extras + rawNamesFound
+        }()
         let namesFound: [FileSearchResult] = if inFileDialog && isSavePanel && panelOptions.order == .relevance {
             // 存储面板主要为了选保存目录，同相关度列表里把文件夹排在前面。
-            rawNamesFound.filter(\.canSearchInside) + rawNamesFound.filter { !$0.canSearchInside }
+            dialogAugmentedNames.filter(\.canSearchInside) + dialogAugmentedNames.filter { !$0.canSearchInside }
         } else {
-            rawNamesFound
+            dialogAugmentedNames
         }
         let contentsFound = searchesTextForQuery && contentResultsQuery == query ? contentResults : []
         if usesPanelResults {
@@ -1685,7 +2399,8 @@ final class FileSearchModel: ObservableObject {
             hasMoreResults = ordered.count > pageLimit
             files = Array(ordered.prefix(pageLimit))
         }
-        rows = featureResults.map(LauncherRow.feature) + files.map(LauncherRow.file)
+        let leadingFeatures = isGalleryViewActive ? [] : featureResults.map(LauncherRow.feature)
+        rows = leadingFeatures + files.map(LauncherRow.file)
     }
 
     #if DEBUG
@@ -1725,6 +2440,7 @@ final class FileSearchModel: ObservableObject {
         guard isPreviewing else { return }
         isPreviewing = false
         if refocus { focusToken += 1 }
+        refreshContentInspectorForSelection(immediate: true)
     }
 
     func handleFolderKey(_ event: NSEvent) -> Bool {
@@ -1742,7 +2458,46 @@ final class FileSearchModel: ObservableObject {
     }
 
     func handlePanelKey(_ event: NSEvent) -> Bool {
+        guard !isRenaming else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if modifiers == .option && (event.keyCode == KeyCode.upArrow || event.keyCode == KeyCode.downArrow) {
+            if !isPreviewing, recallQueryHistory(older: event.keyCode == KeyCode.upArrow) {
+                return true
+            }
+        }
+        if modifiers.isEmpty && event.keyCode == KeyCode.f2 {
+            if !inFileDialog && !isPreviewing && selectedResult != nil {
+                if !event.isARepeat { beginRenameSelected() }
+                return true
+            }
+        }
+        if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "c",
+           let result = selectedResult {
+            if !event.isARepeat {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(result.path, forType: .string)
+                showStatusNotice(L("已复制路径"))
+            }
+            return true
+        }
+        if isExpanded && effectiveScope != .system {
+            if modifiers == .command && event.keyCode == KeyCode.one && canUseGalleryView {
+                if !event.isARepeat { expandedViewMode = .list }
+                return true
+            }
+            if modifiers == .command && event.keyCode == KeyCode.two && canUseGalleryView {
+                if !event.isARepeat { expandedViewMode = .gallery }
+                return true
+            }
+            if modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "i" {
+                if !event.isARepeat { toggleContentInspector() }
+                return true
+            }
+            if showsContentInspector && event.keyCode == KeyCode.f3 && (modifiers.isEmpty || modifiers == .shift) {
+                stepContentMatch(modifiers == .shift ? -1 : 1)
+                return true
+            }
+        }
         if event.keyCode == KeyCode.o, modifiers == .control || modifiers == .command {
             if !event.isARepeat { onShowResultMenu() }
             return true
@@ -1752,7 +2507,7 @@ final class FileSearchModel: ObservableObject {
             return true
         }
         if isExpanded && modifiers.isEmpty && event.keyCode == KeyCode.escape {
-            if !event.isARepeat { toggleExpanded() }
+            if !event.isARepeat { cancelSearch() }
             return true
         }
         if isExpanded && !isPreviewing && modifiers.isEmpty && (event.keyCode == KeyCode.pageUp || event.keyCode == KeyCode.pageDown) {
@@ -1797,15 +2552,52 @@ final class FileSearchModel: ObservableObject {
     }
 
     func move(_ delta: Int) {
+        guard !isRenaming else { return }
         restoreFolderSelection = nil
+        if delta == -1, !isPreviewing {
+            let emptyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if emptyQuery && (rows.isEmpty || (selection == 0 && !inFileDialog)) {
+                if recallQueryHistory(older: true) { return }
+            } else if historyArrowBrowseActive && selection == 0 {
+                if recallQueryHistory(older: true) { return }
+            }
+        } else if delta == 1, !isPreviewing, historyArrowBrowseActive {
+            if rows.isEmpty {
+                if recallQueryHistory(older: false) { return }
+            } else {
+                historyArrowBrowseActive = false
+            }
+        }
         guard !rows.isEmpty else { return }
         if isPreviewing {
             if let next = adjacentPreviewIndex(delta) { selection = next }
+        } else if isGalleryViewActive && (delta == 1 || delta == -1) {
+            isNavigatingGrid = true
+            let step = max(1, galleryColumns)
+            selection = min(max(selection + delta * step, 0), rows.count - 1)
         } else if delta == 1 || delta == -1 {
             selection = (selection + delta + rows.count) % rows.count
         } else {
             selection = min(max(selection + delta, 0), rows.count - 1)
         }
+    }
+
+    func exitGridNavigation() {
+        isNavigatingGrid = false
+    }
+
+    func handleGalleryHorizontalMove(_ delta: Int) -> Bool {
+        guard isGalleryViewActive, !isPreviewing, !isRenaming, !rows.isEmpty else { return false }
+        let emptyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard emptyQuery || isNavigatingGrid else { return false }
+        if delta < 0 && selection == 0 && !emptyQuery {
+            // 回到第 0 项后再按 ← 退出网格导航，把光标控制权还给搜索框。
+            isNavigatingGrid = false
+            return false
+        }
+        isNavigatingGrid = true
+        selection = min(max(selection + delta, 0), rows.count - 1)
+        return true
     }
 
     func selectBoundary(first: Bool) {
@@ -1928,7 +2720,8 @@ final class FileSearchModel: ObservableObject {
         return FileContextMenu.make(for: result, inFileDialog: inFileDialog, pinItem: pinItem,
                                     excludeFolderItem: excludeFolderItem,
                                     searchInside: { [weak self] in self?.searchInside(result) },
-                                    preview: { [weak self] in self?.showQuickLook(result) }) { [weak self] action in
+                                    preview: { [weak self] in self?.showQuickLook(result) },
+                                    rename: inFileDialog ? nil : { [weak self] in self?.beginRename(result) }) { [weak self] action in
             self?.onAction(result, action)
         }
     }
@@ -2128,8 +2921,9 @@ struct FileSearchView: View {
     static let fileTypeAreaHeight = gap + FileSearchTypeCapsule.height
     static let minimumResultAreaHeight = gap + rowHeight + listPadding * 2 + footerHeight
 
-    static func compactHeaderHeight(inFolder: Bool, typeAreaHeight: CGFloat, hasExcludedBanner: Bool = false) -> CGFloat {
-        capsuleHeight + (inFolder ? folderBarHeight : 0) + (hasExcludedBanner ? excludedBannerHeight : 0) + typeAreaHeight
+    static func compactHeaderHeight(inFolder: Bool, typeAreaHeight: CGFloat, hasExcludedBanner: Bool = false, hasRenameError: Bool = false) -> CGFloat {
+        capsuleHeight + (inFolder ? folderBarHeight : 0) + (hasExcludedBanner ? excludedBannerHeight : 0)
+            + (hasRenameError ? excludedBannerHeight : 0) + typeAreaHeight
     }
 
     static func height(resultCount: Int, hasSectionHeader: Bool, showsStatus: Bool, previewing: Bool = false,
@@ -2212,7 +3006,7 @@ struct FileSearchView: View {
 
     private var searchHeader: some View {
         let expanded = model.isExpanded
-        let hasSubbar = model.folder != nil || model.excludedBanner != nil
+        let hasSubbar = model.folder != nil || model.excludedBanner != nil || model.renameError != nil
         let capsule = RoundedRectangle(cornerRadius: hasSubbar ? 16 : Self.capsuleHeight / 2, style: .continuous)
         return VStack(spacing: 0) {
             inputRow
@@ -2246,15 +3040,51 @@ struct FileSearchView: View {
                             .help(banner.path)
                         Spacer(minLength: 8)
                         if banner.parentPath != nil {
-                            Button(L("改成上一级")) { model.broadenExcludedFolderToParent() }
-                                .buttonStyle(.chip())
-                                .font(.caption)
-                        }
-                        Button(L("撤销")) { model.undoExcludedFolder() }
+                            Button { model.broadenExcludedFolderToParent() } label: {
+                                Text(L("改成上一级"))
+                                    .font(.caption)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 22)
+                            }
                             .buttonStyle(.chip())
-                            .font(.caption)
+                            .fixedSize()
+                        }
+                        Button { model.undoExcludedFolder() } label: {
+                            Text(L("撤销"))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 22)
+                        }
+                        .buttonStyle(.chip())
+                        .fixedSize()
                     }
                     .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .frame(maxHeight: .infinity)
+                }
+                .frame(height: Self.excludedBannerHeight)
+            }
+            if let error = model.renameError {
+                VStack(spacing: 0) {
+                    Divider().padding(.horizontal, 14)
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        Button { model.cancelRename() } label: {
+                            Text(L("取消"))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 22)
+                        }
+                        .buttonStyle(.chip())
+                        .fixedSize()
+                    }
+                    .font(.system(size: 12))
                     .padding(.horizontal, 16)
                     .frame(maxHeight: .infinity)
                 }
@@ -2301,8 +3131,54 @@ struct FileSearchView: View {
                     onMove: { model.move($0) },
                     onSubmit: { model.openSelected() },
                     onCancel: { model.cancelSearch() },
-                    onTab: model.availableScopes.count > 1 ? { model.cycleScope(reverse: $0) } : nil
+                    onTab: model.availableScopes.count > 1 ? { model.cycleScope(reverse: $0) } : nil,
+                    onHorizontalMove: { model.handleGalleryHorizontalMove($0) },
+                    onFocusClick: { model.exitGridNavigation() }
                 )
+                if let cursor = model.queryHistoryCursor, model.queryHistoryTotalCount > 0 {
+                    Text(L("历史 %ld/%ld", cursor + 1, model.queryHistoryTotalCount))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .fixedSize()
+                        .help(L("按 ⌥↑ / ⌥↓ 切换搜索词历史"))
+                }
+                if !model.query.isEmpty && !model.isRenaming {
+                    Button {
+                        model.clearQuery()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(HoverIconStyle(color: .primary))
+                    .accessibilityLabel(L("清空搜索词"))
+                    .help(L("清空搜索词"))
+                } else if !model.isRenaming && !model.inFileDialog && !model.recentQueries.isEmpty {
+                    Menu {
+                        ForEach(Array(model.recentQueries.prefix(10)), id: \.self) { recent in
+                            Button(recent) {
+                                model.applyHistoryQuery(recent)
+                            }
+                        }
+                        Divider()
+                        Button(L("清空搜索历史"), role: .destructive) {
+                            model.clearQueryHistory()
+                        }
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .opacity(0.7)
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel(L("最近搜索"))
+                    .help(L("最近搜索（空框按 ↑ 或随时按 ⌥↑）"))
+                }
                 if model.folder == nil && model.searchesNames {
                     FileSearchIndexingSpinner(index: index)
                 }
@@ -2331,6 +3207,37 @@ struct FileSearchView: View {
         let visible = model.showsPanelFilters
         let title = visible ? L("隐藏筛选") : L("显示筛选")
         return HStack(spacing: 4) {
+            if model.canUseGalleryView {
+                let isGallery = model.expandedViewMode == .gallery
+                let modeHelp = isGallery ? L("切换到列表视图（⌘1）") : L("切换到图片画廊视图（⌘2）")
+                Button {
+                    model.expandedViewMode = isGallery ? .list : .gallery
+                    model.focusSearch()
+                } label: {
+                    Image(systemName: isGallery ? "list.bullet" : "square.grid.2x2")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.searchPanelTool(active: isGallery))
+                .accessibilityLabel(isGallery ? L("列表视图") : L("画廊视图"))
+                .help(modeHelp)
+            }
+
+            if model.searchesContent {
+                let inspectorActive = model.showsContentInspector
+                let inspectorTitle = inspectorActive ? L("隐藏正文命中预览") : L("正文命中预览")
+                Button {
+                    model.toggleContentInspector()
+                } label: {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.searchPanelTool(active: inspectorActive))
+                .accessibilityLabel(inspectorTitle)
+                .help("\(inspectorTitle)  ⌘I")
+            }
+
             Menu {
                 Picker(L("排序"), selection: $model.panelOptions.order) {
                     ForEach(FileSearchOrder.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -2367,6 +3274,12 @@ struct FileSearchView: View {
             let wide = geometry.size.width >= Self.sidebarBreakpoint
             let top = model.filtersOnTop || !wide
             let showsFilters = model.showsPanelFilters && model.effectiveScope != .system
+            let showsInspector = model.showsContentInspector
+                && !model.isPreviewing
+                && model.effectiveScope != .system
+                && geometry.size.width >= Self.sidebarBreakpoint
+                && model.selectedResult != nil
+            let inspectorWidth = min(330, max(250, geometry.size.width * 0.34))
             VStack(spacing: 0) {
                 if showsFilters && top {
                     FileSearchPanelControls(model: model, onTop: true, canShowSidebar: wide)
@@ -2379,6 +3292,11 @@ struct FileSearchView: View {
                         Divider()
                     }
                     searchBody.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if showsInspector, let selected = model.selectedResult {
+                        Divider()
+                        ContentMatchInspectorView(model: model, result: selected)
+                            .frame(width: inspectorWidth)
+                    }
                 }
             }
         }
@@ -2389,8 +3307,12 @@ struct FileSearchView: View {
             FileQuickLook(model: model, result: result)
         } else if !model.rows.isEmpty {
             GeometryReader { geometry in
-                resultList(compact: geometry.size.width < (model.isExpanded ? 760 : 500), viewportHeight: geometry.size.height,
-                           fileColumns: fileColumns(for: geometry.size.width))
+                if model.isGalleryViewActive {
+                    FileSearchGalleryView(model: model, viewportWidth: geometry.size.width)
+                } else {
+                    resultList(compact: geometry.size.width < (model.isExpanded ? 760 : 500), viewportHeight: geometry.size.height,
+                               fileColumns: fileColumns(for: geometry.size.width))
+                }
             }
         } else if model.isExpanded {
             GeometryReader { geometry in
@@ -2575,10 +3497,12 @@ struct FileSearchView: View {
     }
 
     private func fileRow(_ result: FileSearchResult, position: Int, compact: Bool, columns: FileResultColumns) -> some View {
+        let isRenamingRow = model.renamingPath == result.path
         let row = FileResultRow(
             model: model,
             result: result,
             isSelected: position == model.selection,
+            isRenaming: isRenamingRow,
             confirmingDelete: model.confirmingDelete == result.path,
             expanded: model.isExpanded,
             inFileDialog: model.inFileDialog,
@@ -2591,21 +3515,28 @@ struct FileSearchView: View {
             columns: columns
         )
         return Group {
-            if model.isExpanded {
+            if isRenamingRow {
+                row
+            } else if model.isExpanded {
                 row.onTapGesture(count: 2) {
-                    model.selection = position
+                    if model.isRenaming { model.cancelRename(refocus: false) }
+                    model.selectRow(at: position)
                     model.openSelected(clicked: result)
                 }
-                .simultaneousGesture(TapGesture().onEnded { model.selection = position })
+                .simultaneousGesture(TapGesture().onEnded {
+                    if model.isRenaming { model.cancelRename(refocus: false) }
+                    model.selectRow(at: position)
+                })
             } else {
                 row.onTapGesture {
-                    model.selection = position
+                    if model.isRenaming { model.cancelRename(refocus: false) }
+                    model.selectRow(at: position)
                     model.openSelected(clicked: result)
                 }
             }
         }
         .onDrag { NSItemProvider(object: result.fileURL as NSURL) }
-        .overlay(ContextMenuArea { model.contextMenu(for: result) })
+        .overlay(ContextMenuArea { isRenamingRow ? nil : model.contextMenu(for: result) })
     }
 
     private func columnHeaders(_ columns: FileResultColumns) -> some View {
@@ -2678,10 +3609,16 @@ struct FileSearchView: View {
                 searchButton(L("取消固定"), key: nil, symbol: "pin.slash", showTitle: !iconOnly) { model.unpinProject(project.path) }
             }
             Spacer(minLength: 0)
-            if !iconOnly && !model.rows.isEmpty {
+            if let notice = model.statusNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else if !iconOnly && !model.rows.isEmpty {
                 KeyHint(key: "Enter", action: model.showsPinnedFolders ? L("在此搜索") : model.inFileDialog ? L("前往文件夹") : L("打开"))
             }
-            if detailed, model.selectedResult != nil {
+            if model.statusNotice == nil, detailed, model.selectedResult != nil {
                 KeyHint(key: "Ctrl+Enter", action: L("在访达中显示"))
             }
             if model.hasDeferredRefresh {
@@ -2703,7 +3640,7 @@ struct FileSearchView: View {
                 searchesContent: model.searchesContent && [.all, .contents].contains(model.effectiveScope),
                 detailed: detailed,
                 hasMultipleScopes: model.availableScopes.count > 1,
-                isExpanded: model.isExpanded,
+                isExpanded: model.isExpanded && !model.openedDirectlyExpanded,
                 inFolder: model.folder != nil
             )
         }
@@ -2825,49 +3762,104 @@ private struct FileSearchEmptyStatus: View {
 
     private var card: RoundedRectangle { RoundedRectangle(cornerRadius: 16, style: .continuous) }
 
+    private var showsRecentChips: Bool {
+        model.isExpanded
+            && !model.inFileDialog
+            && model.folder == nil
+            && !model.hasPanelFilters
+            && model.effectiveScope != .system
+            && !model.waitingForNames
+            && !model.searchingContent
+            && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !model.recentQueries.isEmpty
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            if model.waitingForNames || model.searchingContent {
-                ProgressView().controlSize(.small)
-                Text(L("正在搜索…"))
-            } else if model.needsLongerQuery || (model.effectiveScope == .contents && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                Image(systemName: "text.magnifyingglass").foregroundStyle(.tertiary)
-                Text(model.hasOnlyFileFilters || model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                     ? L("输入要在文件内容里查找的关键词") : L("至少输入两个汉字或三个字母才搜内容"))
-            } else if model.effectiveScope == .contents && contentIndex.pendingCount > 0 {
-                ProgressView().controlSize(.small)
-                Text(L("正在读取文件内容，结果可能还不全…"))
-            } else if model.searchesNames, let directory = model.directoryStatus {
-                Image(systemName: directory == .unavailable ? "folder.badge.questionmark" : "folder").foregroundStyle(.tertiary)
-                switch directory {
-                case .partial: Text(L("部分子文件夹无法读取，其余位置没有匹配项"))
-                case .outsideFolder: Text(L("这个路径在当前搜索范围之外"))
-                case .unavailable: Text(L("无法打开这个文件夹，请检查路径或访问权限"))
-                case .listing: Text(L("这个文件夹里没有匹配的项目"))
-                case .offline: Text(L("共享已离线，用访达重新连接"))
-                case .indexing: Text(L("正在收录共享中的文件…"))
+        VStack(spacing: 14) {
+            HStack(spacing: 10) {
+                if model.waitingForNames || model.searchingContent {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在搜索…"))
+                } else if model.needsLongerQuery || (model.effectiveScope == .contents && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    Image(systemName: "text.magnifyingglass").foregroundStyle(.tertiary)
+                    Text(model.hasOnlyFileFilters || model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                         ? L("输入要在文件内容里查找的关键词") : L("至少输入两个汉字或三个字母才搜内容"))
+                } else if model.effectiveScope == .contents && contentIndex.pendingCount > 0 {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在读取文件内容，结果可能还不全…"))
+                } else if model.searchesNames, let directory = model.directoryStatus {
+                    Image(systemName: directory == .unavailable ? "folder.badge.questionmark" : "folder").foregroundStyle(.tertiary)
+                    switch directory {
+                    case .partial: Text(L("部分子文件夹无法读取，其余位置没有匹配项"))
+                    case .outsideFolder: Text(L("这个路径在当前搜索范围之外"))
+                    case .unavailable: Text(L("无法打开这个文件夹，请检查路径或访问权限"))
+                    case .listing: Text(L("这个文件夹里没有匹配的项目"))
+                    case .offline: Text(L("共享已离线，用访达重新连接"))
+                    case .indexing: Text(L("正在收录共享中的文件…"))
+                    }
+                } else if model.folder == nil && index.isIndexing && model.searchesNames {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在建立索引，马上就好…"))
+                } else if model.folder == nil && index.isScanningDrives && model.searchesNames {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在扫描外接硬盘，结果可能还不全…"))
+                } else if model.effectiveScope == .contents && model.searchFolder != nil {
+                    Image(systemName: "folder").foregroundStyle(.tertiary)
+                    Text(L("此范围内没有匹配的已收录正文"))
+                } else if model.folder != nil {
+                    Image(systemName: "folder").foregroundStyle(.tertiary)
+                    Text(L("此文件夹及子文件夹中没有匹配项"))
+                } else if model.hasPanelFilters {
+                    Image(systemName: "line.3.horizontal.decrease.circle").foregroundStyle(.tertiary)
+                    Text(L("没有匹配筛选条件的项目"))
+                } else if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
+                    Text(model.effectiveScope == .contents ? L("输入要在文件内容里查找的关键词") : L("输入关键词或选择筛选条件"))
+                } else {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
+                    Text(L("没有找到，换个关键词或试试拼音首字母"))
                 }
-            } else if model.folder == nil && index.isIndexing && model.searchesNames {
-                ProgressView().controlSize(.small)
-                Text(L("正在建立索引，马上就好…"))
-            } else if model.folder == nil && index.isScanningDrives && model.searchesNames {
-                ProgressView().controlSize(.small)
-                Text(L("正在扫描外接硬盘，结果可能还不全…"))
-            } else if model.effectiveScope == .contents && model.searchFolder != nil {
-                Image(systemName: "folder").foregroundStyle(.tertiary)
-                Text(L("此范围内没有匹配的已收录正文"))
-            } else if model.folder != nil {
-                Image(systemName: "folder").foregroundStyle(.tertiary)
-                Text(L("此文件夹及子文件夹中没有匹配项"))
-            } else if model.hasPanelFilters {
-                Image(systemName: "line.3.horizontal.decrease.circle").foregroundStyle(.tertiary)
-                Text(L("没有匹配筛选条件的项目"))
-            } else if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
-                Text(model.effectiveScope == .contents ? L("输入要在文件内容里查找的关键词") : L("输入关键词或选择筛选条件"))
-            } else {
-                Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
-                Text(L("没有找到，换个关键词或试试拼音首字母"))
+            }
+            if showsRecentChips {
+                VStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(L("最近搜索"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.quaternary)
+                            .accessibilityHidden(true)
+                        Button(L("清空")) {
+                            model.clearQueryHistory()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(Array(model.recentQueries.prefix(6)), id: \.self) { recent in
+                            let label = recent.count > 22 ? String(recent.prefix(21)) + "…" : recent
+                            Button {
+                                model.applyHistoryQuery(recent)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                    Text(label)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 24)
+                            }
+                            .buttonStyle(.chip())
+                            .help(recent)
+                        }
+                    }
+                    .frame(maxWidth: 460)
+                }
             }
         }
         .font(.callout)
@@ -2891,7 +3883,7 @@ private final class LoadMoreSentinelState: ObservableObject {
     var visible = false
 }
 
-private struct FileSearchLoadMoreSentinel: View {
+struct FileSearchLoadMoreSentinel: View {
     @ObservedObject var model: FileSearchModel
     @StateObject private var state = LoadMoreSentinelState()
 
@@ -2935,7 +3927,7 @@ private final class FileIconLoader: ObservableObject {
     }
 }
 
-private struct FileResultIcon: View {
+struct FileResultIcon: View {
     let model: FileSearchModel
     let result: FileSearchResult
     let size: CGFloat
@@ -2954,6 +3946,7 @@ private struct FileResultRow: View {
     let model: FileSearchModel
     let result: FileSearchResult
     let isSelected: Bool
+    let isRenaming: Bool
     let confirmingDelete: Bool
     let expanded: Bool
     let inFileDialog: Bool
@@ -3027,7 +4020,21 @@ private struct FileResultRow: View {
                 : ""
             HStack(spacing: FileSearchRowStyle.spacing) {
                 FileResultIcon(model: model, result: result, size: iconSize)
-                if let snippet = result.snippet {
+                if isRenaming {
+                    InlineRenameField(
+                        text: Binding(get: { model.renameDraft }, set: { model.renameDraft = $0 }),
+                        stemLength: FileRename.stemUTF16Length(
+                            for: (result.path as NSString).lastPathComponent,
+                            isDirectory: result.isDirectory,
+                            isPackage: result.isDirectory && !result.canSearchInside
+                        ),
+                        focusToken: model.renameFocusToken,
+                        onCommit: { model.commitRename() },
+                        onCancel: { model.cancelRename() },
+                        onFocusLost: { model.cancelRename(refocus: false) }
+                    )
+                    .frame(maxWidth: .infinity)
+                } else if let snippet = result.snippet {
                     // 正文命中显示文件名和摘要。没有独立目录列时才在第一行补位置。
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -3082,7 +4089,7 @@ private struct FileResultRow: View {
                 }
                 Spacer(minLength: 0)
                 // 选中的、鼠标停着的、等着确认删除的那条才显示，免得每条都是按钮
-                if !expanded && !inFileDialog && (isSelected || hovering || confirmingDelete) {
+                if !isRenaming && !expanded && !inFileDialog && (isSelected || hovering || confirmingDelete) {
                     actions
                 }
                 if columns.showsFolder {
@@ -3186,7 +4193,9 @@ private struct RowButtonFrames: PreferenceKey {
 enum FileContextMenu {
     static func make(for result: FileSearchResult, inFileDialog: Bool = false, pinItem: NSMenuItem? = nil,
                      excludeFolderItem: NSMenuItem? = nil,
-                     searchInside: @escaping () -> Void, preview: @escaping () -> Void, perform: @escaping (FileAction) -> Void) -> NSMenu {
+                     searchInside: @escaping () -> Void, preview: @escaping () -> Void,
+                     rename: (() -> Void)? = nil,
+                     perform: @escaping (FileAction) -> Void) -> NSMenu {
         let url = result.fileURL
         let menu = NSMenu()
         if inFileDialog {
@@ -3201,6 +4210,10 @@ enum FileContextMenu {
         if let openWith = openWithItem(url, perform: perform) { menu.addItem(openWith) }
         menu.addItem(ActionMenuItem(L("快速查看"), symbol: "eye", handler: preview))
         menu.addItem(ActionMenuItem(L("在访达中显示"), symbol: "folder") { perform(.reveal) })
+        if let rename {
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem(L("重命名"), symbol: "pencil", handler: rename))
+        }
         menu.addItem(.separator())
         menu.addItem(ActionMenuItem(L("复制"), symbol: "doc.on.doc") { perform(.copy) })
         menu.addItem(ActionMenuItem(L("复制路径"), symbol: "link") { perform(.copyPath) })
@@ -3263,7 +4276,7 @@ final class ActionMenuItem: NSMenuItem {
 }
 
 /// 盖在一条结果上：右键（和按着 Ctrl 点）弹出菜单，左键、滚轮照常交给下面的 SwiftUI。
-private struct ContextMenuArea: NSViewRepresentable {
+struct ContextMenuArea: NSViewRepresentable {
     let menu: () -> NSMenu?
 
     func makeNSView(context: Context) -> MenuView { MenuView() }

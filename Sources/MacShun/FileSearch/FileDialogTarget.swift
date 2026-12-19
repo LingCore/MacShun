@@ -26,7 +26,8 @@ struct FileDialogTarget {
         guard AXIsProcessTrusted(), let owner = NSWorkspace.shared.frontmostApplication, owner != .current else { return nil }
         let application = AXUIElementCreateApplication(owner.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.12)
-        guard let window = application.axElement(kAXFocusedWindowAttribute) else { return nil }
+        guard let window = application.axElement(kAXFocusedWindowAttribute)
+            ?? application.axElement(kAXMainWindowAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(window, axTimeout)
         if let id = dialogID(window) {
             return Self(owner: owner, application: application, panel: window, isSavePanel: id == "save-panel")
@@ -138,6 +139,34 @@ struct FileDialogTarget {
         return nil
     }
 
+    /// 比较前往文件夹输入框的值与目标目录（容忍系统自动补上的末尾 `/` 与规范路径差异）。
+    nonisolated static func pathsEquivalent(_ fieldValue: String?, _ targetPath: String) -> Bool {
+        guard let raw = fieldValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+        let normalizedTarget = URL(fileURLWithPath: targetPath).standardizedFileURL.path
+        let expanded = (raw == "~" || raw.hasPrefix("~/")) ? (raw as NSString).expandingTildeInPath : raw
+        guard expanded.hasPrefix("/") else { return false }
+        return URL(fileURLWithPath: expanded).standardizedFileURL.path == normalizedTarget
+    }
+
+    private func selectedTableRow(in sheet: AXUIElement) -> (row: AXUIElement, path: String?)? {
+        let children = Self.timed(sheet).axElements(kAXChildrenAttribute)
+        guard let scroll = children.first(where: { Self.timed($0).string(kAXRoleAttribute) == kAXScrollAreaRole }),
+              let table = scroll.axElements(kAXChildrenAttribute).first(where: { Self.timed($0).string(kAXRoleAttribute) == kAXTableRole })
+        else { return nil }
+        for row in table.axElements(kAXRowsAttribute).prefix(20) where Self.timed(row).value(kAXSelectedAttribute) == true {
+            let cells = Self.timed(row).axElements(kAXChildrenAttribute)
+            for cell in cells {
+                for item in Self.timed(cell).axElements(kAXChildrenAttribute) {
+                    if let id = Self.timed(item).string(kAXIdentifierAttribute), id.hasPrefix("/") {
+                        return (row, URL(fileURLWithPath: id).standardizedFileURL.path)
+                    }
+                }
+            }
+            return (row, nil)
+        }
+        return nil
+    }
+
     enum Navigation { case submitted, readyForConfirmation, interrupted }
 
     func navigate(to folder: URL) async -> Navigation {
@@ -149,17 +178,28 @@ struct FileDialogTarget {
               AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, folder.path as CFString) == .success else {
             return .interrupted
         }
-        let deadline = ContinuousClock.now + .seconds(2)
+        let startedAt = ContinuousClock.now
+        let settleAt = startedAt + .milliseconds(260)
+        let deadline = startedAt + .seconds(2)
         let destination = folder.standardizedFileURL
         repeat {
             try? await Task.sleep(for: .milliseconds(35))
             guard let window = focusedWindow, CFEqual(window, sheet),
                   let focus = application.axElement(kAXFocusedUIElementAttribute), CFEqual(field, focus),
-                  field.string(kAXValueAttribute) == folder.path else { return .interrupted }
+                  Self.pathsEquivalent(field.string(kAXValueAttribute), folder.path) else { return .interrupted }
             if let row = exactRow(in: sheet, for: destination), row.value(kAXSelectedAttribute) == true {
                 guard let window = focusedWindow, CFEqual(window, sheet) else { return .interrupted }
                 send(KeyStroke(KeyCode.returnKey), to: receiver)
                 return .submitted
+            }
+            // 部分目录（如隐藏目录或未弹出补全表时）系统不会列出补全行；稳定 260ms 且未选中其他目录时直接提交。
+            if ContinuousClock.now >= settleAt {
+                let selected = selectedTableRow(in: sheet)
+                if selected == nil || selected?.path == destination.path {
+                    guard let window = focusedWindow, CFEqual(window, sheet) else { return .interrupted }
+                    send(KeyStroke(KeyCode.returnKey), to: receiver)
+                    return .submitted
+                }
             }
         } while ContinuousClock.now < deadline
         return .readyForConfirmation
