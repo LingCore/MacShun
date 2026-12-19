@@ -52,7 +52,9 @@ struct CaptureBezierSegment: Equatable {
                             secondControl: Self.interpolate(next.end, next.secondControl, at: 1 / (1 - t)),
                             end: next.end, weight: total)
         let (left, right) = restored.split(at: t)
-        let matches = zip(left.points + right.points, points + next.points).allSatisfy { a, b in
+        let splitPoints: [CGPoint] = left.points + right.points
+        let originalPoints: [CGPoint] = points + next.points
+        let matches = zip(splitPoints, originalPoints).allSatisfy { a, b in
             hypot(a.x - b.x, a.y - b.y) < 0.00001
         }
         if matches { return restored }
