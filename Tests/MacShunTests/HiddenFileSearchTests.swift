@@ -316,40 +316,46 @@ struct HiddenFileSearchTests {
         content.start()
         index.setContentIndex(content)
         index.start()
-        defer {
+        func cleanup() async {
             index.stop()
             content.stop(deleteData: true)
-            content.waitUntilIdle()
+            await content.waitUntilIdleOffMain()
         }
 
-        let model = FileSearchModel(index: index, contentIndex: content)
-        model.isShown = true
-        model.query = ".codex"
-        try await waitFor { model.results.first?.path == config.path }
-        #expect(model.results.first?.isDirectory == true)
-        #expect(model.results.first?.name == ".codex")
-        #expect(model.results.count == 2)
-        // 面板发起新查询时，独立调用方仍能收到自己那一次的结果。
-        var directHit: String?
-        index.search(".codex") { directHit = $0.first?.path }
-        model.query = ".private.txt"
-        try await waitFor { model.results.first?.name == ".private.txt" && directHit == config.path }
-        model.query = "note.txt"
-        try await waitFor { model.results.map(\.path) == [visibleNote.path, hiddenNote.path] }
-        model.query = ".codex/note.txt"
-        try await waitFor { model.results.first?.path == hiddenNote.path }
-        model.query = "."
-        try await waitFor { model.results.count == 3 && model.results.allSatisfy { $0.name.hasPrefix(".") } }
+        do {
+            let model = FileSearchModel(index: index, contentIndex: content)
+            model.isShown = true
+            model.query = ".codex"
+            try await waitFor { model.results.first?.path == config.path }
+            #expect(model.results.first?.isDirectory == true)
+            #expect(model.results.first?.name == ".codex")
+            #expect(model.results.count == 2)
+            // 面板发起新查询时，独立调用方仍能收到自己那一次的结果。
+            var directHit: String?
+            index.search(".codex") { directHit = $0.first?.path }
+            model.query = ".private.txt"
+            try await waitFor { model.results.first?.name == ".private.txt" && directHit == config.path }
+            model.query = "note.txt"
+            try await waitFor { model.results.map(\.path) == [visibleNote.path, hiddenNote.path] }
+            model.query = ".codex/note.txt"
+            try await waitFor { model.results.first?.path == hiddenNote.path }
+            model.query = "."
+            try await waitFor { model.results.count == 3 && model.results.allSatisfy { $0.name.hasPrefix(".") } }
 
-        content.waitUntilIdle()
-        #expect(content.searchNow("uniquetestmarker").map(\.path) == [visibleNote.path])
+            await content.waitUntilIdleOffMain()
+            #expect(content.searchNow("uniquetestmarker").map(\.path) == [visibleNote.path])
 
-        // 关键词不变、条目总数也不变。改名应刷新已打开的面板。
-        model.query = ".private.txt"
-        try await waitFor { model.results.first?.name == ".private.txt" }
-        try fm.moveItem(at: files.appendingPathComponent(".private.txt"), to: files.appendingPathComponent(".renamed.txt"))
-        try await waitFor { model.results.isEmpty }
-        model.query = ".renamed.txt"
-        try await waitFor { model.results.first?.name == ".renamed.txt" }
+            // 关键词不变、条目总数也不变。改名应刷新已打开的面板。
+            model.query = ".private.txt"
+            try await waitFor { model.results.first?.name == ".private.txt" }
+            try fm.moveItem(at: files.appendingPathComponent(".private.txt"), to: files.appendingPathComponent(".renamed.txt"))
+            try await waitFor { model.results.isEmpty }
+            model.query = ".renamed.txt"
+            try await waitFor { model.results.first?.name == ".renamed.txt" }
+        } catch {
+            await cleanup()
+            throw error
+        }
+        await cleanup()
     }
 }

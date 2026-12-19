@@ -163,53 +163,60 @@ struct FileNameSearchTests {
         ]
         let content = ContentIndex(directory: root.appendingPathComponent("index"))
         content.start()
-        content.sync(files: paths + otherPaths, scopes: [.init(folder: root.path, recursive: true)])
-        content.waitUntilIdle()
-        defer { content.stop(deleteData: true); content.waitUntilIdle() }
+        do {
+            content.sync(files: paths + otherPaths, scopes: [.init(folder: root.path, recursive: true)])
+            await content.waitUntilIdleOffMain()
 
-        let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
-        model.prepareForShow()
-        model.isShown = true
-        model.searchesContent = true
-        model.scope = .all
-        model.query = "marker"
-        model.toggleExpanded()
-        model.setFilterFolder(project.path)
-        model.panelOptions = FileSearchOptions(kind: .documents, modified: .week, size: .underMB, order: .newest)
+            let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
+            model.prepareForShow()
+            model.isShown = true
+            model.searchesContent = true
+            model.scope = .all
+            model.query = "marker"
+            model.toggleExpanded()
+            model.setFilterFolder(project.path)
+            model.panelOptions = FileSearchOptions(kind: .documents, modified: .week, size: .underMB, order: .newest)
 
-        func waitForResults(_ count: Int) async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
-            while (model.isLoadingResults || model.results.count != count), ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
+            func waitForResults(_ count: Int) async throws {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while (model.isLoadingResults || model.results.count != count), ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try #require(model.results.count == count)
+                #expect(!model.isLoadingResults)
             }
-            try #require(model.results.count == count)
-            #expect(!model.isLoadingResults)
+
+            try await waitForResults(60)
+            #expect(model.results.map(\.path) == Array(paths.prefix(60)))
+            #expect(model.hasMoreResults)
+            #expect(model.results[1].snippet?.contains("marker") == true)
+            model.selection = 45
+            model.loadMoreResults()
+            try await waitForResults(75)
+            #expect(model.results.map(\.path) == paths)
+            #expect(!model.hasMoreResults)
+            #expect(model.selectedResult?.path == paths[45])
+
+            model.selection = 71
+            model.toggleExpanded()
+            #expect(!model.isExpanded)
+            #expect(model.query == "marker")
+            #expect(model.selectedResult?.path == paths[71])
+            model.toggleExpanded()
+            #expect(model.isExpanded)
+            #expect(model.selectedResult?.path == paths[71])
+            model.toggleQuickLook()
+            #expect(model.isPreviewing)
+            model.cancelSearch()
+            #expect(model.isExpanded && !model.isPreviewing)
+            #expect(model.selectedResult?.path == paths[71])
+        } catch {
+            content.stop(deleteData: true)
+            await content.waitUntilIdleOffMain()
+            throw error
         }
-
-        try await waitForResults(60)
-        #expect(model.results.map(\.path) == Array(paths.prefix(60)))
-        #expect(model.hasMoreResults)
-        #expect(model.results[1].snippet?.contains("marker") == true)
-        model.selection = 45
-        model.loadMoreResults()
-        try await waitForResults(75)
-        #expect(model.results.map(\.path) == paths)
-        #expect(!model.hasMoreResults)
-        #expect(model.selectedResult?.path == paths[45])
-
-        model.selection = 71
-        model.toggleExpanded()
-        #expect(!model.isExpanded)
-        #expect(model.query == "marker")
-        #expect(model.selectedResult?.path == paths[71])
-        model.toggleExpanded()
-        #expect(model.isExpanded)
-        #expect(model.selectedResult?.path == paths[71])
-        model.toggleQuickLook()
-        #expect(model.isPreviewing)
-        model.cancelSearch()
-        #expect(model.isExpanded && !model.isPreviewing)
-        #expect(model.selectedResult?.path == paths[71])
+        content.stop(deleteData: true)
+        await content.waitUntilIdleOffMain()
     }
 
     @Test func typedMetadataFiltersWorkInNamesAndContents() throws {
@@ -289,29 +296,36 @@ struct FileNameSearchTests {
         let note = root.appendingPathComponent("note.txt")
         let content = ContentIndex(directory: root.appendingPathComponent("db"))
         content.start()
-        defer { content.stop(deleteData: true); content.waitUntilIdle() }
-        func write(_ text: String) throws {
+        func write(_ text: String) async throws {
             try Data(text.utf8).write(to: note)
             content.sync(files: [note.path], scopes: [.init(folder: root.path, recursive: false)])
-            content.waitUntilIdle()
+            await content.waitUntilIdleOffMain()
         }
         func wait(_ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(10)
             while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             try #require(condition())
         }
-        try write("marker original")
-        let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
-        model.isShown = true
-        model.searchesContent = true
-        model.scope = .contents
-        model.query = "marker"
-        try await wait { model.results.first?.snippet == "marker original" && !model.isLoadingResults }
-        try write("marker edited in place")
-        try await wait { model.results.first?.snippet == "marker edited in place" && !model.isLoadingResults }
-        try write("different wording")
-        try await wait { model.results.isEmpty && !model.isLoadingResults }
-        #expect(content.documentCount == 1)
+        do {
+            try await write("marker original")
+            let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
+            model.isShown = true
+            model.searchesContent = true
+            model.scope = .contents
+            model.query = "marker"
+            try await wait { model.results.first?.snippet == "marker original" && !model.isLoadingResults }
+            try await write("marker edited in place")
+            try await wait { model.results.first?.snippet == "marker edited in place" && !model.isLoadingResults }
+            try await write("different wording")
+            try await wait { model.results.isEmpty && !model.isLoadingResults }
+            #expect(content.documentCount == 1)
+        } catch {
+            content.stop(deleteData: true)
+            await content.waitUntilIdleOffMain()
+            throw error
+        }
+        content.stop(deleteData: true)
+        await content.waitUntilIdleOffMain()
     }
 
     @Test @MainActor func returnInAllWaitsForCurrentContentInsteadOfOpeningAnOldHit() async throws {
@@ -323,23 +337,30 @@ struct FileNameSearchTests {
         try Data("banana fruit".utf8).write(to: second)
         let content = ContentIndex(directory: root.appendingPathComponent("db"))
         content.start()
-        content.sync(files: [first.path, second.path], scopes: [.init(folder: root.path, recursive: true)])
-        content.waitUntilIdle()
-        defer { content.stop(deleteData: true); content.waitUntilIdle() }
-        let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
-        model.isShown = true
-        model.searchesContent = true
-        model.scope = .all
-        var opened: [String] = []
-        model.onAction = { result, _ in opened.append(result.name) }
-        model.query = "orange"
-        let deadline = ContinuousClock.now + .seconds(5)
-        while model.results.first?.path != first.path, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        try #require(model.results.first?.path == first.path)
-        model.query = "banana"
-        model.openSelected(reveal: false)
-        while opened.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(opened == ["two.txt"])
+        do {
+            content.sync(files: [first.path, second.path], scopes: [.init(folder: root.path, recursive: true)])
+            await content.waitUntilIdleOffMain()
+            let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
+            model.isShown = true
+            model.searchesContent = true
+            model.scope = .all
+            var opened: [String] = []
+            model.onAction = { result, _ in opened.append(result.name) }
+            model.query = "orange"
+            let deadline = ContinuousClock.now + .seconds(5)
+            while model.results.first?.path != first.path, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try #require(model.results.first?.path == first.path)
+            model.query = "banana"
+            model.openSelected(reveal: false)
+            while opened.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(opened == ["two.txt"])
+        } catch {
+            content.stop(deleteData: true)
+            await content.waitUntilIdleOffMain()
+            throw error
+        }
+        content.stop(deleteData: true)
+        await content.waitUntilIdleOffMain()
     }
 
     @Test func browsesOnlyImmediateChildrenIncludingOutsideTheIndex() throws {
@@ -377,5 +398,18 @@ struct FileNameSearchTests {
         #expect(try search("art/report", in: folders).results.map(\.path) == ["/Workspace/Art/Report.pdf", "/Other/Report.pdf"])
         #expect(try search("AC/DC", in: folders).results.map(\.name) == ["AC:DC.mp3"])
         #expect(try search(#"D:\Art\Report.pdf"#, in: folders).results.first?.path == "/Workspace/Art/Report.pdf")
+    }
+}
+
+extension ContentIndex {
+    /// 供 @MainActor 异步测试使用：把阻塞等待放到后台线程，避免并行测试期间卡住主线程。
+    nonisolated func waitUntilIdleOffMain() async {
+        nonisolated(unsafe) let target = self
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                target.waitUntilIdle()
+                continuation.resume()
+            }
+        }
     }
 }

@@ -150,18 +150,39 @@ struct FolderEntriesTests {
         #expect(!folder.containsFolder(named: "备忘录"))
     }
 
-    @Test func compactReleasesSpareCapacity() {
+    @Test func compactReleasesSpareCapacity() throws {
         var folder = FolderEntries()
-        // 超过 4096 触发二倍扩容，确保 compact 前存在明显富余容量（跨 macOS 分配器档位稳定复现）
-        for i in 0 ..< 4200 { folder.append(FileEntry(name: "文件\(i).txt", isDirectory: false, isPackage: false)) }
+        var targetCount = 0
+        var lastBytesCap = 0
+        var lastItemsCap = 0
+        // 持续追加直到 bytes 与 items 在扩容后都存在可归还给当前系统分配器的富余容量，
+        // 避免固定条数恰好落在不同 macOS 版本 libmalloc / xzm 分桶档位上限附近。
+        for i in 0 ..< 20_000 {
+            folder.append(FileEntry(name: "文件\(i).txt", isDirectory: false, isPackage: false))
+            guard folder.count >= 500 else { continue }
+            let bytesCap = folder.bytes.capacity
+            let itemsCap = folder.items.capacity
+            guard bytesCap != lastBytesCap || itemsCap != lastItemsCap else { continue }
+            lastBytesCap = bytesCap
+            lastItemsCap = itemsCap
+            let tightBytes = Array(repeating: UInt8(0), count: folder.bytes.count).capacity
+            let tightItems = Array(repeating: folder.items[0], count: folder.items.count).capacity
+            if bytesCap > tightBytes && itemsCap > tightItems
+                && bytesCap > folder.bytes.count + 64
+                && itemsCap > folder.items.count + 4 {
+                targetCount = folder.count
+                break
+            }
+        }
+        try #require(targetCount > 0)
         let bytesBefore = folder.bytes.capacity
         let itemsBefore = folder.items.capacity
-        folder.compact()
-        #expect(folder.bytes.capacity < bytesBefore)
-        #expect(folder.items.capacity < itemsBefore)
-        // 不同 macOS 版本的 libmalloc 分桶档位不同（例如 macOS 15 的 128 KiB 档位），紧缩后应贴近系统能给出的最小紧凑容量
         let tightBytes = Array(repeating: UInt8(0), count: folder.bytes.count).capacity
         let tightItems = Array(repeating: folder.items[0], count: folder.items.count).capacity
+        folder.compact()
+        #expect(folder.count == targetCount)
+        #expect(folder.bytes.capacity < bytesBefore)
+        #expect(folder.items.capacity < itemsBefore)
         #expect(folder.bytes.capacity <= tightBytes + 64)
         #expect(folder.items.capacity <= tightItems + 4)
     }

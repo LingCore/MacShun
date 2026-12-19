@@ -174,6 +174,29 @@ struct DriveIndexCacheTests {
         #expect(await searchPaths(second, "offline_added") == [addedOffline.path])
     }
 
+    private nonisolated static func runHdiutil(_ args: [String], ignoreFailure: Bool = false) async throws {
+        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                process.arguments = args
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    continuation.resume(returning: process.terminationStatus)
+                } catch {
+                    if ignoreFailure { continuation.resume(returning: -1) }
+                    else { continuation.resume(throwing: error) }
+                }
+            }
+        }
+        if !ignoreFailure {
+            try #require(status == 0)
+        }
+    }
+
     @Test @MainActor func realMountedVolumeReusesCacheAndCatchesUpViaFSEvents() async throws {
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("RealVolVerify-\(UUID().uuidString)")
@@ -183,95 +206,91 @@ struct DriveIndexCacheTests {
         let mountPath = "/Volumes/\(volName)"
         let cacheDir = workDir.appendingPathComponent("Cache")
 
-        func runHdiutil(_ args: [String]) throws {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            process.arguments = args
-            process.standardOutput = Pipe()
-            process.standardError = Pipe()
-            try process.run()
-            process.waitUntilExit()
-            try #require(process.terminationStatus == 0)
-        }
-
-        try runHdiutil(["create", "-size", "20m", "-fs", "APFS", "-volname", volName, "-type", "SPARSE", imagePath])
-        try runHdiutil(["attach", imagePath])
-        defer {
-            let detach = Process()
-            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            detach.arguments = ["detach", "-force", mountPath]
-            detach.standardOutput = Pipe()
-            detach.standardError = Pipe()
-            try? detach.run()
-            detach.waitUntilExit()
+        var attached = false
+        func cleanup() async {
+            if attached {
+                _ = try? await Self.runHdiutil(["detach", "-force", mountPath], ignoreFailure: true)
+            }
             try? fm.removeItem(at: workDir)
         }
 
-        let identity = try #require(DriveIdentity.current(for: mountPath))
-        #expect(identity.volumeID.hasPrefix("uuid:"))
-        #expect(identity.bootUUID != nil)
+        do {
+            try await Self.runHdiutil(["create", "-size", "20m", "-fs", "APFS", "-volname", volName, "-type", "SPARSE", imagePath])
+            try await Self.runHdiutil(["attach", imagePath])
+            attached = true
 
-        let keptFile = mountPath + "/kept_photo.jpg"
-        let deletedFile = mountPath + "/to_delete.txt"
-        try Data("a".utf8).write(to: URL(fileURLWithPath: keptFile))
-        try Data("b".utf8).write(to: URL(fileURLWithPath: deletedFile))
+            let identity = try #require(DriveIdentity.current(for: mountPath))
+            #expect(identity.volumeID.hasPrefix("uuid:"))
+            #expect(identity.bootUUID != nil)
 
-        let cache = DriveIndexCache(directory: cacheDir)
+            let keptFile = mountPath + "/kept_photo.jpg"
+            let deletedFile = mountPath + "/to_delete.txt"
+            try Data("a".utf8).write(to: URL(fileURLWithPath: keptFile))
+            try Data("b".utf8).write(to: URL(fileURLWithPath: deletedFile))
 
-        func waitForReady(_ index: FileIndex) async throws {
-            let deadline = ContinuousClock.now + .seconds(15)
-            while (index.isIndexing || index.isScanningDrives) && ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20))
+            let cache = DriveIndexCache(directory: cacheDir)
+
+            func waitForReady(_ index: FileIndex) async throws {
+                let deadline = ContinuousClock.now + .seconds(15)
+                while (index.isIndexing || index.isScanningDrives) && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try #require(!index.isIndexing && !index.isScanningDrives)
             }
-            try #require(!index.isIndexing && !index.isScanningDrives)
-        }
 
-        func searchPaths(_ index: FileIndex, _ query: String) async -> Set<String> {
-            await withCheckedContinuation { continuation in
-                index.search(query) { continuation.resume(returning: Set($0.map(\.path))) }
+            func searchPaths(_ index: FileIndex, _ query: String) async -> Set<String> {
+                await withCheckedContinuation { continuation in
+                    index.search(query) { continuation.resume(returning: Set($0.map(\.path))) }
+                }
             }
+
+            // 1. 首次启动：扫描真实挂载卷并落盘缓存。
+            let first = FileIndex(mainRoots: [], externalRoots: { [mountPath] }, driveCache: cache)
+            first.start()
+            do {
+                defer { first.stop() }
+                try await waitForReady(first)
+                let cacheURL = cache.cacheURL(for: identity.volumeID)
+                let cacheDeadline = ContinuousClock.now + .seconds(10)
+                while !fm.fileExists(atPath: cacheURL.path) && ContinuousClock.now < cacheDeadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try #require(fm.fileExists(atPath: cacheURL.path))
+                #expect(await searchPaths(first, "kept_photo") == [keptFile])
+                #expect(await searchPaths(first, "to_delete") == [deletedFile])
+            }
+
+            // 2. 模拟退出期间在真实卷上新增和删除文件。
+            let currentIdentity = try #require(DriveIdentity.current(for: mountPath))
+            let savedSnapshot = try #require(cache.load(root: mountPath, identity: currentIdentity))
+            #expect(savedSnapshot.header.eventID > 0)
+            #expect(currentIdentity.resumableEventID(from: savedSnapshot.header, currentEventID: FSEventsGetCurrentEventId()) != nil)
+
+            let createdFile = mountPath + "/created_while_quit.txt"
+            try Data("new".utf8).write(to: URL(fileURLWithPath: createdFile))
+            try fm.removeItem(atPath: deletedFile)
+            try await Task.sleep(for: .milliseconds(300))
+
+            // 3. 重新启动：从缓存恢复，并通过真实 FSEvents 历史重放自动同步期间的增删。
+            let second = FileIndex(mainRoots: [], externalRoots: { [mountPath] }, driveCache: cache)
+            second.start()
+            defer { second.stop() }
+            try await waitForReady(second)
+
+            let catchupDeadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < catchupDeadline {
+                let added = await searchPaths(second, "created_while_quit")
+                let removed = await searchPaths(second, "to_delete")
+                if added == [createdFile] && removed.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(await searchPaths(second, "kept_photo") == [keptFile])
+            #expect(await searchPaths(second, "created_while_quit") == [createdFile])
+            #expect(await searchPaths(second, "to_delete").isEmpty)
+        } catch {
+            await cleanup()
+            throw error
         }
-
-        // 1. 首次启动：扫描真实挂载卷并落盘缓存。
-        let first = FileIndex(mainRoots: [], externalRoots: { [mountPath] }, driveCache: cache)
-        first.start()
-        try await waitForReady(first)
-        let cacheURL = cache.cacheURL(for: identity.volumeID)
-        let cacheDeadline = ContinuousClock.now + .seconds(10)
-        while !fm.fileExists(atPath: cacheURL.path) && ContinuousClock.now < cacheDeadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        try #require(fm.fileExists(atPath: cacheURL.path))
-        #expect(await searchPaths(first, "kept_photo") == [keptFile])
-        #expect(await searchPaths(first, "to_delete") == [deletedFile])
-        first.stop()
-
-        // 2. 模拟退出期间在真实卷上新增和删除文件。
-        let currentIdentity = try #require(DriveIdentity.current(for: mountPath))
-        let savedSnapshot = try #require(cache.load(root: mountPath, identity: currentIdentity))
-        #expect(savedSnapshot.header.eventID > 0)
-        #expect(currentIdentity.resumableEventID(from: savedSnapshot.header, currentEventID: FSEventsGetCurrentEventId()) != nil)
-
-        let createdFile = mountPath + "/created_while_quit.txt"
-        try Data("new".utf8).write(to: URL(fileURLWithPath: createdFile))
-        try fm.removeItem(atPath: deletedFile)
-        try await Task.sleep(for: .milliseconds(300))
-
-        // 3. 重新启动：从缓存恢复，并通过真实 FSEvents 历史重放自动同步期间的增删。
-        let second = FileIndex(mainRoots: [], externalRoots: { [mountPath] }, driveCache: cache)
-        second.start()
-        defer { second.stop() }
-        try await waitForReady(second)
-
-        let catchupDeadline = ContinuousClock.now + .seconds(10)
-        while ContinuousClock.now < catchupDeadline {
-            let added = await searchPaths(second, "created_while_quit")
-            let removed = await searchPaths(second, "to_delete")
-            if added == [createdFile] && removed.isEmpty { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        #expect(await searchPaths(second, "kept_photo") == [keptFile])
-        #expect(await searchPaths(second, "created_while_quit") == [createdFile])
-        #expect(await searchPaths(second, "to_delete").isEmpty)
+        await cleanup()
     }
 }
