@@ -277,7 +277,7 @@ struct SettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    static let sidebarWidth: CGFloat = 190
+    static let sidebarWidth: CGFloat = 210
 
     /// 在“拾穗”页时，整个窗口（连同侧栏）铺满暖色场景。
     private var warm: Bool { selection.tab == .gleaning }
@@ -305,7 +305,7 @@ struct SettingsView: View {
                 GleaningBackdrop(animating: selection.windowVisible, leadingInset: Self.sidebarWidth).ignoresSafeArea()
             }
         }
-        .frame(minWidth: 700, idealWidth: 720, minHeight: 500, idealHeight: 580)
+        .frame(minWidth: 720, idealWidth: 740, minHeight: 500, idealHeight: 580)
     }
 
     /// 侧栏自己画：系统侧栏的选中色固定是蓝色，在“拾穗”页要换成暖色。
@@ -340,7 +340,11 @@ struct SettingsView: View {
                 }
                 .scrollIndicators(.never)
             }
-            SidebarVersion(updater: Updater.shared, ink: warm ? palette.inkSoft : .secondary) {
+            SidebarVersion(
+                updater: Updater.shared,
+                ink: warm ? palette.inkSoft : .secondary,
+                updateInk: warm ? palette.ink : .accentColor
+            ) {
                 selection.reveal(.version, in: .general)
             }
         }
@@ -382,6 +386,8 @@ struct SettingsView: View {
         case .keyboard:
             KeyboardSettings(
                 config: $configStore.config.keyboard,
+                inputSource: $configStore.config.inputSource,
+                inputSourceSwitcher: InputSourceSwitcher.shared,
                 allConfig: configStore.config,
                 state: state
             )
@@ -415,7 +421,9 @@ struct SettingsView: View {
             PerformanceSettings(
                 config: $configStore.config.performance,
                 monitor: PerformanceMonitor.shared,
-                windowVisible: selection.windowVisible
+                windowVisible: selection.windowVisible,
+                showMenuBarIcon: configStore.config.menuBar.showAppIcon,
+                onRestoreMenuBarIcon: { configStore.config.menuBar.showAppIcon = true }
             )
         case .general:
             GeneralSettings(
@@ -424,6 +432,7 @@ struct SettingsView: View {
                 clipboard: clipboard,
                 updater: Updater.shared,
                 tiling: tiling,
+                menuBarHider: MenuBarHider.shared,
                 dragToSnap: dragToSnap,
                 shortcutConflicts: activeShortcutConflicts
             )
@@ -465,6 +474,7 @@ struct SettingsView: View {
 private struct SidebarVersion: View {
     @ObservedObject var updater: Updater
     let ink: Color
+    let updateInk: Color
     let action: () -> Void
 
     var body: some View {
@@ -476,7 +486,8 @@ private struct SidebarVersion: View {
                         .lineLimit(1)
                     if let release = updater.available {
                         Text(L("· 有新版本 %@", release.version))
-                            .foregroundStyle(.tint)
+                            .foregroundStyle(updateInk)
+                            .fontWeight(.medium)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -529,6 +540,8 @@ private struct SidebarRow: View {
 
 private struct KeyboardSettings: View {
     @Binding var config: KeyboardConfig
+    @Binding var inputSource: InputSourceConfig
+    @ObservedObject var inputSourceSwitcher: InputSourceSwitcher
     let allConfig: AppConfig
     @ObservedObject var state: AppState
     @EnvironmentObject private var selection: SettingsSelection
@@ -589,6 +602,11 @@ private struct KeyboardSettings: View {
                 rule("Finder", L("Ctrl+X 剪切移动文件，F2 重命名，Enter 打开，Delete 删除"), $config.finderShortcuts).settingsAnchor(.finderShortcuts)
             }
             .disabled(!config.enabled)
+
+            InputSourceSettingsSection(
+                config: $inputSource,
+                switcher: inputSourceSwitcher
+            )
 
             Section {
                 if !conflicts.isEmpty {
@@ -732,6 +750,376 @@ private struct KeyboardSettings: View {
 
 private final class ShortcutOverviewUIState: ObservableObject {
     @Published var expanded = false
+}
+
+private final class InputSourceSectionUIState: ObservableObject {
+    @Published var revealedWhileDisabled = false
+}
+
+/// 按应用自动切换默认输入法设置块（独立于“快捷键像 Windows”，不需要额外系统权限）。
+private struct InputSourceSettingsSection: View {
+    @Binding var config: InputSourceConfig
+    @ObservedObject var switcher: InputSourceSwitcher
+    @EnvironmentObject private var selection: SettingsSelection
+    @StateObject private var sectionUI = InputSourceSectionUIState()
+
+    private var showDetails: Bool {
+        config.enabled || sectionUI.revealedWhileDisabled
+    }
+
+    private var isSubItemHighlighted: Bool {
+        selection.highlight == .inputSourceIndicator
+            || selection.highlight == .inputSourceFallback
+            || selection.highlight == .inputSourceRules
+    }
+
+    private var fallbackDetail: String {
+        switch config.fallbackMode {
+        case .keepCurrent:
+            L("切入未单独设置的应用时，保持当前输入法不变")
+        case .rememberLast:
+            L("自动记住每个应用上次使用的输入法，再次切回时恢复")
+        case .useDefault:
+            L("切入未单独设置的应用时，统一切换到下面的默认输入法")
+        }
+    }
+
+    private var fallbackModeBinding: Binding<InputSourceFallbackMode> {
+        Binding(
+            get: { config.fallbackMode },
+            set: { newMode in
+                config.fallbackMode = newMode
+                if newMode == .useDefault,
+                   (config.defaultSourceID ?? "").isEmpty,
+                   let fallback = switcher.preferredASCIISource {
+                    config.defaultSourceID = fallback.id
+                    config.defaultSourceName = fallback.name
+                }
+            }
+        )
+    }
+
+    private var defaultSourceBinding: Binding<String?> {
+        Binding(
+            get: {
+                guard let id = config.defaultSourceID, !id.isEmpty else { return nil }
+                return id
+            },
+            set: { newID in
+                config.defaultSourceID = newID
+                if let newID {
+                    config.defaultSourceName = switcher.displayName(for: newID, fallbackName: config.defaultSourceName)
+                } else {
+                    config.defaultSourceName = ""
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        Section {
+            Toggle(isOn: $config.enabled) {
+                Text(L("按应用自动切换默认输入法"))
+                Text(L("切到指定应用时自动切换到对应的英文或中文输入法，不需要额外系统权限"))
+            }
+            .settingsAnchor(.inputSourceEnabled)
+
+            if showDetails {
+                Group {
+                    if switcher.availableSources.count < 2 {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(.orange)
+                            Text(L("系统当前可用输入法不足 2 种，请在“系统设置 → 键盘 → 输入法”中添加后再使用。"))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button(L("打开键盘设置")) {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .buttonStyle(.hoverLink)
+                            .font(.callout)
+                            .fixedSize()
+                        }
+                    }
+
+                    Toggle(isOn: $config.showIndicator) {
+                        Text(L("切换时显示输入法浮标"))
+                        Text(L("切换输入法时在屏幕下方短暂提示当前输入法，不影响点击和输入"))
+                    }
+                    .settingsAnchor(.inputSourceIndicator)
+
+                    Picker(selection: fallbackModeBinding) {
+                        ForEach(InputSourceFallbackMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    } label: {
+                        Text(L("未设置规则的应用"))
+                        Text(fallbackDetail)
+                    }
+                    .pickerStyle(.menu)
+                    .settingsAnchor(.inputSourceFallback)
+
+                    if config.fallbackMode == .useDefault {
+                        Picker(selection: defaultSourceBinding) {
+                            if let savedID = config.defaultSourceID,
+                               !savedID.isEmpty,
+                               !switcher.isSourceAvailable(savedID) {
+                                Text(L("%@（未启用）", switcher.displayName(for: savedID, fallbackName: config.defaultSourceName)))
+                                    .tag(Optional(savedID))
+                            } else if (config.defaultSourceID ?? "").isEmpty {
+                                Text(L("请选择输入法")).tag(String?.none)
+                            }
+                            ForEach(switcher.availableSources) { source in
+                                Text(verbatim: source.name).tag(Optional(source.id))
+                            }
+                        } label: {
+                            Text(L("默认输入法"))
+                        }
+                        .pickerStyle(.menu)
+                    }
+
+                    InputSourceRulesEditor(
+                        rules: $config.rules,
+                        switcher: switcher
+                    )
+                }
+                .disabled(!config.enabled)
+            }
+        } header: {
+            Text(L("输入法自动切换"))
+        } footer: {
+            Text(L("仅在切换前台应用时生效，不影响在应用内手动临时切换中英文；密码输入框受系统安全输入保护时会自动跳过。"))
+                .settingsFooter()
+        }
+        .onAppear {
+            switcher.refreshSources()
+            if isSubItemHighlighted {
+                sectionUI.revealedWhileDisabled = true
+            }
+        }
+        .onChange(of: selection.highlight) { _, target in
+            if target == .inputSourceIndicator
+                || target == .inputSourceFallback
+                || target == .inputSourceRules {
+                sectionUI.revealedWhileDisabled = true
+            }
+        }
+        .onChange(of: config.enabled) { _, enabled in
+            if !enabled {
+                sectionUI.revealedWhileDisabled = false
+            }
+        }
+    }
+}
+
+private struct InputSourceRulesEditor: View {
+    @Binding var rules: [AppInputSourceRule]
+    @ObservedObject var switcher: InputSourceSwitcher
+    @StateObject private var ui = InputSourceRulesUIState()
+
+    private var availableRunningApps: [InputSourceRulesUIState.RunningApp] {
+        let existing = Set(rules.map(\.bundleID))
+        return ui.runningApps.filter { !existing.contains($0.bundleID) }
+    }
+
+    var body: some View {
+        ForEach(rules) { rule in
+            HStack(spacing: 10) {
+                if let icon = AppInfo.icon(rule.bundleID) {
+                    Image(nsImage: icon).resizable().frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: "app.dashed").frame(width: 22, height: 22).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(AppInfo.name(rule.bundleID))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !switcher.isSourceAvailable(rule.sourceID) {
+                        Text(L("该输入法未启用"))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else {
+                        Text(rule.bundleID)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 10)
+                Picker("", selection: sourceBinding(for: rule)) {
+                    if !switcher.isSourceAvailable(rule.sourceID) {
+                        Text(L("%@（未启用）", switcher.displayName(for: rule.sourceID, fallbackName: rule.sourceName)))
+                            .tag(rule.sourceID)
+                    }
+                    ForEach(switcher.availableSources) { source in
+                        Text(verbatim: source.name).tag(source.id)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(minWidth: 110, maxWidth: 175, alignment: .trailing)
+                .accessibilityLabel(L("%@ 默认输入法", AppInfo.name(rule.bundleID)))
+                Button {
+                    rules.removeAll { $0.bundleID == rule.bundleID }
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.body)
+                }
+                .buttonStyle(HoverIconStyle(color: .red))
+                .help(L("移除"))
+                .accessibilityLabel(L("移除"))
+            }
+            .padding(.vertical, 1)
+        }
+
+        HStack(spacing: 10) {
+            Text(L("按应用指定默认输入法"))
+                .foregroundStyle(rules.isEmpty ? .secondary : .primary)
+                .settingsAnchor(.inputSourceRules)
+            Spacer(minLength: 8)
+            Menu(L("添加应用")) {
+                let running = availableRunningApps
+                if !running.isEmpty {
+                    Section(L("正在运行的应用")) {
+                        ForEach(running) { app in
+                            Button(app.name) {
+                                addRule(bundleID: app.bundleID)
+                            }
+                        }
+                    }
+                    Divider()
+                }
+                Button(L("从“应用程序”选择…"), action: chooseAppsFromPanel)
+            }
+            .menuStyle(.borderedButton)
+            .fixedSize()
+        }
+
+        if rules.isEmpty, let ascii = switcher.preferredASCIISource, !ui.installedTerminals.isEmpty {
+            HStack(spacing: 10) {
+                Text(L("快速开始"))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button(L("将已安装的终端设为 %@", ascii.name)) {
+                    for bundleID in ui.installedTerminals {
+                        addRule(bundleID: bundleID, preferredSource: ascii)
+                    }
+                }
+                .nativeButtonHover()
+                .fixedSize()
+            }
+        }
+    }
+
+    private func sourceBinding(for rule: AppInputSourceRule) -> Binding<String> {
+        Binding(
+            get: { rules.first(where: { $0.bundleID == rule.bundleID })?.sourceID ?? rule.sourceID },
+            set: { newID in
+                guard let index = rules.firstIndex(where: { $0.bundleID == rule.bundleID }) else { return }
+                rules[index].sourceID = newID
+                rules[index].sourceName = switcher.displayName(for: newID, fallbackName: rules[index].sourceName)
+            }
+        )
+    }
+
+    private func addRule(bundleID: String, preferredSource: KeyboardInputSource? = nil) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !switcher.isIgnored(bundleID: trimmed),
+              !rules.contains(where: { $0.bundleID == trimmed }) else {
+            return
+        }
+        guard let target = preferredSource ?? switcher.preferredASCIISource ?? switcher.availableSources.first else {
+            return
+        }
+        rules.append(AppInputSourceRule(bundleID: trimmed, sourceID: target.id, sourceName: target.name))
+    }
+
+    private func chooseAppsFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let id = Bundle(url: url)?.bundleIdentifier {
+                addRule(bundleID: id)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class InputSourceRulesUIState: ObservableObject {
+    struct RunningApp: Identifiable, Equatable {
+        let bundleID: String
+        let name: String
+        var id: String { bundleID }
+    }
+
+    @Published var runningApps: [RunningApp] = []
+    @Published var installedTerminals: [String] = []
+
+    private var observers: [NSObjectProtocol] = []
+
+    init() {
+        refreshRunningApps()
+        refreshInstalledTerminals()
+        let center = NSWorkspace.shared.notificationCenter
+        observers.append(center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshRunningApps() }
+        })
+        observers.append(center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshRunningApps() }
+        })
+    }
+
+    deinit {
+        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+    }
+
+    func refreshRunningApps() {
+        let selfID = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+        let apps: [RunningApp] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular,
+                  let bundleID = app.bundleIdentifier,
+                  bundleID != selfID,
+                  !InputSourceSwitcher.systemIgnoredBundleIDs.contains(bundleID),
+                  seen.insert(bundleID).inserted else {
+                return nil
+            }
+            let name = app.localizedName?.isEmpty == false ? app.localizedName! : AppInfo.name(bundleID)
+            return RunningApp(bundleID: bundleID, name: name)
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if apps != runningApps {
+            runningApps = apps
+        }
+    }
+
+    func refreshInstalledTerminals() {
+        let terminals = AppCatalog.terminals
+            .filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
+            .sorted { AppInfo.name($0).localizedStandardCompare(AppInfo.name($1)) == .orderedAscending }
+        if terminals != installedTerminals {
+            installedTerminals = terminals
+        }
+    }
 }
 
 // MARK: - 截图
@@ -1321,7 +1709,8 @@ private struct ClipboardSettings: View {
                 if isCustomRetention {
                     LabeledContent(L("自定义保留天数")) {
                         HStack(spacing: 8) {
-                            TextField("", value: customDaysValue, format: .number)
+                            TextField(L("自定义保留天数"), value: customDaysValue, format: .number)
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 68)
                                 .multilineTextAlignment(.trailing)
@@ -2059,6 +2448,7 @@ private struct GeneralSettings: View {
     let clipboard: ClipboardController
     @ObservedObject var updater: Updater
     @ObservedObject var tiling: NativeTilingStatus
+    @ObservedObject var menuBarHider: MenuBarHider
     /// 我们的拖动分屏开着
     let dragToSnap: Bool
     let shortcutConflicts: [ShortcutCatalog.Conflict]
@@ -2220,6 +2610,58 @@ private struct GeneralSettings: View {
                 .settingsAnchor(.language)
             } footer: {
                 Text(L("切换语言后 Mac顺 会自动重启。"))
+                    .settingsFooter()
+            }
+
+            Section {
+                Toggle(isOn: $configStore.config.menuBar.showAppIcon) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("显示 Mac顺 图标"))
+                        Text(L("隐藏后可从“应用程序”或聚焦搜索再次打开 Mac顺 进入设置"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .settingsAnchor(.menuBarShowAppIcon)
+
+                Toggle(isOn: $configStore.config.menuBar.foldIcons) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("折叠收纳菜单栏图标"))
+                        Text(L("在菜单栏加入分隔线与折叠按钮；按住 ⌘ 将图标拖到分隔线左侧，点击按钮即可隐藏或展开"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .settingsAnchor(.menuBarFoldIcons)
+
+                if configStore.config.menuBar.foldIcons {
+                    Picker(L("展开后自动折叠"), selection: $configStore.config.menuBar.autoHideDelay) {
+                        ForEach(MenuBarAutoHideDelay.allCases, id: \.self) { delay in
+                            Text(delay.title).tag(delay)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .settingsAnchor(.menuBarAutoHide)
+
+                    LabeledContent(L("当前收纳状态")) {
+                        Button(menuBarHider.isCollapsed ? L("展开图标") : L("立即折叠")) {
+                            menuBarHider.toggleCollapsed()
+                        }
+                        .nativeButtonHover()
+                    }
+
+                    if menuBarHider.orderReversed {
+                        Label(L("分隔线当前在折叠按钮右侧，请按住 ⌘ 将“|”拖到左侧后再折叠。"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text(L("菜单栏"))
+            } footer: {
+                Text(L("右键折叠按钮可随时打开设置或退出。退出 Mac顺 时会自动恢复所有被折叠的菜单栏图标。"))
                     .settingsFooter()
             }
 

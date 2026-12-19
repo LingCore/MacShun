@@ -251,7 +251,7 @@ final class CaptureLoupe: NSView {
         }
 
         let formatWidth = cachedFormatWidth ?? {
-            let w = ceil(formatShortcutLabel.intrinsicContentSize.width)
+            let w = ceil(formatShortcutLabel.intrinsicContentSize.width) + 4
             cachedFormatWidth = w
             return w
         }()
@@ -261,9 +261,10 @@ final class CaptureLoupe: NSView {
             return h
         }()
         let copySize = shortcutLabel.intrinsicContentSize
+        let copyWidth = ceil(copySize.width) + 4
         layoutLabel(formatShortcutLabel, x: 26, centerY: 14, width: formatWidth, height: formatHeight)
-        layoutLabel(shortcutLabel, x: bounds.maxX - Self.inset - ceil(copySize.width), centerY: 14,
-                    width: ceil(copySize.width), height: ceil(copySize.height))
+        layoutLabel(shortcutLabel, x: bounds.maxX - Self.inset - copyWidth, centerY: 14,
+                    width: copyWidth, height: ceil(copySize.height))
     }
 
     private func layoutLabel(_ label: NSTextField, x: CGFloat, centerY: CGFloat, width: CGFloat, height: CGFloat) {

@@ -224,6 +224,8 @@ struct ContentMatchInspectorView: View {
     @ObservedObject var model: FileSearchModel
     let result: FileSearchResult
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private var filteredOccurrences: [ContentDocumentMatches.Occurrence] {
         guard let matches = model.contentMatches, matches.path == result.path else { return [] }
         guard let term = model.contentInspectorTermFilter else { return matches.occurrences }
@@ -418,7 +420,7 @@ struct ContentMatchInspectorView: View {
             HStack(spacing: 6) {
                 Text(L("第 %ld 行", occ.lineNumber))
                     .font(.caption2.monospacedDigit().weight(.medium))
-                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                    .foregroundStyle(isActive ? TextHighlight.highlightColor(for: colorScheme, selected: true) : .secondary)
                 Spacer(minLength: 4)
                 Button {
                     let snippet = occ.contextLines.map(\.text).joined(separator: "\n")
@@ -441,7 +443,7 @@ struct ContentMatchInspectorView: View {
                             line.text,
                             terms: highlightTerms,
                             fontSize: 12,
-                            highlightColor: .accentColor,
+                            highlightColor: TextHighlight.highlightColor(for: colorScheme, selected: isActive),
                             weight: .semibold,
                             includePinyin: false
                         ))

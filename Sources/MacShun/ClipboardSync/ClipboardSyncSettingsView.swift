@@ -139,9 +139,14 @@ struct ClipboardSyncSettingsSections: View {
     private var addDeviceBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                TextField(L("输入对方 IP（如 172.16.30.81）或粘贴邀请码"), text: $ui.connectInput)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { handleSmartConnect() }
+                TextField(
+                    L("输入对方 IP（如 172.16.30.81）或粘贴邀请码"),
+                    text: $ui.connectInput,
+                    prompt: Text(L("输入对方 IP（如 172.16.30.81）或粘贴邀请码"))
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { handleSmartConnect() }
                 Button(L("连接")) {
                     handleSmartConnect()
                 }
@@ -159,8 +164,8 @@ struct ClipboardSyncSettingsSections: View {
                     onCopyInviteCode(code)
                     ui.show(L("已复制邀请码，在另一台电脑的 Win顺 或 Mac顺 粘贴连接即可"))
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.small)
             }
         }
     }
@@ -260,8 +265,8 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("移除"), role: .destructive) {
                 confirmRemovePeer(peer)
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.small)
         }
     }
 
@@ -281,8 +286,8 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("连接")) {
                 startConnectOrPair(endpoint: peer.endpoint, label: peer.deviceName)
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.small)
             .disabled(sync.activePairing != nil)
         }
     }
@@ -292,7 +297,8 @@ struct ClipboardSyncSettingsSections: View {
     @ViewBuilder
     private var advancedContent: some View {
         LabeledContent(L("本机名称")) {
-            TextField(defaultHostName, text: $config.deviceName)
+            TextField(L("本机名称"), text: $config.deviceName, prompt: Text(defaultHostName))
+                .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 220)
         }
@@ -311,15 +317,15 @@ struct ClipboardSyncSettingsSections: View {
                         onCopyInviteCode(address)
                         ui.show(L("已复制本机地址 %@", address))
                     }
-                    .controlSize(.small)
                     .nativeButtonHover()
+                    .controlSize(.small)
                 }
                 Button(L("重新扫描")) {
                     sync.refreshDiscoveryAndReconnect()
                     ui.show(L("已重新扫描局域网并尝试重连设备"))
                 }
-                .controlSize(.small)
                 .nativeButtonHover()
+                .controlSize(.small)
             }
         }
 
@@ -380,13 +386,13 @@ struct ClipboardSyncSettingsSections: View {
                                 testManualPeer(ep)
                             }
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.small)
                         Button(L("移除")) {
                             config.manualPeers.removeAll { $0 == addr }
                         }
-                        .controlSize(.small)
                         .nativeButtonHover()
+                        .controlSize(.small)
                     }
                 }
             }
@@ -416,8 +422,8 @@ struct ClipboardSyncSettingsSections: View {
             Button(L("重置群组密钥…"), role: .destructive) {
                 confirmResetGroup()
             }
-            .controlSize(.small)
             .nativeButtonHover()
+            .controlSize(.small)
         }
     }
 

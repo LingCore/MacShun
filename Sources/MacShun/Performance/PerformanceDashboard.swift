@@ -37,6 +37,7 @@ struct PerformanceDashboard: View {
             Divider()
             VStack(spacing: 5) {
                 reading(L("内存用量"), symbol: "memorychip", value: snapshot.memory?.description ?? missing(.memory))
+                reading(L("网速"), symbol: "arrow.up.arrow.down", value: snapshot.network?.detailedDescription ?? missing(.network))
                 reading(L("芯片温度"), symbol: "thermometer.medium", value: snapshot.temperature == nil ? missing(.temperature) : snapshot.text(.temperature))
                 if let speeds = snapshot.fanSpeeds, !speeds.isEmpty {
                     ForEach(speeds.indices, id: \.self) { index in
@@ -51,14 +52,17 @@ struct PerformanceDashboard: View {
         .padding(.horizontal, 15)
         .padding(.top, 8)
         .padding(.bottom, 7)
-        .frame(minWidth: 248)
+        .frame(minWidth: 296)
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private var missingReading: String { snapshot.sampledForMenu ? L("暂不可用") : L("正在读取…") }
 
     private func missing(_ metric: PerformanceMetric) -> String {
-        metric == .cpu && snapshot.cpuPending ? L("正在读取…") : missingReading
+        if (metric == .cpu && snapshot.cpuPending) || (metric == .network && snapshot.networkPending) {
+            return L("正在读取…")
+        }
+        return missingReading
     }
 
     private func gauge(_ metric: PerformanceMetric, color: Color) -> some View {
@@ -90,9 +94,14 @@ struct PerformanceDashboard: View {
     private func reading(_ title: String, symbol: String, value: String) -> some View {
         HStack(spacing: 7) {
             Image(systemName: symbol).frame(width: 15).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(title).foregroundStyle(.secondary)
+            Text(title)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 10)
-            Text(value).monospacedDigit()
+            Text(value)
+                .monospacedDigit()
+                .lineLimit(1)
         }
         .font(.callout)
         .accessibilityElement(children: .combine)

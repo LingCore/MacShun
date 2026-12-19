@@ -63,11 +63,14 @@ struct DriveIdentity: Equatable {
 
     /// 如果上次缓存记录的 FSEvents 状态仍与当前卷连续，则返回可用于历史重放的起始 eventID。
     func resumableEventID(from cached: DriveIndexCache.Header, currentEventID: FSEventStreamEventId) -> FSEventStreamEventId? {
-        guard cached.eventID > 0, cached.eventID <= currentEventID else { return nil }
-        if let saved = cached.fseventsUUID, let current = fseventsUUID, saved == current {
-            return cached.eventID
+        guard cached.volumeID == volumeID, cached.eventID > 0, cached.eventID <= currentEventID else { return nil }
+        if let saved = cached.fseventsUUID, let current = fseventsUUID {
+            return saved == current ? cached.eventID : nil
         }
-        if fseventsUUID == nil, let saved = cached.bootUUID, let current = bootUUID, saved == current {
+        // 新挂载的卷在初扫快照时 `.fseventsd` 可能尚未分配 fseventsUUID（saved == nil），
+        // 或卷本身无持久化 UUID（如 exFAT/NTFS）；只要未出现过不同 fseventsUUID 且仍在同一次系统启动会话内，
+        // 宿主级 FSEvents 历史序列依然连续，可安全续接追赶。
+        if cached.fseventsUUID == nil, let saved = cached.bootUUID, let current = bootUUID, saved == current {
             return cached.eventID
         }
         return nil

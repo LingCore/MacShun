@@ -318,9 +318,10 @@ struct PermissionGuideView: View {
         HStack(spacing: 14) {
             icon
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(headline)
                         .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(2)
                     if model.total > 1 && !model.relaunching {
                         Text("\(model.step)/\(model.total)")
                             .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -328,8 +329,10 @@ struct PermissionGuideView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .fixedSize()
                     }
                 }
+                .padding(.trailing, 24)
                 Text(detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -378,13 +381,15 @@ struct PermissionGuideView: View {
         if model.relaunching {
             Image(systemName: "arrow.clockwise.circle.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(Color.accentColor)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, Color.accentColor)
                 .frame(width: 52, height: 52)
                 .transition(.scale.combined(with: .opacity))
         } else if model.granted {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(.green)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, .green)
                 .frame(width: 52, height: 52)
                 .transition(.scale.combined(with: .opacity))
         } else {

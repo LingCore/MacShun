@@ -1575,6 +1575,14 @@ final class FileIndex: ObservableObject {
             self.flushWatchedChanges(gen)
             return self.latestExternalEventIDs()
         }
+        // 在 driveQueue 上刷新初扫时尚未拿到 fseventsUUID 的外接卷身份，避免在主索引串行队列上执行外接卷 I/O。
+        for root in toScan where isStillActive() {
+            if let initial = identities[root], initial.fseventsUUID == nil,
+               let refreshed = self.driveIdentity(root),
+               refreshed.volumeID == initial.volumeID {
+                identities[root] = refreshed
+            }
+        }
         queue.async {
             guard self.isCurrentScan(gen) else { return }
             let stillPlanned = self.activeDriveRoots(drives, token: driveToken).filter { self.plannedRoots.contains($0) }

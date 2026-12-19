@@ -214,9 +214,10 @@ final class PerformanceMonitor: ObservableObject {
             guard let self, self.generation == currentGeneration else { return }
             self.history.append(sample)
             self.snapshot = sample
-            if sample.cpuPending && request.readsFans {
-                // 仅展开菜单才开启 CPU 时，尽快给出区间占用，避免空等整个刷新周期。
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+            if sample.cpuPending || sample.networkPending {
+                // 首次建立 CPU / 网速基线时尽快补采一次，避免刚开启或展开菜单时干等整个刷新周期。
+                let delay: DispatchTimeInterval = request.readsFans ? .milliseconds(400) : .milliseconds(900)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self, self.generation == currentGeneration else { return }
                     self.worker.async { [weak self] in self?.sampleOnce(generation: currentGeneration) }
                 }

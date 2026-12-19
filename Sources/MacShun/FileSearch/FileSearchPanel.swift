@@ -2982,6 +2982,7 @@ struct FileSearchView: View {
                     .foregroundStyle(.tertiary)
                     .frame(width: 16, height: 16)
                     .overlay { FileSearchResizeRegion() }
+                    .padding(2)
                     .accessibilityHidden(true)
             }
         }
@@ -3108,15 +3109,24 @@ struct FileSearchView: View {
         let expanded = model.isExpanded
         let height = Self.inputHeaderHeight(expanded: expanded)
         return GeometryReader { geometry in
-            let scopePresentation: ScopePicker.Presentation = if geometry.size.width < (expanded ? 470 : 400) {
+            let showsFileTools = expanded && model.effectiveScope != .system
+            let showsInspectorTool = model.searchesContent && geometry.size.width >= Self.sidebarBreakpoint
+            let extraToolWidth: CGFloat = showsFileTools
+                ? CGFloat((model.canUseGalleryView ? 32 : 0) + (showsInspectorTool ? 32 : 0))
+                : 0
+            let iconThreshold: CGFloat = (showsFileTools ? 535 : (expanded ? 470 : 400)) + extraToolWidth
+            let fullThreshold: CGFloat = (showsFileTools ? 710 : 590) + extraToolWidth
+            let scopePresentation: ScopePicker.Presentation = if geometry.size.width < iconThreshold {
                 .icons
-            } else if expanded && geometry.size.width >= 590 {
+            } else if expanded && geometry.size.width >= fullThreshold {
                 .fullTitles
             } else {
                 .shortTitles
             }
-            let showsFileTools = expanded && model.effectiveScope != .system
-            HStack(spacing: expanded ? 9 : 8) {
+            let tight = geometry.size.width < 460
+            let rowSpacing: CGFloat = tight ? 4 : (expanded ? 9 : 8)
+            let fieldMinWidth: CGFloat = expanded ? (geometry.size.width >= 520 ? 96 : 44) : 80
+            HStack(spacing: rowSpacing) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: expanded ? 17 : 20, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -3135,6 +3145,7 @@ struct FileSearchView: View {
                     onHorizontalMove: { model.handleGalleryHorizontalMove($0) },
                     onFocusClick: { model.exitGridNavigation() }
                 )
+                .frame(minWidth: fieldMinWidth)
                 if let cursor = model.queryHistoryCursor, model.queryHistoryTotalCount > 0 {
                     Text(L("历史 %ld/%ld", cursor + 1, model.queryHistoryTotalCount))
                         .font(.caption2.monospacedDigit())
@@ -3191,22 +3202,22 @@ struct FileSearchView: View {
                     .padding(.leading, expanded ? 0 : 8)
                 }
                 if showsFileTools {
-                    Divider().frame(height: 18).padding(.horizontal, 2)
-                    headerTools
+                    Divider().frame(height: 18).padding(.horizontal, tight ? 1 : 2)
+                    headerTools(showsInspector: showsInspectorTool, tight: tight)
                 }
                 panelToggle
             }
-            .padding(.horizontal, expanded ? 12 : 17)
+            .padding(.horizontal, expanded ? (tight ? 10 : 12) : 17)
             .frame(maxHeight: .infinity)
             .padding(.top, expanded ? Self.gap : 0)
         }
         .frame(height: height)
     }
 
-    private var headerTools: some View {
+    private func headerTools(showsInspector: Bool, tight: Bool) -> some View {
         let visible = model.showsPanelFilters
         let title = visible ? L("隐藏筛选") : L("显示筛选")
-        return HStack(spacing: 4) {
+        return HStack(spacing: tight ? 2 : 4) {
             if model.canUseGalleryView {
                 let isGallery = model.expandedViewMode == .gallery
                 let modeHelp = isGallery ? L("切换到列表视图（⌘1）") : L("切换到图片画廊视图（⌘2）")
@@ -3223,7 +3234,7 @@ struct FileSearchView: View {
                 .help(modeHelp)
             }
 
-            if model.searchesContent {
+            if showsInspector {
                 let inspectorActive = model.showsContentInspector
                 let inspectorTitle = inspectorActive ? L("隐藏正文命中预览") : L("正文命中预览")
                 Button {
@@ -3466,8 +3477,8 @@ struct FileSearchView: View {
 
     private var expandedFooter: some View {
         adaptiveResultFooter
-            .padding(.horizontal, 12)
-            .padding(.trailing, 7)
+            .padding(.leading, 12)
+            .padding(.trailing, 26)
             .frame(height: Self.footerHeight)
     }
 
@@ -3958,6 +3969,8 @@ private struct FileResultRow: View {
     let compact: Bool
     let columns: FileResultColumns
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private static let home = FileManager.default.homeDirectoryForCurrentUser.path
     private static let sizeFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
@@ -4173,7 +4186,7 @@ private struct FileResultRow: View {
             value,
             terms: terms,
             fontSize: size,
-            highlightColor: expanded ? .accentColor : .primary,
+            highlightColor: expanded ? TextHighlight.highlightColor(for: colorScheme, selected: isSelected) : .primary,
             weight: .semibold,
             includePinyin: includePinyin
         )

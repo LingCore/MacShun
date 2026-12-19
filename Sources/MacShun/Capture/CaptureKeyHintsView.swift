@@ -2,6 +2,11 @@
 
 import AppKit
 
+@MainActor
+private final class FlippedHintsStack: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// 角落上下文快捷键浮卡（参考 WinShun CaptureKeyHints / PixPin）：
 /// 仅展示当前截图阶段可用的键帽，自动避让选区/工具栏，指针靠近时半透明以免遮挡画面。
 @MainActor
@@ -11,8 +16,8 @@ final class CaptureKeyHintsView: NSView {
         let label: String
     }
 
-    private let contentStack = NSView()
-    private let divider = NSBox()
+    private let contentStack = FlippedHintsStack()
+    private let divider = NSView()
     private let footerButton = NSButton()
     private var currentRows: [Row] = []
     private var permanentlyHidden = false
@@ -31,13 +36,11 @@ final class CaptureKeyHintsView: NSView {
         layer?.borderWidth = 1
 
         addSubview(contentStack)
-        divider.boxType = .separator
-        divider.alphaValue = 0.25
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
         addSubview(divider)
 
         footerButton.isBordered = false
-        footerButton.font = .systemFont(ofSize: 11, weight: .medium)
-        footerButton.contentTintColor = NSColor.white.withAlphaComponent(0.78)
         footerButton.target = self
         footerButton.action = #selector(footerTapped)
         addSubview(footerButton)
@@ -92,35 +95,50 @@ final class CaptureKeyHintsView: NSView {
             var x: CGFloat = 0
             for (i, key) in item.row.keys.enumerated() {
                 let w = item.capWidths[i]
+                let capBox = FlippedHintsStack(frame: CGRect(x: x, y: y + 1, width: w, height: 18))
+                capBox.wantsLayer = true
+                capBox.layer?.cornerRadius = 4
+                capBox.layer?.cornerCurve = .continuous
+                capBox.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+                capBox.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+                capBox.layer?.borderWidth = 0.5
+
                 let cap = NSTextField(labelWithString: key)
                 cap.font = capFont
                 cap.textColor = .white
                 cap.alignment = .center
-                cap.wantsLayer = true
-                cap.layer?.cornerRadius = 4
-                cap.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-                cap.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
-                cap.layer?.borderWidth = 0.5
-                cap.frame = CGRect(x: x, y: y + 1, width: w, height: 18)
-                contentStack.addSubview(cap)
+                let capH = ceil(cap.intrinsicContentSize.height)
+                cap.frame = CGRect(x: 0, y: floor((18 - capH) / 2), width: w, height: capH)
+                capBox.addSubview(cap)
+                contentStack.addSubview(capBox)
                 x += w + capGap
             }
             let desc = NSTextField(labelWithString: item.row.label)
             desc.font = labelFont
             desc.textColor = NSColor.white.withAlphaComponent(0.92)
-            desc.frame = CGRect(x: keyColumnWidth + colGap, y: y + 2, width: item.labelWidth + 4, height: 16)
+            let descH = ceil(desc.intrinsicContentSize.height)
+            desc.frame = CGRect(x: keyColumnWidth + colGap, y: y + floor((rowH - descH) / 2), width: item.labelWidth + 4, height: descH)
             contentStack.addSubview(desc)
             y += rowH + rowGap
         }
         let rowsHeight = max(0, y - rowGap)
-        let innerWidth = max(140, keyColumnWidth + colGap + labelColumnWidth + 4)
+        let footerText = permanentlyHidden ? L("一直显示（?）") : L("不再显示（? 随时呼出）")
+        let footerStyle = NSMutableParagraphStyle()
+        footerStyle.alignment = .center
+        let footerAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.80),
+            .paragraphStyle: footerStyle,
+        ]
+        footerButton.attributedTitle = NSAttributedString(string: footerText, attributes: footerAttrs)
+        let footerWidth = ceil((footerText as NSString).size(withAttributes: footerAttrs).width) + 6
+
+        let innerWidth = max(140, keyColumnWidth + colGap + labelColumnWidth + 4, footerWidth)
         contentStack.frame = CGRect(x: padX, y: padY, width: innerWidth, height: rowsHeight)
 
-        let divY = contentStack.frame.maxY + 7
+        let divY = contentStack.frame.maxY + 8
         divider.frame = CGRect(x: padX, y: divY, width: innerWidth, height: 1)
 
-        footerButton.title = permanentlyHidden ? L("一直显示（?）") : L("不再显示（? 随时呼出）")
-        footerButton.sizeToFit()
         footerButton.frame = CGRect(x: padX, y: divY + 5, width: innerWidth, height: 18)
         setFrameSize(CGSize(width: innerWidth + padX * 2, height: footerButton.frame.maxY + 7))
     }

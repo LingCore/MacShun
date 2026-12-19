@@ -188,9 +188,10 @@ enum ConfigTransfer {
             result.clipboard.defaultOpenFilter = "all"
         }
 
-        // 去重排除应用列表
+        // 去重排除应用列表与按应用输入法规则
         result.keyboard.excludedApps = uniqueStrings(imported.keyboard.excludedApps)
         result.clipboard.excludedApps = uniqueStrings(imported.clipboard.excludedApps)
+        result.inputSource = InputSourceConfig.normalized(imported.inputSource)
         return result
     }
 
@@ -238,6 +239,7 @@ enum ConfigTransfer {
         }
         copy.keyboard.excludedApps = uniqueStrings(copy.keyboard.excludedApps)
         copy.clipboard.excludedApps = uniqueStrings(copy.clipboard.excludedApps)
+        copy.inputSource = InputSourceConfig.normalized(copy.inputSource)
         return copy
     }
 

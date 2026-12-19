@@ -100,6 +100,48 @@
 			<string>已连接 %ld 台设备</string>
 		</dict>
 	</dict>
+	<key>%ld 处冲突</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>%ld 处冲突</string>
+		</dict>
+	</dict>
+	<key>%ld 张图片</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>%ld 张图片</string>
+		</dict>
+	</dict>
+	<key>%ld 项结果</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>%ld 项结果</string>
+		</dict>
+	</dict>
 	<key>暂停剪贴板共享（已连接 %ld 台）</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

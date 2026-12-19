@@ -484,6 +484,43 @@ enum PerformanceRefreshInterval: Int, Codable, CaseIterable {
     }
 }
 
+enum MenuBarAutoHideDelay: Int, Codable, CaseIterable {
+    case off = 0
+    case fiveSeconds = 5
+    case tenSeconds = 10
+    case fifteenSeconds = 15
+    case thirtySeconds = 30
+
+    var title: String {
+        switch self {
+        case .off: L("关闭")
+        case .fiveSeconds: L("5 秒后")
+        case .tenSeconds: L("10 秒后")
+        case .fifteenSeconds: L("15 秒后")
+        case .thirtySeconds: L("30 秒后")
+        }
+    }
+}
+
+struct MenuBarConfig: Codable, Equatable {
+    /// 是否在菜单栏显示 Mac顺 图标（隐藏后可再次打开 Mac顺 应用以进入设置）。
+    var showAppIcon = true
+    /// 是否在菜单栏启用图标折叠收纳（类似 Windows 任务栏托盘折叠）。
+    var foldIcons = false
+    /// 展开已收纳的菜单栏图标后是否自动重新折叠。
+    var autoHideDelay: MenuBarAutoHideDelay = .tenSeconds
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MenuBarConfig()
+        showAppIcon = c.value(.showAppIcon, default: d.showAppIcon)
+        foldIcons = c.value(.foldIcons, default: d.foldIcons)
+        autoHideDelay = c.value(.autoHideDelay, default: d.autoHideDelay)
+    }
+}
+
 struct PerformanceConfig: Codable, Equatable {
     /// 仅包含影响菜单栏渲染外观的配置项（不含刷新间隔），避免调整采样周期时触发多余重绘。
     struct VisualSignature: Equatable {
@@ -492,6 +529,7 @@ struct PerformanceConfig: Codable, Equatable {
         let gpu: Bool
         let memory: Bool
         let temperature: Bool
+        let network: Bool
         let menuBarStyle: PerformanceMenuBarStyle
         let combineProcessors: Bool
     }
@@ -501,6 +539,7 @@ struct PerformanceConfig: Codable, Equatable {
     var gpu = false
     var memory = true
     var temperature = false
+    var network = false
     var menuBarStyle: PerformanceMenuBarStyle = .text
     var combineProcessors = true
     var refreshInterval: PerformanceRefreshInterval = .fiveSeconds
@@ -512,6 +551,7 @@ struct PerformanceConfig: Codable, Equatable {
             gpu: gpu,
             memory: memory,
             temperature: temperature,
+            network: network,
             menuBarStyle: menuBarStyle,
             combineProcessors: combineProcessors
         )
@@ -524,6 +564,7 @@ struct PerformanceConfig: Codable, Equatable {
             case .gpu: gpu
             case .memory: memory
             case .temperature: temperature
+            case .network: network
             }
         }
     }
@@ -541,6 +582,7 @@ struct PerformanceConfig: Codable, Equatable {
         gpu = c.value(.gpu, default: d.gpu)
         memory = c.value(.memory, default: d.memory)
         temperature = c.value(.temperature, default: d.temperature)
+        network = c.value(.network, default: d.network)
         menuBarStyle = c.value(.menuBarStyle, default: d.menuBarStyle)
         combineProcessors = c.value(.combineProcessors, default: d.combineProcessors)
         refreshInterval = c.value(.refreshInterval, default: d.refreshInterval)
@@ -572,8 +614,139 @@ struct CaptureConfig: Codable, Equatable {
     }
 }
 
+enum InputSourceFallbackMode: String, Codable, CaseIterable, Identifiable {
+    /// 未设置规则的应用保持当前输入法不动。
+    case keepCurrent
+    /// 记住每个未设置规则的应用上次使用的输入法，再次切回时自动恢复。
+    case rememberLast
+    /// 未设置规则的应用一律切到指定的默认输入法。
+    case useDefault
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .keepCurrent: L("保持当前")
+        case .rememberLast: L("记住各应用上次")
+        case .useDefault: L("切到默认输入法")
+        }
+    }
+}
+
+struct AppInputSourceRule: Codable, Equatable, Identifiable {
+    /// 应用的 Bundle ID（如 com.apple.Terminal）。
+    var bundleID: String
+    /// 目标输入源 ID（如 com.apple.keylayout.ABC）。
+    var sourceID: String
+    /// 添加或更新时的输入源显示名快照，输入法被停用或移除时用于界面友好显示。
+    var sourceName: String = ""
+
+    var id: String { bundleID }
+
+    init(bundleID: String, sourceID: String, sourceName: String = "") {
+        self.bundleID = bundleID
+        self.sourceID = sourceID
+        self.sourceName = sourceName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bundleID = c.value(.bundleID, default: "")
+        sourceID = c.value(.sourceID, default: "")
+        sourceName = c.value(.sourceName, default: "")
+    }
+}
+
+struct InputSourceConfig: Codable, Equatable {
+    /// 是否启用按应用自动切换默认输入法（独立于“快捷键像 Windows”，不需要额外系统权限）。
+    var enabled = false
+    /// 切换输入法时在屏幕下方短暂显示轻量胶囊提示。
+    var showIndicator = true
+    /// 未单独配置规则的应用如何处理。
+    var fallbackMode: InputSourceFallbackMode = .keepCurrent
+    /// `fallbackMode == .useDefault` 时使用的目标输入源 ID。
+    var defaultSourceID: String?
+    /// `defaultSourceID` 的显示名快照。
+    var defaultSourceName: String = ""
+    /// 按应用指定的默认输入法列表（保留用户添加顺序，bundleID 唯一）。
+    var rules: [AppInputSourceRule] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = InputSourceConfig()
+        enabled = c.value(.enabled, default: d.enabled)
+        showIndicator = c.value(.showIndicator, default: d.showIndicator)
+        fallbackMode = c.value(.fallbackMode, default: d.fallbackMode)
+        if let rawDefault = try? c.decodeIfPresent(String.self, forKey: .defaultSourceID) {
+            let trimmed = rawDefault.trimmingCharacters(in: .whitespacesAndNewlines)
+            defaultSourceID = trimmed.isEmpty ? nil : trimmed
+        } else {
+            defaultSourceID = d.defaultSourceID
+        }
+        let trimmedDefaultName = c.value(.defaultSourceName, default: d.defaultSourceName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        defaultSourceName = defaultSourceID == nil ? "" : trimmedDefaultName
+        rules = Self.normalizedRules(c.value(.rules, default: d.rules))
+    }
+
+    func rule(for bundleID: String) -> AppInputSourceRule? {
+        rules.first { $0.bundleID == bundleID }
+    }
+
+    mutating func setRule(bundleID: String, sourceID: String, sourceName: String = "") {
+        let bid = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sid = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bid.isEmpty, !sid.isEmpty else { return }
+        if let index = rules.firstIndex(where: { $0.bundleID == bid }) {
+            let sourceChanged = rules[index].sourceID != sid
+            rules[index].sourceID = sid
+            if !trimmedName.isEmpty {
+                rules[index].sourceName = trimmedName
+            } else if sourceChanged {
+                rules[index].sourceName = ""
+            }
+        } else {
+            rules.append(AppInputSourceRule(bundleID: bid, sourceID: sid, sourceName: trimmedName))
+        }
+    }
+
+    mutating func removeRule(for bundleID: String) {
+        rules.removeAll { $0.bundleID == bundleID }
+    }
+
+    static func normalized(_ config: InputSourceConfig) -> InputSourceConfig {
+        var copy = config
+        if let rawDefault = copy.defaultSourceID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDefault.isEmpty {
+            copy.defaultSourceID = rawDefault
+            copy.defaultSourceName = copy.defaultSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            copy.defaultSourceID = nil
+            copy.defaultSourceName = ""
+        }
+        copy.rules = normalizedRules(copy.rules)
+        return copy
+    }
+
+    static func normalizedRules(_ raw: [AppInputSourceRule]) -> [AppInputSourceRule] {
+        var seen = Set<String>()
+        var result: [AppInputSourceRule] = []
+        for item in raw {
+            let bid = item.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sid = item.sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = item.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !bid.isEmpty, !sid.isEmpty, seen.insert(bid).inserted else { continue }
+            result.append(AppInputSourceRule(bundleID: bid, sourceID: sid, sourceName: name))
+        }
+        return result
+    }
+}
+
 struct AppConfig: Codable, Equatable {
     var keyboard = KeyboardConfig()
+    var inputSource = InputSourceConfig()
     var mouse = MouseConfig()
     var clipboard = ClipboardConfig()
     var fileSearch = FileSearchConfig()
@@ -581,12 +754,14 @@ struct AppConfig: Codable, Equatable {
     var window = WindowConfig()
     var update = UpdateConfig()
     var performance = PerformanceConfig()
+    var menuBar = MenuBarConfig()
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         keyboard = c.value(.keyboard, default: KeyboardConfig())
+        inputSource = c.value(.inputSource, default: InputSourceConfig())
         mouse = c.value(.mouse, default: MouseConfig())
         clipboard = c.value(.clipboard, default: ClipboardConfig())
         fileSearch = c.value(.fileSearch, default: FileSearchConfig())
@@ -594,6 +769,7 @@ struct AppConfig: Codable, Equatable {
         window = c.value(.window, default: WindowConfig())
         update = c.value(.update, default: UpdateConfig())
         performance = c.value(.performance, default: PerformanceConfig())
+        menuBar = c.value(.menuBar, default: MenuBarConfig())
     }
 }
 

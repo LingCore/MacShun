@@ -51,8 +51,14 @@ struct SettingsSearchTests {
         #expect(first("GPU") == .gpuUsage)
         #expect(first("内存") == .memoryUsage)
         #expect(finds("温度", .chipTemperature))
+        #expect(first("网速") == .networkSpeed)
+        #expect(finds("bandwidth", .networkSpeed))
         #expect(finds("ram", .memoryUsage))
         #expect(finds("菜单栏", .performanceEnabled))
+        #expect(finds("折叠收纳", .menuBarFoldIcons))
+        #expect(finds("隐藏图标", .menuBarShowAppIcon))
+        #expect(finds("hidden bar", .menuBarFoldIcons))
+        #expect(finds("自动折叠", .menuBarAutoHide))
         #expect(first("刷新间隔") == .performanceRefreshInterval)
         #expect(finds("refresh", .performanceRefreshInterval))
     }
@@ -75,5 +81,11 @@ struct SettingsSearchTests {
         #expect(finds("冲突", .shortcutConflicts))
         #expect(finds("导出配置", .configTransfer))
         #expect(finds("排错", .diagnosticsSummary))
+        #expect(finds("输入法", .inputSourceEnabled))
+        #expect(finds("input source", .inputSourceEnabled))
+        #expect(finds("浮标", .inputSourceIndicator))
+        #expect(finds("indicator", .inputSourceIndicator))
+        #expect(finds("默认输入法", .inputSourceFallback))
+        #expect(finds("按应用指定默认输入法", .inputSourceRules))
     }
 }

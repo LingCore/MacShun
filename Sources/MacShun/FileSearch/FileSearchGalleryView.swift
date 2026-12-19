@@ -27,6 +27,8 @@ struct FileSearchGalleryView: View {
     @ObservedObject var model: FileSearchModel
     let viewportWidth: CGFloat
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private let gridPadding: CGFloat = 10
     private let gridSpacing: CGFloat = 10
 
@@ -143,8 +145,8 @@ struct FileSearchGalleryView: View {
                     )
                     .frame(maxWidth: .infinity)
                     .frame(height: thumbHeight)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                     if hovering && !isRenaming {
                         Button {
@@ -190,7 +192,7 @@ struct FileSearchGalleryView: View {
                         result.name,
                         terms: model.nameHighlightTerms,
                         fontSize: 12,
-                        highlightColor: .accentColor,
+                        highlightColor: TextHighlight.highlightColor(for: colorScheme, selected: selected),
                         weight: .semibold,
                         includePinyin: true
                     ))
@@ -206,13 +208,13 @@ struct FileSearchGalleryView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .padding(7)
+            .padding(6)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(hovering ? 0.05 : 0.02))
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(selected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 0.5)
             }
             .contentShape(Rectangle())

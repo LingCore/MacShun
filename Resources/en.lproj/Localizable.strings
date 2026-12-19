@@ -135,7 +135,7 @@
 "识别是哪个鼠标、哪把键盘在输入" = "Tell which mouse or keyboard is in use";
 "重启生效" = "Restart to Apply";
 "去授权" = "Grant";
-"打开 Mac顺 的开关，再点“退出并重新打开”" = "Turn on Mac顺, then click “Quit & Reopen”";
+"打开 Mac顺 的开关，再点“退出并重新打开”" = "Turn on MacShun, then click “Quit & Reopen”";
 "已经授权但还没生效，请重新启动 Mac顺。" = "Permission granted but not active yet. Please restart MacShun.";
 "权限" = "Permissions";
 "在“系统设置 → 隐私与安全性”里打开 Mac顺 的开关，一般马上生效。" = "Turn on MacShun in System Settings → Privacy & Security. It usually takes effect right away.";
@@ -208,7 +208,6 @@
 "不限" = "Any";
 "显示筛选" = "Show Filters";
 "隐藏筛选" = "Hide Filters";
-"%ld 项结果" = "%ld Results";
 "筛选已启用" = "Filters active";
 "类型" = "Kind";
 "向左滚动" = "Scroll Left";
@@ -303,9 +302,9 @@
 "小" = "Small";
 "大" = "Large";
 "完全磁盘访问权限" = "Full Disk Access";
-"可选。把光标大小直接改进系统设置，授权后重新启动 Mac顺 生效" = "Optional. Lets Mac顺 change the pointer size in System Settings directly. Takes effect after Mac顺 restarts";
+"可选。把光标大小直接改进系统设置，授权后重新启动 Mac顺 生效" = "Optional. Lets MacShun change the pointer size in System Settings directly. Takes effect after MacShun restarts";
 "就是“系统设置 → 辅助功能 → 显示 → 指针大小”，在哪边改都一样。" = "This is the same setting as System Settings → Accessibility → Display → Pointer size; changing either one changes both.";
-"没有“完全磁盘访问权限”，改不了系统设置，光标只在 Mac顺 运行时变大。授权后重新启动 Mac顺 生效。" = "Without Full Disk Access, Mac顺 can’t change the system setting, so the pointer is only enlarged while Mac顺 is running. Takes effect after Mac顺 restarts.";
+"没有“完全磁盘访问权限”，改不了系统设置，光标只在 Mac顺 运行时变大。授权后重新启动 Mac顺 生效。" = "Without Full Disk Access, MacShun can’t change the system setting, so the pointer is only enlarged while MacShun is running. Takes effect after MacShun restarts.";
 "显示器" = "Displays";
 "显示器缩放" = "Display scaling";
 "显示器缩放和刷新率" = "Display scaling and refresh rate";
@@ -690,6 +689,7 @@
 "CPU" = "CPU";
 "GPU" = "GPU";
 "内存" = "Memory";
+"网速" = "Network Speed";
 "性能监控" = "Performance Monitor";
 "芯片温度" = "Chip Temperature";
 "内存用量" = "Memory used";
@@ -698,13 +698,16 @@
 "无风扇" = "No fans";
 "正在读取…" = "Reading…";
 "暂不可用" = "Unavailable";
-"在菜单栏查看占用和温度" = "See usage and temperature in the menu bar";
+"在菜单栏查看占用、网速和温度" = "See usage, network speed, and temperature in the menu bar";
+"Mac顺 菜单栏图标已隐藏，性能监控暂不会显示。" = "MacShun's menu bar icon is hidden, so performance readings won't appear.";
+"恢复显示" = "Show Again";
 "启用性能监控" = "Enable Performance Monitor";
 "处理器总占用" = "Overall processor usage";
 "显示占用最高的一块 GPU" = "Shows the busiest GPU";
 "图形处理器占用" = "Graphics processor usage";
 "应用、联动和压缩内存" = "App, wired and compressed memory";
 "CPU / GPU 的最高传感器读数" = "Highest CPU / GPU sensor reading";
+"实时上传与下载速度" = "Live upload and download speed";
 "菜单栏显示" = "Show in Menu Bar";
 "菜单栏样式" = "Menu Bar Style";
 "文字读数" = "Text Readings";
@@ -719,10 +722,38 @@
 "芯片内左侧为 CPU，右侧为 GPU。悬停菜单栏可查看读数。" = "CPU is on the left of the chip and GPU is on the right. Hover over the menu bar item for exact readings.";
 "悬停菜单栏可查看读数。" = "Hover over the menu bar item for exact readings.";
 "实线为 CPU，虚线为 GPU。" = "The solid line shows CPU and the dashed line shows GPU.";
+"处理器实线为 CPU、虚线为 GPU；网速实线为下载、虚线为上传。" = "Processors: solid for CPU, dashed for GPU. Network: solid for download, dashed for upload.";
+"网速实线为下载，虚线为上传。" = "Network: solid line for download, dashed line for upload.";
 "菜单收起时仅采集勾选的项目。展开菜单可查看全部读数和风扇转速。低电量模式会放慢刷新，部分机型可能无法读取 GPU 或温度。" = "Only selected readings are sampled when the menu is closed. Open the menu to see all readings and fan speeds. Low Power Mode slows updates. GPU or temperature readings may be unavailable on some Macs.";
 "打开活动监视器" = "Open Activity Monitor";
 "想看哪个程序占用最多，可以打开活动监视器。内存占用不包含可回收的文件缓存。" = "Open Activity Monitor to see which apps use the most resources. Memory usage excludes reclaimable file caches.";
 "性能监控设置…" = "Performance Monitor Settings…";
+
+/* Menu bar visibility & folding */
+"菜单栏" = "Menu Bar";
+"显示 Mac顺 图标" = "Show MacShun Icon";
+"隐藏后可从“应用程序”或聚焦搜索再次打开 Mac顺 进入设置" = "When hidden, reopen MacShun from Applications or Spotlight to access Settings";
+"折叠收纳菜单栏图标" = "Collapse Menu Bar Icons";
+"在菜单栏加入分隔线与折叠按钮；按住 ⌘ 将图标拖到分隔线左侧，点击按钮即可隐藏或展开" = "Adds a divider and collapse button to the menu bar. Hold ⌘ and drag icons left of the divider, then click to hide or reveal them";
+"展开后自动折叠" = "Auto-Collapse After";
+"5 秒后" = "After 5 seconds";
+"10 秒后" = "After 10 seconds";
+"15 秒后" = "After 15 seconds";
+"30 秒后" = "After 30 seconds";
+"当前收纳状态" = "Current State";
+"展开图标" = "Expand Icons";
+"立即折叠" = "Collapse Now";
+"分隔线当前在折叠按钮右侧，请按住 ⌘ 将“|”拖到左侧后再折叠。" = "The divider is currently to the right of the collapse button. Hold ⌘ and drag \"|\" to its left before collapsing.";
+"右键折叠按钮可随时打开设置或退出。退出 Mac顺 时会自动恢复所有被折叠的菜单栏图标。" = "Right-click the collapse button anytime to open Settings or quit. Quitting MacShun automatically restores all hidden menu bar icons.";
+"菜单栏折叠分隔线：按住 ⌘ 将要隐藏的图标拖到此线左侧" = "Menu bar divider: hold ⌘ and drag icons to its left to hide them";
+"菜单栏折叠分隔线" = "Menu Bar Collapse Divider";
+"请按住 ⌘ 将分隔线“|”拖到折叠按钮左侧后再折叠" = "Hold ⌘ and drag the \"|\" divider to the left of the collapse button first";
+"菜单栏折叠按钮：需要调整分隔线位置" = "Menu bar collapse button: divider needs repositioning";
+"展开已隐藏的菜单栏图标（右键打开菜单）" = "Show hidden menu bar icons (right-click for menu)";
+"展开菜单栏图标" = "Show Menu Bar Icons";
+"折叠分隔线左侧的菜单栏图标（右键打开菜单）" = "Hide menu bar icons to the left of the divider (right-click for menu)";
+"折叠菜单栏图标" = "Hide Menu Bar Icons";
+"打开 Mac顺 设置…" = "Open MacShun Settings…";
 
 /* Cross-device clipboard sharing */
 "跨设备剪贴板共享" = "Cross-Device Clipboard Sharing";
@@ -1177,7 +1208,6 @@
 "去修改" = "Fix";
 "查看全部快捷键" = "View All Shortcuts";
 "无冲突" = "No Conflicts";
-"%ld 处冲突" = "%ld Conflicts";
 "集中查看并跳转调整截图、剪贴板、文件搜索、分屏与鼠标侧键快捷键，实时检测重复或遮挡。" = "Inspect and jump to shortcuts for Capture, Clipboard, File Search, Window Snap, and Mouse buttons with live conflict detection.";
 "未开启" = "Off";
 "去设置" = "Configure";
@@ -1288,7 +1318,6 @@
 "重命名失败：%@" = "Rename failed: %@";
 "列表视图" = "List View";
 "画廊视图" = "Gallery View";
-"%ld 张图片" = "%ld images";
 "仅看图片" = "Images Only";
 "缩略图大小" = "Thumbnail Size";
 "快速查看（⌘Y）" = "Quick Look (⌘Y)";
@@ -1304,3 +1333,31 @@
 "最近搜索" = "Recent Searches";
 "最近搜索（空框按 ↑ 或随时按 ⌥↑）" = "Recent Searches (↑ when empty or ⌥↑ anytime)";
 "清空搜索历史" = "Clear Search History";
+
+/* Per-app automatic input source switching */
+"输入法自动切换" = "Automatic Input Source";
+"按应用自动切换默认输入法" = "Auto-switch input source per app";
+"切到指定应用时自动切换到对应的英文或中文输入法，不需要额外系统权限" = "Switch to your preferred English or Chinese input source when entering an app — no extra permissions required";
+"切换时显示输入法浮标" = "Show input source indicator";
+"切换输入法时在屏幕下方短暂提示当前输入法，不影响点击和输入" = "Briefly display the active input source near the bottom of the screen without blocking clicks or typing";
+"系统当前可用输入法不足 2 种，请在“系统设置 → 键盘 → 输入法”中添加后再使用。" = "Fewer than 2 input sources are enabled. Add another input source in System Settings → Keyboard → Input Sources.";
+"打开键盘设置" = "Open Keyboard Settings";
+"未设置规则的应用" = "Apps without a rule";
+"保持当前" = "Keep Current";
+"记住各应用上次" = "Remember Per App";
+"切到默认输入法" = "Use Default";
+"切入未单独设置的应用时，保持当前输入法不变" = "Keep whichever input source is currently active";
+"自动记住每个应用上次使用的输入法，再次切回时恢复" = "Remember the last input source used in each app and restore it when you switch back";
+"切入未单独设置的应用时，统一切换到下面的默认输入法" = "Always switch to the default input source chosen below";
+"默认输入法" = "Default input source";
+"%@ 默认输入法" = "%@ default input source";
+"请选择输入法" = "Choose an input source";
+"%@（未启用）" = "%@ (Disabled)";
+"该输入法未启用" = "This input source is disabled";
+"按应用指定默认输入法" = "Per-app default input source";
+"添加应用" = "Add App";
+"正在运行的应用" = "Running Apps";
+"从“应用程序”选择…" = "Choose from Applications…";
+"快速开始" = "Quick Start";
+"将已安装的终端设为 %@" = "Set installed terminals to %@";
+"仅在切换前台应用时生效，不影响在应用内手动临时切换中英文；密码输入框受系统安全输入保护时会自动跳过。" = "Only switches when changing the active app, so you can freely toggle input sources while typing; automatically skipped when Secure Input protects a password field.";

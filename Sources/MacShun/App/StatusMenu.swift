@@ -177,6 +177,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
     private weak var dashboard: PerformanceDashboardHost?
     private let activeMenus: ActiveMenuTracker?
     private var performanceConfig = PerformanceConfig()
+    private var showAppIcon = true
     private let openClipboard: () -> Void
     private let capture: (CaptureMode) -> Void
     private var subscriptions: Set<AnyCancellable> = []
@@ -216,6 +217,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         self.openPerformance = openPerformance
         self.openClipboard = openClipboard
         self.capture = capture
+        self.performanceConfig = configStore.config.performance
+        self.showAppIcon = configStore.config.menuBar.showAppIcon
         super.init()
 
         let menu = NSMenu()
@@ -223,16 +226,26 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         menu.delegate = self
         item.menu = menu
         item.button?.imageScaling = .scaleNone
+        item.isVisible = showAppIcon
 
         configStore.$config
-            .map(\.performance)
-            .removeDuplicates()
+            .map { (perf: $0.performance, showIcon: $0.menuBar.showAppIcon) }
+            .removeDuplicates { $0.perf == $1.perf && $0.showIcon == $1.showIcon }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] perf in
+            .sink { [weak self] update in
                 guard let self else { return }
-                self.performanceConfig = perf
-                self.performance.apply(perf)
-                self.updateIcon()
+                let visibilityChanged = self.showAppIcon != update.showIcon
+                self.performanceConfig = update.perf
+                self.showAppIcon = update.showIcon
+                self.item.isVisible = update.showIcon
+                self.applyPerformanceMonitoring()
+                if update.showIcon {
+                    if visibilityChanged {
+                        self.lastLayoutKey = nil
+                        self.lastImageKey = nil
+                    }
+                    self.updateIcon()
+                }
             }
             .store(in: &subscriptions)
         performance.$snapshot
@@ -281,8 +294,14 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         toolTipTag = button.addToolTip(button.bounds, owner: self, userData: nil)
     }
 
+    private func applyPerformanceMonitoring() {
+        var effective = performanceConfig
+        if !showAppIcon { effective.enabled = false }
+        performance.apply(effective)
+    }
+
     private func updateIcon() {
-        guard let button = item.button else { return }
+        guard showAppIcon, let button = item.button else { return }
         let active = performanceConfig.isActive
         let needsAttention = !state.allGood
         let effectiveConfig = active ? performanceConfig : PerformanceConfig()

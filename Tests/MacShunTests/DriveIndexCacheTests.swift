@@ -85,6 +85,14 @@ struct DriveIndexCacheTests {
         #expect(exfat.resumableEventID(from: exfatHeader, currentEventID: 200) == 120)
         let rebooted = DriveIdentity(volumeID: "uuid:B", fseventsUUID: nil, bootUUID: "BOOT-2")
         #expect(rebooted.resumableEventID(from: exfatHeader, currentEventID: 200) == nil)
+
+        // 新挂载 APFS 卷在缓存写入时尚未初始化 fseventsUUID，同次系统会话内稍后生成了 UUID 时仍可续接；跨重启则失效。
+        let initializedSameBoot = DriveIdentity(volumeID: "uuid:B", fseventsUUID: "FS-NEW", bootUUID: "BOOT-1")
+        #expect(initializedSameBoot.resumableEventID(from: exfatHeader, currentEventID: 200) == 120)
+        let initializedNextBoot = DriveIdentity(volumeID: "uuid:B", fseventsUUID: "FS-NEW", bootUUID: "BOOT-2")
+        #expect(initializedNextBoot.resumableEventID(from: exfatHeader, currentEventID: 200) == nil)
+        let differentVolume = DriveIdentity(volumeID: "uuid:OTHER", fseventsUUID: "FS-1", bootUUID: "BOOT-1")
+        #expect(differentVolume.resumableEventID(from: matchingHeader, currentEventID: 600) == nil)
     }
 
     @Test func historyDoneFlagIsIgnoredByFileIndexChanges() {
@@ -239,9 +247,10 @@ struct DriveIndexCacheTests {
         first.stop()
 
         // 2. 模拟退出期间在真实卷上新增和删除文件。
-        let savedSnapshot = try #require(cache.load(root: mountPath, identity: identity))
+        let currentIdentity = try #require(DriveIdentity.current(for: mountPath))
+        let savedSnapshot = try #require(cache.load(root: mountPath, identity: currentIdentity))
         #expect(savedSnapshot.header.eventID > 0)
-        #expect(identity.resumableEventID(from: savedSnapshot.header, currentEventID: FSEventsGetCurrentEventId()) != nil)
+        #expect(currentIdentity.resumableEventID(from: savedSnapshot.header, currentEventID: FSEventsGetCurrentEventId()) != nil)
 
         let createdFile = mountPath + "/created_while_quit.txt"
         try Data("new".utf8).write(to: URL(fileURLWithPath: createdFile))

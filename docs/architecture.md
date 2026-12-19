@@ -6,8 +6,8 @@ Mac顺（MacShun）是基于 SwiftPM 的 macOS 14+ 菜单栏应用，界面由 A
 
 | 目录 | 职责 | 核心系统接口与技术 | 主要系统权限 |
 |---|---|---|---|
-| `App/` | 程序入口、菜单栏图标、设置窗口与搜索、开机自启、权限引导、拾穗展示、自动更新、匿名装机统计、真机自测 | SwiftUI、AppKit、`SMAppService`、`URLSession`、Security | 无（更新与引导依赖已授予权限） |
-| `Keyboard/` | Windows 快捷键规则（K1–K8）、按键布局自动学习、双击 Ctrl 检测 | `CGEventTap`、AX 焦点查询 | 辅助功能 |
+| `App/` | 程序入口、菜单栏图标与折叠收纳、设置窗口与搜索、开机自启、权限引导、拾穗展示、自动更新、匿名装机统计、真机自测 | SwiftUI、AppKit、`SMAppService`、`URLSession`、Security | 无（更新与引导依赖已授予权限） |
+| `Keyboard/` | Windows 快捷键规则（K1–K8）、按键布局自动学习、双击 Ctrl 检测、按应用自动切换默认输入法与轻量浮标（K9） | `CGEventTap`、AX 焦点查询、Carbon Text Input Sources、`NSPanel` | 辅助功能（输入法自动切换无需额外权限） |
 | `Mouse/` | 指针去加速与速度、滚轮方向与按行步长、侧键映射、Ctrl+滚轮缩放、光标大小 | `CGEventTap`、IOKit HID、`CGSSetCursorScale` | 辅助功能、输入监控（完全磁盘访问可选） |
 | `Clipboard/` | 剪贴板轮询、本地存储、分类筛选、预览、拼音与图中文字检索、模拟粘贴 | `NSPasteboard`、`NSPanel`、`CGEvent`、Vision OCR | 读取剪贴板（始终允许）、辅助功能 |
 | `ClipboardSync/` | 跨设备剪贴板共享（ShunSync v1）：局域网/直连多机对等网、6 位码与邀请码配对、X25519+AES-256-GCM 加密、文件与文件夹流式传输 | `Network.framework`（TCP/Bonjour）、UDP 广播、`CryptoKit` | 本地网络（仅开启共享时使用） |
@@ -15,13 +15,13 @@ Mac顺（MacShun）是基于 SwiftPM 的 macOS 14+ 菜单栏应用，界面由 A
 | `Capture/` | 区域/窗口截图、屏幕取色、矢量与文字/步骤/多边形/锚点选区标注、手机号与邮箱辅助打码、长截图拼接与再标注、屏幕取字、桌面贴图 | ScreenCaptureKit（`SCScreenshotManager`）、Vision、`NSPanel` | 屏幕录制 |
 | `Window/` | Win+方向键分屏、跨屏自由拖拽与共享边缘停留预览、贴靠助手、系统原生平铺冲突检测 | `AXUIElement`、`CGWindowListCopyWindowInfo`、`NSEvent` 全局监听 | 辅助功能 |
 | `Display/` | 每块显示器按百分比选清晰缩放档位、选刷新率 | `CGDisplayCopyAllDisplayModes`、`CGConfigureDisplayWithDisplayMode` | 无 |
-| `Performance/` | 菜单栏 CPU、GPU、内存占用与芯片温度采集及多样式渲染（文字、纯图标仪表、折线走势） | Mach host statistics、IOKit（GPU / SMC 只读）、`NSImage` | 无 |
+| `Performance/` | 菜单栏 CPU、GPU、内存占用、实时网速与芯片温度采集及紧凑多样式渲染（文字、纯图标仪表、折线走势） | Mach host statistics、Darwin `NET_RT_IFLIST2`、IOKit（GPU / SMC 只读）、`NSImage` | 无 |
 | `Shared/` | 事件拦截独立线程、设备监控、前台应用与输入法追踪、焦点查询、配置持久化、拼音转换、本地化、多屏窗口定位、日志 | `CGEventTap`、IOKit HID、`CFStringTransform`、Text Input Sources | — |
 
 ## 核心文件索引
 
 - **App**：`AppDelegate.swift` 组装各控制器与生命周期；`SettingsView.swift` 与 `SettingsSearch.swift` 提供设置界面与拼音可搜目录；`Updater.swift` / `UpdateWindow.swift` / `UpdateProbe.swift` 负责通过拾穗发布服务（优先 `mirrors`、兜底 GitHub）下载、核对 SHA-256 与代码签名并原地替换；`InstallReport.swift` 负责可选的每日一次匿名装机上报；`SelfTest.swift` / `GuideTest.swift` 承担真机交互自测。
-- **Keyboard & Mouse**：`KeyMapper.swift` 与 `ScrollTransform.swift` / `SideButtons.swift` 为纯规则层；`KeyboardEngine.swift` 与 `MouseEngine.swift` 运行在 `EventTapService` 独立线程；`LayoutInference.swift` 按键盘分别学习 Windows / Mac 键位模式；`PointerAcceleration.swift` 读写 HID 线性加速与速度属性；`CursorSize.swift` 写系统偏好（有完全磁盘访问时）并在无权限时退回 `CGSSetCursorScale` 周期维护。
+- **Keyboard & Mouse**：`KeyMapper.swift` 与 `ScrollTransform.swift` / `SideButtons.swift` 为纯规则层；`KeyboardEngine.swift` 与 `MouseEngine.swift` 运行在 `EventTapService` 独立线程；`LayoutInference.swift` 按键盘分别学习 Windows / Mac 键位模式；`InputSourceSwitcher.swift` 与 `InputSourceIndicator.swift` 严格在 `@MainActor` 主线程通过公开 Carbon TIS 与 `NSWorkspace` 事件实现按应用自动切换默认输入法、防回弹校验与不抢焦点的轻量胶囊浮标；`PointerAcceleration.swift` 读写 HID 线性加速与速度属性；`CursorSize.swift` 写系统偏好（有完全磁盘访问时）并在无权限时退回 `CGSSetCursorScale` 周期维护。
 - **Clipboard**：`ClipboardWatcher.swift` 轮询 `changeCount`、跳过密码管理器隐藏条目与用户排除应用、保留 GIF 动图、对超长文本/Word 跳过重型富格式防卡顿并支持菜单栏暂停/恢复；`ClipboardStore.swift` 管理文本/富格式附件/图片与动图/Finder 文件引用、自定义分组（`groups.json`）、手动排序、彩色备注、遮住内容、就地改字、保留天数、保留重复项与 `⌘Z` 删除撤销及图像 OCR；`ClipboardColor.swift`、`ClipboardFileExport.swift`、`ClipboardBackup.swift` 分别提供色值识别转换、智能文件导出与拖出及 ZIP 备份还原；`ClipboardHistoryList.swift` 用原生 `NSScrollView` 与可复用宿主视图池承载长列表双向流畅滚动；`ClipboardPanel.swift` / `ClipboardController.swift` / `ClipboardPreview.swift` / `ClipboardHoverPreview.swift` / `ClipboardImageLightbox.swift` / `ClipboardPasteTarget.swift` 提供可调尺寸与钉住连续粘贴面板、全局纯文本粘贴热键、目标窗口核对、分类/分组与 `@应用` 筛选、编号快贴、可交互悬停预览、侧边 Quick Look/动图/大图预览与选段粘贴、剪贴板图片二次标注与文字贴屏、多选自定义分隔符合并粘贴及与文件搜索框联动叠放。
 - **ClipboardSync**：`SyncCrypto.swift` 与 `SyncProtocol.swift` 实现与 Win顺 共用的 ShunSync v1 加密握手（X25519 + HKDF-SHA256 + HMAC-SHA256 + AES-256-GCM）、长度前缀二进制分帧与多机防回环仲裁（详见 [shunsync-protocol.md](shunsync-protocol.md)）；`SyncDiscovery.swift` 提供 Bonjour 与 UDP 广播双轨局域网发现；`SyncFileTransfer.swift` 负责文件/文件夹扫描注册、路径安全清洗与接收缓存 LRU 清理；`ClipboardSyncService.swift` 统筹多机对等 Mesh、6 位码配对、群组邀请码、设备移除密钥轮换与专用通道断点续传；`ClipboardSyncSettingsView.swift` 提供设置界面。
 - **FileSearch**：`FileIndex.swift` 与 `IndexedFolders.swift` 维护按目录紧凑存储（`FolderEntries`）的分区索引快照；`FileNameSearch.swift` 与 `FileSearchFilters.swift` 处理多核并行匹配、路径加分、同音回退与未收录目录直读；`ContentIndex.swift` / `ContentExtractor.swift` / `ZipReader.swift` 维护本地 SQLite FTS5 全文索引与子进程 OCR；`SystemFeatureCatalog.swift` / `SystemFeatureQuery.swift` 提供本机系统设置口语检索；`FileSearchPanel.swift` 与辅助视图实现胶囊/展开双态面板、原生文件对话框定位（`FileDialogTarget.swift`）和结果拖出。

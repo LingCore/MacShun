@@ -62,6 +62,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 CaptureClipboard.general.refreshIfNeeded()
             }
         }
+        environment.onApplicationDidActivate = { previous, next in
+            MainActor.assumeIsolated {
+                InputSourceSwitcher.shared.handleAppActivation(previousBundleID: previous, nextBundleID: next)
+            }
+        }
+        environment.onInputSourceChanged = { sourceID in
+            MainActor.assumeIsolated {
+                InputSourceSwitcher.shared.handleInputSourceChanged(sourceID)
+            }
+        }
         environment.start()
 
         let keyboard = KeyboardEngine(config: configStore.snapshot, environment: environment) { [weak self] command in
@@ -124,6 +134,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openClipboard: { [weak self] in self?.showClipboard() },
             capture: { [weak self] mode in self?.screenCapture.start(mode, fromMenu: true) }
         )
+        MenuBarHider.shared.onOpenSettings = { [weak self] tab in
+            self?.refreshPermissionsNow()
+            self?.settingsWindow.show(tab: tab)
+        }
 
         // 发现新版本时弹出“软件更新”窗口。自动检查发现的不抢键盘
         Updater.shared.onFound = { _, manual in UpdateWindowController.shared.showNewVersion(activate: manual) }
@@ -151,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         })
 
-        applyConfig(configStore.config, includePointer: false)
+        applyConfig(configStore.config, includePointer: false, includeMenuBarHider: false)
         startEventTapsIfPossible()
 
         if GuideTest.isRequested {
@@ -183,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 匿名装机报告（自测和授权引导测试已经在上面返回了）
         InstallReport.start()
+        MenuBarHider.shared.apply(configStore.config.menuBar, isInitialLaunch: true)
 
         let clipboardNeedsSetup = configStore.config.clipboard.enabled && state.pasteboardAccess != .allowed
         if !state.allGood || clipboardNeedsSetup {
@@ -213,6 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appObservers.removeAll()
         eventTaps?.stop()
         PerformanceMonitor.shared.stop()
+        MenuBarHider.shared.stop()
+        InputSourceSwitcher.shared.stop()
         pointer.restore()
         cursor.restore()
         fileSearch.prepareForQuit()
@@ -290,11 +307,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @MainActor private func applyConfig(_ config: AppConfig, includePointer: Bool = true) {
+    @MainActor private func applyConfig(_ config: AppConfig, includePointer: Bool = true, includeMenuBarHider: Bool = true) {
         clipboard.applyConfig()
         fileSearch.applyConfig()
         windowSnapper.applyConfig()
         if includePointer { applyPointer() }
+        if includeMenuBarHider && !SelfTest.isRequested && !GuideTest.isRequested {
+            MenuBarHider.shared.apply(config.menuBar)
+        }
+        if !SelfTest.isRequested && !GuideTest.isRequested {
+            InputSourceSwitcher.shared.apply(config.inputSource)
+        }
         Updater.shared.setAutomatic(config.update.automatic)
         schedulePermissionTimer()
         scheduleMaintenanceTimer()
@@ -305,7 +328,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.asleep = true
             self?.updateBackgroundTimers()
-            MainActor.assumeIsolated { self?.clipboard.handleWillSleep() }
+            MainActor.assumeIsolated {
+                self?.clipboard.handleWillSleep()
+                InputSourceSwitcher.shared.handleWillSleep()
+            }
         })
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }

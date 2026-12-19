@@ -187,6 +187,10 @@ struct CaptureWorkflowTests {
         let rightPanel = try #require(panel(right))
         let leftCanvas = try #require(leftPanel.contentView as? CaptureCanvas)
         let rightCanvas = try #require(rightPanel.contentView as? CaptureCanvas)
+        // 等后台 visualQueue 的预热结果投递回主线程并写入画布，避免测试竞态早于主队列异步回调。
+        for _ in 0..<100 where rightCanvas.discoveredControls[rightTarget.windowID]?.isEmpty ?? true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(!leftCanvas.subviews.contains(where: { $0 is CaptureSizePopoverView }))
         #expect(!rightCanvas.subviews.contains(where: { $0 is CaptureSizePopoverView }))
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import AppKit
+import Darwin
 import Foundation
 import Testing
 @testable import MacShun
@@ -118,13 +119,15 @@ struct PerformanceTests {
 
     private static func allMetricsConfig(
         style: PerformanceMenuBarStyle = .text,
-        combineProcessors: Bool = true
+        combineProcessors: Bool = true,
+        includeNetwork: Bool = false
     ) -> PerformanceConfig {
         var config = PerformanceConfig()
         config.cpu = true
         config.gpu = true
         config.memory = true
         config.temperature = true
+        config.network = includeNetwork
         config.menuBarStyle = style
         config.combineProcessors = combineProcessors
         return config
@@ -169,7 +172,11 @@ struct PerformanceTests {
         config.gpu = false
         config.memory = false
         config.temperature = false
+        config.network = false
         #expect(!config.isActive)
+        config.network = true
+        #expect(config.isActive)
+        #expect(config.metrics == [.network])
     }
 
     @Test func historyKeepsTheLatestTenSamplesAndMissingReadings() {
@@ -182,22 +189,36 @@ struct PerformanceTests {
     }
 
     @Test @MainActor func barKeepsWidthWhenValuesChange() {
-        let loaded = PerformanceSnapshot(cpu: 100, gpu: 0, memory: MemoryUsage(used: 100, total: 100), temperature: 110)
-        let variants: [(PerformanceMenuBarStyle, Bool, CGFloat)] = [
-            (.text, true, 206), (.icons, true, 86), (.icons, false, 109), (.trend, true, 163), (.trend, false, 175),
+        let loaded = PerformanceSnapshot(
+            cpu: 100, gpu: 0, memory: MemoryUsage(used: 100, total: 100), temperature: 110,
+            network: NetworkSpeed(downloadBytesPerSecond: 98.5 * 1024 * 1024, uploadBytesPerSecond: 12.4 * 1024 * 1024)
+        )
+        let variants: [(PerformanceMenuBarStyle, Bool, Bool, CGFloat)] = [
+            (.text, true, false, 164),
+            (.icons, true, false, 78),
+            (.icons, false, false, 98),
+            (.trend, true, false, 153),
+            (.trend, false, false, 164),
+            (.text, true, true, 214),
+            (.icons, true, true, 98),
+            (.icons, false, true, 118),
+            (.trend, true, true, 222),
+            (.trend, false, true, 233),
         ]
-        for (style, combined, width) in variants {
-            let config = Self.allMetricsConfig(style: style, combineProcessors: combined)
+        for (style, combined, includeNetwork, width) in variants {
+            let config = Self.allMetricsConfig(style: style, combineProcessors: combined, includeNetwork: includeNetwork)
             let pending = PerformanceMenuBarImage.make(snapshot: PerformanceSnapshot(), configuration: config, needsAttention: false)
             let full = PerformanceMenuBarImage.make(snapshot: loaded, configuration: config, needsAttention: true)
             #expect(pending.size == NSSize(width: width, height: 22))
             #expect(pending.size == full.size)
             #expect(full.isTemplate)
         }
-        // 默认只开 CPU + 内存时宽度更紧凑（28 + 40 + 6 + 40 = 114）。
-        #expect(PerformanceMenuBarImage.width(for: PerformanceConfig()) == 114)
+        // 默认只开 CPU + 内存时宽度更紧凑（21 + 33 + 3 + 33 = 90）。
+        #expect(PerformanceMenuBarImage.width(for: PerformanceConfig()) == 90)
         #expect(loaded.text(.gpu, compact: true) == "0%")
         #expect(PerformanceSnapshot().text(.gpu, compact: true) == "—")
+        #expect(loaded.text(.network, compact: true) == "↑12.4M/s ↓98.5M/s")
+        #expect(PerformanceSnapshot().text(.network, compact: true) == "—")
     }
 
     @Test @MainActor func disablingEitherProcessorLeavesTheOtherAsAnIndividualMetric() {
@@ -237,17 +258,22 @@ struct PerformanceTests {
                 cpu: Double(step * 12),
                 gpu: Double(step * 8),
                 memory: MemoryUsage(used: Double(step) * 2_000_000_000, total: 16_000_000_000),
-                temperature: 45 + Double(step * 3)
+                temperature: 45 + Double(step * 3),
+                network: NetworkSpeed(
+                    downloadBytesPerSecond: Double(step) * 800_000,
+                    uploadBytesPerSecond: Double(step) * 120_000
+                )
             ))
         }
         let latest = PerformanceSnapshot(
             cpu: 72, gpu: 48,
             memory: MemoryUsage(used: 12_000_000_000, total: 16_000_000_000),
-            temperature: 63
+            temperature: 63,
+            network: NetworkSpeed(downloadBytesPerSecond: 4.8 * 1024 * 1024, uploadBytesPerSecond: 512 * 1024)
         )
         for style in [PerformanceMenuBarStyle.text, .icons, .trend] {
             for combined in [true, false] {
-                let config = Self.allMetricsConfig(style: style, combineProcessors: combined)
+                let config = Self.allMetricsConfig(style: style, combineProcessors: combined, includeNetwork: true)
                 let image = PerformanceMenuBarImage.make(
                     snapshot: latest, history: history, configuration: config, needsAttention: !combined
                 )
@@ -320,8 +346,188 @@ struct PerformanceTests {
                 == PerformanceMenuBarImage.visualKey(snapshot: iconB, configuration: iconConfig, needsAttention: false, scale: 2))
         #expect(PerformanceMenuBarImage.visualKey(snapshot: iconA, configuration: iconConfig, needsAttention: false, scale: 2)
                 != PerformanceMenuBarImage.visualKey(snapshot: iconJump, configuration: iconConfig, needsAttention: false, scale: 2))
-        #expect(PerformanceMenuBarImage.width(for: iconConfig) == 86)
-        #expect(PerformanceMenuBarImage.width(for: textConfig) == 206)
+        #expect(PerformanceMenuBarImage.width(for: iconConfig) == 78)
+        #expect(PerformanceMenuBarImage.width(for: textConfig) == 164)
+    }
+
+    @Test func networkInterfaceFilterAndSpeedCalculation() throws {
+        #expect(SystemMetricsSampler.isPhysicalInterface("en0"))
+        #expect(SystemMetricsSampler.isPhysicalInterface("en1"))
+        #expect(SystemMetricsSampler.isPhysicalInterface("en12"))
+        #expect(SystemMetricsSampler.isPhysicalInterface("pdp_ip0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("lo0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("utun0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("utun4"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("bridge0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("bridge100"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("vmenet0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("awdl0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("llw0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("anpi0"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("en"))
+        #expect(!SystemMetricsSampler.isPhysicalInterface("en0a"))
+
+        let prev: [String: InterfaceByteCounters] = [
+            "en0": InterfaceByteCounters(inBytes: 1_000, outBytes: 2_000),
+            "en1": InterfaceByteCounters(inBytes: 5_000, outBytes: 1_000),
+        ]
+        // en0 增长，en1 计数回退（如驱动复位）跳过，en5 新出现不产生假峰值。
+        let curr: [String: InterfaceByteCounters] = [
+            "en0": InterfaceByteCounters(inBytes: 1_000 + 20_480, outBytes: 2_000 + 4_096),
+            "en1": InterfaceByteCounters(inBytes: 100, outBytes: 100),
+            "en5": InterfaceByteCounters(inBytes: 9_999_999, outBytes: 9_999_999),
+        ]
+        let speed = try #require(NetworkSpeed.calculate(current: curr, previous: prev, elapsed: 2.0))
+        #expect(speed.downloadBytesPerSecond == 10_240)
+        #expect(speed.uploadBytesPerSecond == 2_048)
+        #expect(NetworkSpeed.calculate(current: curr, previous: prev, elapsed: 0.01) == nil)
+    }
+
+    @Test func networkSpeedFormattingAvoidsBoundaryOverflow() {
+        #expect(NetworkSpeed.formatCompact(0) == "0B/s")
+        #expect(NetworkSpeed.formatCompact(512) == "512B/s")
+        #expect(NetworkSpeed.formatCompact(999.4) == "999B/s")
+        #expect(NetworkSpeed.formatCompact(999.6) == "1.0K/s")
+        #expect(NetworkSpeed.formatCompact(1536) == "1.5K/s")
+        #expect(NetworkSpeed.formatCompact(12 * 1024) == "12K/s")
+        #expect(NetworkSpeed.formatCompact(999 * 1024) == "999K/s")
+        #expect(NetworkSpeed.formatCompact(1000 * 1024) == "1.0M/s")
+        #expect(NetworkSpeed.formatCompact(12.5 * 1024 * 1024) == "12.5M/s")
+        #expect(NetworkSpeed.formatCompact(120 * 1024 * 1024) == "120M/s")
+        #expect(NetworkSpeed.formatCompact(1.5 * 1024 * 1024 * 1024) == "1.5G/s")
+        #expect(NetworkSpeed.formatCompact(.nan) == "—")
+
+        #expect(NetworkSpeed.formatDetailed(0) == "0 B/s")
+        #expect(NetworkSpeed.formatDetailed(999.6) == "1.0 KB/s")
+        #expect(NetworkSpeed.formatDetailed(4.8 * 1024 * 1024) == "4.8 MB/s")
+        #expect(NetworkSpeed.logActivityLevel(0) == 0)
+        #expect(NetworkSpeed.logActivityLevel(10 * 1024) > 15)
+        #expect(NetworkSpeed.logActivityLevel(100 * 1024 * 1024) == 100)
+    }
+
+    @Test func networkPendingAndVisualKeyDeduplication() {
+        let pending = PerformanceSnapshot(sampledAt: Date(), networkPending: true)
+        #expect(pending.text(.network) == L("正在读取…"))
+        #expect(pending.text(.network, compact: true) == "—")
+
+        var cfg = PerformanceConfig()
+        cfg.cpu = false
+        cfg.memory = false
+        cfg.network = true
+        let idleA = PerformanceSnapshot(network: NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0))
+        let idleB = PerformanceSnapshot(network: NetworkSpeed(downloadBytesPerSecond: 0.2, uploadBytesPerSecond: 0.1))
+        let active = PerformanceSnapshot(network: NetworkSpeed(downloadBytesPerSecond: 12_000, uploadBytesPerSecond: 0))
+
+        cfg.menuBarStyle = .text
+        #expect(PerformanceMenuBarImage.visualKey(snapshot: idleA, configuration: cfg, needsAttention: false, scale: 2)
+                == PerformanceMenuBarImage.visualKey(snapshot: idleB, configuration: cfg, needsAttention: false, scale: 2))
+        #expect(PerformanceMenuBarImage.visualKey(snapshot: idleA, configuration: cfg, needsAttention: false, scale: 2)
+                != PerformanceMenuBarImage.visualKey(snapshot: active, configuration: cfg, needsAttention: false, scale: 2))
+
+        cfg.menuBarStyle = .icons
+        let high = PerformanceSnapshot(network: NetworkSpeed(downloadBytesPerSecond: 10_000_000, uploadBytesPerSecond: 0))
+        #expect(PerformanceMenuBarImage.visualKey(snapshot: idleA, configuration: cfg, needsAttention: false, scale: 2)
+                == PerformanceMenuBarImage.visualKey(snapshot: idleA, configuration: cfg, needsAttention: false, scale: 2))
+        #expect(PerformanceMenuBarImage.visualKey(snapshot: idleA, configuration: cfg, needsAttention: false, scale: 2)
+                != PerformanceMenuBarImage.visualKey(snapshot: high, configuration: cfg, needsAttention: false, scale: 2))
+
+        cfg.menuBarStyle = .trend
+        var history = PerformanceHistory()
+        history.append(idleA)
+        history.append(active)
+        #expect(PerformanceMenuBarImage.visualKey(snapshot: active, history: history, configuration: cfg, needsAttention: false, scale: 2)
+                != PerformanceMenuBarImage.visualKey(snapshot: high, history: history, configuration: cfg, needsAttention: false, scale: 2))
+
+        // 50ms 内连续重采网速时不应把待机基线错误标成“暂不可用”
+        let sampler = SystemMetricsSampler()
+        let first = sampler.sample(metrics: [.network])
+        let immediate = sampler.sample(metrics: [.network])
+        if first.networkPending {
+            #expect(immediate.networkPending || immediate.network != nil)
+        }
+    }
+
+    @Test func parseInterfaceListValidatesFramesFlagsAndBounds() {
+        func makeFrame(name: String, flags: Int32, inBytes: UInt64, outBytes: UInt64, family: UInt8 = UInt8(AF_LINK), declaredNameLen: UInt8? = nil) -> [UInt8] {
+            var ifm2 = if_msghdr2()
+            var sdl = sockaddr_dl()
+            let nameBytes = Array(name.utf8)
+            let sdlSize = max(MemoryLayout<sockaddr_dl>.stride, (MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) ?? 8) + nameBytes.count)
+            let total = MemoryLayout<if_msghdr2>.stride + sdlSize
+            ifm2.ifm_msglen = UInt16(total)
+            ifm2.ifm_type = UInt8(RTM_IFINFO2)
+            ifm2.ifm_flags = flags
+            ifm2.ifm_data.ifi_ibytes = inBytes
+            ifm2.ifm_data.ifi_obytes = outBytes
+            sdl.sdl_family = family
+            sdl.sdl_nlen = declaredNameLen ?? UInt8(nameBytes.count)
+
+            var bytes = [UInt8](repeating: 0, count: total)
+            withUnsafeBytes(of: ifm2) { bytes.replaceSubrange(0..<MemoryLayout<if_msghdr2>.stride, with: $0) }
+            withUnsafeBytes(of: sdl) { bytes.replaceSubrange(MemoryLayout<if_msghdr2>.stride..<(MemoryLayout<if_msghdr2>.stride + MemoryLayout<sockaddr_dl>.stride), with: $0) }
+            let nameStart = MemoryLayout<if_msghdr2>.stride + (MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) ?? 8)
+            bytes.replaceSubrange(nameStart..<(nameStart + nameBytes.count), with: nameBytes)
+            return bytes
+        }
+
+        let activeFlags = IFF_UP | IFF_RUNNING
+        var payload: [UInt8] = []
+        payload += makeFrame(name: "en0", flags: activeFlags, inBytes: 123_456_789_012, outBytes: 98_765_432_100)
+        payload += makeFrame(name: "lo0", flags: activeFlags | IFF_LOOPBACK, inBytes: 999, outBytes: 999)
+        payload += makeFrame(name: "utun4", flags: activeFlags, inBytes: 888, outBytes: 888)
+        payload += makeFrame(name: "en1", flags: IFF_UP, inBytes: 777, outBytes: 777) // 未 RUNNING
+        payload += makeFrame(name: "en2", flags: activeFlags, inBytes: 666, outBytes: 666, declaredNameLen: 250) // 越界 sdl_nlen
+        // 尾随一个短于 4 字节的非法帧头（msglen = 2）应安全终止而不越界崩溃
+        payload += [2, 0, 0, UInt8(RTM_IFINFO2)]
+
+        let parsed = payload.withUnsafeBytes { SystemMetricsSampler.parseInterfaceList($0) }
+        #expect(parsed.count == 1)
+        #expect(parsed["en0"] == InterfaceByteCounters(inBytes: 123_456_789_012, outBytes: 98_765_432_100))
+
+        // 截断缓冲安全返回空表
+        let truncated = Array(payload.prefix(12))
+        #expect(truncated.withUnsafeBytes { SystemMetricsSampler.parseInterfaceList($0) }.isEmpty)
+    }
+
+    @Test @MainActor func menuBarHiderGeometryAndConfigRoundTrip() throws {
+        // 分隔线在折叠按钮左侧且同一菜单栏行时才允许折叠
+        let sep = NSRect(x: 940, y: 1050, width: 30, height: 30)
+        let toggle = NSRect(x: 970, y: 1050, width: 36, height: 30)
+        #expect(MenuBarHider.canCollapse(separatorFrame: sep, toggleFrame: toggle))
+        // 顺序颠倒（分隔线在右侧）拒绝折叠，防止隐藏折叠按钮本身
+        #expect(!MenuBarHider.canCollapse(separatorFrame: toggle, toggleFrame: sep))
+        // 不同屏幕高度行拒绝折叠
+        #expect(!MenuBarHider.canCollapse(separatorFrame: NSRect(x: 940, y: 800, width: 30, height: 30), toggleFrame: toggle))
+        #expect(!MenuBarHider.canCollapse(separatorFrame: nil, toggleFrame: toggle))
+
+        // macOS 14-15 使用 10000；macOS 26+ 按最小屏幕半宽钳位避免被 WindowServer 忽略
+        #expect(MenuBarHider.collapseLength(screenWidths: [1920], isTahoeOrNewer: false) == 10_000)
+        #expect(MenuBarHider.collapseLength(screenWidths: [1920], isTahoeOrNewer: true) == 940)
+        #expect(MenuBarHider.collapseLength(screenWidths: [2560, 1512], isTahoeOrNewer: true) == 736)
+
+        // 辅助补位项紧贴分隔线左侧判定
+        let adjacentSpacer = NSRect(x: 645, y: 1050, width: 17, height: 30)
+        let collapsedSep = NSRect(x: 662, y: 1050, width: 316, height: 30)
+        let farSpacer = NSRect(x: 500, y: 1050, width: 17, height: 30)
+        #expect(MenuBarHider.isSpacerAdjacent(spacerFrame: adjacentSpacer, separatorFrame: collapsedSep))
+        #expect(!MenuBarHider.isSpacerAdjacent(spacerFrame: farSpacer, separatorFrame: collapsedSep))
+
+        // MenuBarConfig 编解码与旧配置兼容
+        let legacy = try JSONDecoder().decode(AppConfig.self, from: Data(#"{}"#.utf8))
+        #expect(legacy.menuBar == MenuBarConfig())
+        #expect(legacy.menuBar.showAppIcon)
+        #expect(!legacy.menuBar.foldIcons)
+        #expect(legacy.menuBar.autoHideDelay == .tenSeconds)
+
+        var updated = legacy
+        updated.menuBar.showAppIcon = false
+        updated.menuBar.foldIcons = true
+        updated.menuBar.autoHideDelay = .thirtySeconds
+        #expect(try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(updated)) == updated)
+
+        let unknownDelay = try JSONDecoder().decode(MenuBarConfig.self, from: Data(#"{"autoHideDelay":999,"foldIcons":true}"#.utf8))
+        #expect(unknownDelay.foldIcons)
+        #expect(unknownDelay.autoHideDelay == .tenSeconds)
     }
 
     @Test @MainActor func lowPowerModeAndBackgroundPermissionPollingThrottleWakeups() {

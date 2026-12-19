@@ -52,6 +52,11 @@ struct CaptureSizePreset: Equatable {
     }
 }
 
+@MainActor
+private final class FlippedPresetsContainer: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// 原地尺寸编辑与预设面板：点击 `W × H px` 气泡或按 `F` 呼出，支持输入精确像素、锁比例与快选预设。
 @MainActor
 final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
@@ -61,7 +66,8 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
     private let lockButton = NSButton()
     private let addButton = NSButton()
     private let closeButton = NSButton()
-    private let presetsContainer = NSView()
+    private let divider = NSView()
+    private let presetsContainer = FlippedPresetsContainer()
     private var presetRows: [NSView] = []
 
     private var presets: [CaptureSizePreset] = []
@@ -78,15 +84,11 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
     var onClose: (() -> Void)?
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
 
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
-        layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.borderWidth = 1
 
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
@@ -112,8 +114,28 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
         configureButton(addButton, symbol: "plus", tip: L("保存为预设尺寸"), action: #selector(saveCurrentPreset))
         configureButton(closeButton, symbol: "xmark", tip: L("关闭（Esc）"), action: #selector(closeTapped))
 
+        divider.wantsLayer = true
+        addSubview(divider)
         addSubview(presetsContainer)
         isHidden = true
+    }
+
+    override func updateLayer() {
+        let line = 1 / (window?.backingScaleFactor ?? 1)
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.borderWidth = line
+        divider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        lockButton.layer?.backgroundColor = ratioLocked
+            ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+            : NSColor.clear.cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     @available(*, unavailable)
@@ -163,20 +185,23 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
         lockButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: L("锁定宽高比"))?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         lockButton.contentTintColor = ratioLocked ? .controlAccentColor : .labelColor
-        lockButton.layer?.backgroundColor = ratioLocked
-            ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
-            : NSColor.clear.cgColor
+        needsDisplay = true
     }
+
+    private static let pad: CGFloat = 8
+    private static let fieldW: CGFloat = 58
+    private static let topRowH: CGFloat = 24
+    private static let contentWidth: CGFloat = fieldW + 2 + 14 + 2 + fieldW + 6 + 24 + 4 + 24 + 4 + 24
 
     private func rebuildPresetRows() {
         presetRows.forEach { $0.removeFromSuperview() }
         presetRows.removeAll()
 
         let rowH: CGFloat = 26
-        let width: CGFloat = 228
+        let width = Self.contentWidth
         var y: CGFloat = 0
         for (idx, preset) in presets.enumerated() {
-            let row = NSView(frame: CGRect(x: 0, y: y, width: width, height: rowH))
+            let row = FlippedPresetsContainer(frame: CGRect(x: 0, y: y, width: width, height: rowH))
             let pick = NSButton(frame: CGRect(x: 0, y: 0, width: width - 24, height: rowH))
             pick.isBordered = false
             pick.alignment = .left
@@ -188,11 +213,13 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
             pick.action = #selector(pickPreset(_:))
             row.addSubview(pick)
 
-            let del = NSButton(frame: CGRect(x: width - 24, y: 2, width: 22, height: 22))
+            let del = NSButton(frame: CGRect(x: width - 24, y: 2, width: 24, height: 22))
             del.isBordered = false
             del.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("删除预设"))?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
             del.contentTintColor = .secondaryLabelColor
+            del.toolTip = L("删除预设")
+            del.setAccessibilityLabel(L("删除预设"))
             del.tag = idx
             del.target = self
             del.action = #selector(removePreset(_:))
@@ -202,13 +229,13 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
             presetRows.append(row)
             y += rowH
         }
-        presetsContainer.frame = CGRect(x: 8, y: 42, width: width, height: y)
+        presetsContainer.frame = CGRect(x: Self.pad, y: Self.pad + Self.topRowH + 13, width: width, height: y)
     }
 
     private func layoutContent() {
-        let pad: CGFloat = 8
-        let fieldW: CGFloat = 58
-        let rowH: CGFloat = 24
+        let pad = Self.pad
+        let fieldW = Self.fieldW
+        let rowH = Self.topRowH
         widthField.frame = CGRect(x: pad, y: pad, width: fieldW, height: rowH)
         timesLabel.frame = CGRect(x: widthField.frame.maxX + 2, y: pad + 3, width: 14, height: 18)
         heightField.frame = CGRect(x: timesLabel.frame.maxX + 2, y: pad, width: fieldW, height: rowH)
@@ -217,6 +244,8 @@ final class CaptureSizePopoverView: NSView, NSTextFieldDelegate {
         closeButton.frame = CGRect(x: addButton.frame.maxX + 4, y: pad, width: 24, height: rowH)
 
         let totalW = closeButton.frame.maxX + pad
+        divider.isHidden = presets.isEmpty
+        divider.frame = CGRect(x: pad, y: pad + rowH + 6, width: Self.contentWidth, height: 1)
         let totalH = presets.isEmpty ? (pad * 2 + rowH) : (presetsContainer.frame.maxY + pad)
         setFrameSize(CGSize(width: totalW, height: totalH))
     }

@@ -8,6 +8,7 @@ import SwiftUI
 struct SettingsItem: Identifiable {
     enum ID: String {
         case keyboardEnabled, keyboardMode, ctrlAsCommand, textNavigation, systemShortcuts, finderShortcuts, shortcutOverview
+        case inputSourceEnabled, inputSourceIndicator, inputSourceFallback, inputSourceRules
         case captureShortcuts, captureSaveDirectory, captureFilenameTemplate, captureIncludeCursor, captureShutterSound, captureHoverAnimation
         case terminal, remoteDesktop, excludedApps
         case fileSearchEnabled, fileSearchOpenMode, fileSearchRepeatShortcut, fileSearchClearOnOpen
@@ -15,7 +16,7 @@ struct SettingsItem: Identifiable {
         case mouseEnabled, linearPointer, pointerSpeed, scrollDirection, linearScroll, scrollLines, perMouse
         case sideButtons, ctrlWheelZoom, cursorSize
         case displayScale, refreshRate
-        case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature
+        case performanceEnabled, cpuUsage, gpuUsage, memoryUsage, chipTemperature, networkSpeed
         case performanceMenuBarStyle, combinePerformanceProcessors, performanceRefreshInterval
         case windowSnap, dragToSnap, snapAssist
         case clipboardEnabled, clipboardShortcuts, maxItems, clipboardMaxDays, recordImages, clipboardKeepDuplicates, clipboardCopySound
@@ -24,6 +25,7 @@ struct SettingsItem: Identifiable {
         case clipboardSyncEnabled, clipboardSyncDevices, clipboardSyncAutoWrite, clipboardSyncFiles, clipboardSyncManualPeers
         case clipboardPrivacy, clipboardExcludedApps, clipboardBackup, showInFinder, clearHistory
         case grantAll, accessibility, inputMonitoring, pasteboardPermission, fullDiskAccess, relaunch, launchAtLogin, language, version
+        case menuBarShowAppIcon, menuBarFoldIcons, menuBarAutoHide
         case autoUpdate, tilingConflict, shortcutConflicts, configTransfer, diagnosticsSummary, stats
         case works, feedback
     }
@@ -87,6 +89,14 @@ extension SettingsItem {
               keywords: "alt+tab alt+f4 win+e win+d win+l win+s 切换程序 关闭窗口 显示桌面 锁屏 输入法 switch apps close lock desktop input source"),
         .init(id: .finderShortcuts, tab: .keyboard, title: "Finder",
               keywords: "访达 文件 剪切 移动 重命名 删除 f2 files rename move"),
+        .init(id: .inputSourceEnabled, tab: .keyboard, title: "按应用自动切换默认输入法",
+              keywords: "输入法 自动切换 中英文 英文 中文 拼音 微信输入法 搜狗 鼠须管 input source pro ime abc keyboard switch per app"),
+        .init(id: .inputSourceIndicator, tab: .keyboard, title: "切换时显示输入法浮标",
+              keywords: "浮标 提示 胶囊 弹窗 输入法 hud indicator badge toast input source"),
+        .init(id: .inputSourceFallback, tab: .keyboard, title: "未设置规则的应用",
+              keywords: "默认输入法 记住 上次 输入法 保持 default input source remember last fallback"),
+        .init(id: .inputSourceRules, tab: .keyboard, title: "按应用指定默认输入法",
+              keywords: "终端 编程 编辑器 聊天 微信 英文 拼音 输入法 规则 app input source rule terminal"),
         .init(id: .shortcutOverview, tab: .keyboard, title: "快捷键总览",
               keywords: "快捷键 热键 一览 汇总 冲突 表 overview hotkeys cheatsheet map conflict"),
         .init(id: .terminal, tab: .keyboard, title: "终端",
@@ -180,6 +190,8 @@ extension SettingsItem {
               keywords: "ram memory 占用 使用率"),
         .init(id: .chipTemperature, tab: .performance, title: "芯片温度",
               keywords: "电脑 发热 温度 传感器 cpu gpu temperature sensor heat"),
+        .init(id: .networkSpeed, tab: .performance, title: "网速",
+              keywords: "网络 流量 上传 下载 带宽 实时网速 network speed traffic upload download bandwidth net"),
 
         .init(id: .clipboardEnabled, tab: .clipboard, title: "剪贴板历史",
               keywords: "win+v option+v ⌥v command+v cmd+v ⌘v clipboard history 历史 粘贴 复制记录"),
@@ -260,6 +272,12 @@ extension SettingsItem {
               keywords: "开机 启动 自启 login startup boot"),
         .init(id: .language, tab: .general, title: "语言",
               keywords: "language english chinese 中文 英文 简体"),
+        .init(id: .menuBarShowAppIcon, tab: .general, title: "显示 Mac顺 图标",
+              keywords: "菜单栏 状态栏 任务栏 隐藏 图标 隐藏图标 menu bar status icon hide show"),
+        .init(id: .menuBarFoldIcons, tab: .general, title: "折叠收纳菜单栏图标",
+              keywords: "菜单栏 头顶 任务栏 托盘 隐藏 icon 图标 折叠 收纳 分隔线 hidden bar bartender ice menu bar fold collapse"),
+        .init(id: .menuBarAutoHide, tab: .general, title: "展开后自动折叠",
+              keywords: "菜单栏 图标 隐藏 自动 折叠 收纳 auto hide collapse menu bar"),
         .init(id: .stats, tab: .general, title: "发送匿名统计",
               keywords: "统计 用户数 隐私 联网 上报 telemetry analytics privacy anonymous statistics"),
         .init(id: .version, tab: .general, title: "检查更新",

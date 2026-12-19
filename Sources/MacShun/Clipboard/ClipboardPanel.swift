@@ -1018,8 +1018,9 @@ struct ClipboardPanelView: View {
 
     private func searchControls(width: CGFloat) -> some View {
         let compactConfirm = model.confirmingClear && width < 380
-        let showsCount = width >= 325 && !model.confirmingClear
-        return HStack(spacing: 8) {
+        let showsCount = width >= 355 && !model.confirmingClear
+        let compactSpacing: CGFloat = width < 355 ? 5 : 8
+        return HStack(spacing: compactSpacing) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -1032,6 +1033,7 @@ struct ClipboardPanelView: View {
                 onCancel: { model.cancel() }
             )
             .frame(minWidth: 96)
+            .padding(.trailing, 2)
             .help(L("搜索剪贴板，支持拼音、首字母和 @应用名"))
             if !compactConfirm {
                 if !model.sourceApps.isEmpty || model.sourceApp != nil { sourceMenu }
@@ -1144,23 +1146,33 @@ struct ClipboardPanelView: View {
     private var sourceMenu: some View {
         let title = L("按来源应用筛选")
         let active = model.sourceApp != nil
-        return Menu {
-            Picker(title, selection: $model.sourceApp) {
-                Text(L("所有来源")).tag(nil as String?)
-                ForEach(model.sourceApps, id: \.self) { source in
-                    Text(AppInfo.name(source)).tag(Optional(source))
+        return HoverReader { hovering in
+            Menu {
+                Picker(title, selection: $model.sourceApp) {
+                    Text(L("所有来源")).tag(nil as String?)
+                    ForEach(model.sourceApps, id: \.self) { source in
+                        Text(AppInfo.name(source)).tag(Optional(source))
+                    }
                 }
+                .labelsHidden()
+            } label: {
+                Image(systemName: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 24, height: 24)
+                    .foregroundStyle(active ? AnyShapeStyle(Color.accentColor) : (hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)))
             }
-            .labelsHidden()
-        } label: {
-            Image(systemName: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 24, height: 24)
-                .foregroundStyle(active ? Color.accentColor : .secondary)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .frame(width: 24, height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(active
+                          ? Color.accentColor.opacity(hovering ? 0.22 : 0.14)
+                          : Color.primary.opacity(hovering ? 0.14 : 0.08))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
         .help(model.sourceApp.map { L("仅显示 %@ 的记录", AppInfo.name($0)) } ?? title)
         .accessibilityLabel(title)
         .accessibilityValue(model.sourceApp.map(AppInfo.name) ?? L("所有来源"))
@@ -1212,66 +1224,76 @@ struct ClipboardPanelView: View {
 
     private var groupMenu: some View {
         let activeGroup = model.store.group(for: model.activeGroupID)
-        return Menu {
-            if !model.groups.isEmpty {
-                Section(L("自定义分组")) {
-                    ForEach(model.groups) { group in
-                        let count = model.store.itemCount(inGroup: group.id)
-                        Button {
-                            model.selectGroup(group.id)
-                        } label: {
-                            let label = count > 0 ? "\(group.name) (\(count))" : group.name
-                            if model.activeGroupID == group.id {
-                                Label(label, systemImage: "checkmark")
-                            } else {
-                                Text(label)
+        return HoverReader { hovering in
+            Menu {
+                if !model.groups.isEmpty {
+                    Section(L("自定义分组")) {
+                        ForEach(model.groups) { group in
+                            let count = model.store.itemCount(inGroup: group.id)
+                            Button {
+                                model.selectGroup(group.id)
+                            } label: {
+                                let label = count > 0 ? "\(group.name) (\(count))" : group.name
+                                if model.activeGroupID == group.id {
+                                    Label(label, systemImage: "checkmark")
+                                } else {
+                                    Text(label)
+                                }
                             }
                         }
                     }
+                    Divider()
+                }
+                if let activeGroup {
+                    Button(L("重命名当前分组…")) { model.beginRenameGroup(activeGroup) }
+                    Button(L("删除当前分组（保留条目）"), role: .destructive) {
+                        model.store.deleteGroup(activeGroup.id, deleteItems: false)
+                        model.showFeedback(L("已删除分组，按 ⌘Z 可撤销"))
+                    }
+                    Divider()
+                }
+                Button(L("新建分组…")) { model.beginCreateGroup(for: []) }
+                if !model.groups.isEmpty {
+                    Button(L("快速查找分组（⌘G）")) { model.beginFindGroup() }
                 }
                 Divider()
-            }
-            if let activeGroup {
-                Button(L("重命名当前分组…")) { model.beginRenameGroup(activeGroup) }
-                Button(L("删除当前分组（保留条目）"), role: .destructive) {
-                    model.store.deleteGroup(activeGroup.id, deleteItems: false)
-                    model.showFeedback(L("已删除分组，按 ⌘Z 可撤销"))
+                let currentKey = model.currentTabKey
+                Button {
+                    model.setCurrentTabAsDefault(currentKey)
+                } label: {
+                    if model.defaultOpenFilter == currentKey && currentKey != "all" {
+                        Label(L("打开时默认显示此栏"), systemImage: "checkmark")
+                    } else {
+                        Text(L("打开时默认显示此栏"))
+                    }
                 }
-                Divider()
-            }
-            Button(L("新建分组…")) { model.beginCreateGroup(for: []) }
-            if !model.groups.isEmpty {
-                Button(L("快速查找分组（⌘G）")) { model.beginFindGroup() }
-            }
-            Divider()
-            let currentKey = model.currentTabKey
-            Button {
-                model.setCurrentTabAsDefault(currentKey)
+                Button {
+                    model.setCurrentTabAsDefault("last")
+                } label: {
+                    if model.defaultOpenFilter == "last" {
+                        Label(L("打开时记住上次查看的栏"), systemImage: "checkmark")
+                    } else {
+                        Text(L("打开时记住上次查看的栏"))
+                    }
+                }
             } label: {
-                if model.defaultOpenFilter == currentKey && currentKey != "all" {
-                    Label(L("打开时默认显示此栏"), systemImage: "checkmark")
-                } else {
-                    Text(L("打开时默认显示此栏"))
-                }
+                Image(systemName: activeGroup != nil ? "folder.fill" : "folder")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 24, height: 22)
+                    .foregroundStyle(activeGroup != nil ? AnyShapeStyle(Color.accentColor) : (hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)))
             }
-            Button {
-                model.setCurrentTabAsDefault("last")
-            } label: {
-                if model.defaultOpenFilter == "last" {
-                    Label(L("打开时记住上次查看的栏"), systemImage: "checkmark")
-                } else {
-                    Text(L("打开时记住上次查看的栏"))
-                }
-            }
-        } label: {
-            Image(systemName: activeGroup != nil ? "folder.fill" : "folder")
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 24, height: 22)
-                .foregroundStyle(activeGroup != nil ? Color.accentColor : .secondary)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .frame(width: 24, height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(activeGroup != nil
+                          ? Color.accentColor.opacity(hovering ? 0.22 : 0.14)
+                          : Color.primary.opacity(hovering ? 0.14 : 0.08))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
         .help(L("分组与默认标签页（⌘G）"))
         .accessibilityLabel(L("分组"))
     }
@@ -1464,6 +1486,8 @@ struct ClipboardRow: View {
     var keepPlaceOnPaste: Bool = false
     var pastePlainByDefault: Bool = false
     var inGroupView: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
 
     private static let timeFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
@@ -1669,7 +1693,7 @@ struct ClipboardRow: View {
             value,
             terms: highlightTerms,
             fontSize: fontSize,
-            highlightColor: .accentColor,
+            highlightColor: TextHighlight.highlightColor(for: colorScheme, selected: isSelected),
             weight: .semibold,
             includePinyin: true
         ))
@@ -1693,10 +1717,13 @@ struct ClipboardRow: View {
             if !inGroupView, let group = model.store.group(for: item.groupID) {
                 Text(group.name)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(TextHighlight.highlightColor(for: colorScheme, selected: isSelected))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .background(
+                        Color.accentColor.opacity(colorScheme == .dark ? (isSelected ? 0.26 : 0.20) : 0.13),
+                        in: Capsule()
+                    )
                     .lineLimit(1)
             }
             if keepPlaceOnPaste, item.lastPasted != nil {
@@ -1748,16 +1775,25 @@ struct ClipboardRow: View {
             RowButton(symbol: item.pinned ? "pin.slash" : "pin", help: item.pinned ? L("取消固定") : L("固定")) {
                 model.store.togglePin(item.id)
             }
-            Menu {
-                rowMenu
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 24, height: 24)
+            HoverReader { hovering in
+                Menu {
+                    rowMenu
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(hovering ? 0.14 : 0.08))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
             .help(L("更多操作"))
             .accessibilityLabel(L("更多操作"))
         }

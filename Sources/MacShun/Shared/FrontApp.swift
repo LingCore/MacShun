@@ -25,12 +25,16 @@ final class FrontAppTracker {
     let keyboardLayout = Locked(KeyboardLayoutKind.windows)
     /// 切到另一个应用时在主线程回调，传入切换前的前台应用标识（用于快速 Cmd+C → Cmd+Tab 归属来源应用）。
     var onApplicationWillSwitch: ((String?) -> Void)?
+    /// 切到另一个应用并更新 `current` 后在主线程回调，传入切换前后的前台应用标识。
+    var onApplicationDidActivate: ((String?, String?) -> Void)?
+    /// 当前键盘输入源发生变化时在主线程回调。
+    var onInputSourceChanged: ((String?) -> Void)?
 
     private var observers: [NSObjectProtocol] = []
 
     func start() {
         update(NSWorkspace.shared.frontmostApplication, notifySwitch: false)
-        updateInputSource()
+        updateInputSource(notify: false)
 
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(
@@ -43,28 +47,36 @@ final class FrontAppTracker {
             forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil, queue: .main
         ) { [weak self] _ in
-            self?.updateInputSource()
+            self?.updateInputSource(notify: true)
         })
     }
 
     private func update(_ app: NSRunningApplication?, notifySwitch: Bool) {
         let previous = current.get().bundleID
         let next = AppIdentity(bundleID: app?.bundleIdentifier, name: app?.localizedName)
-        if notifySwitch, previous != next.bundleID {
+        let changed = notifySwitch && previous != next.bundleID
+        if changed {
             onApplicationWillSwitch?(previous)
         }
         current.set(next)
+        if changed {
+            onApplicationDidActivate?(previous, next.bundleID)
+        }
         CaptureClipboard.general.refreshIfNeeded()
     }
 
-    private func updateInputSource() {
-        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceID)
-        else {
-            inputSourceID.set(nil)
-            return
+    private func updateInputSource(notify: Bool) {
+        let id: String?
+        if let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+           let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+            id = Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
+        } else {
+            id = nil
         }
-        let id = Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
+        let previous = inputSourceID.get()
         inputSourceID.set(id)
+        if notify && previous != id {
+            onInputSourceChanged?(id)
+        }
     }
 }

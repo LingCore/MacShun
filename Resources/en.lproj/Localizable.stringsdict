@@ -114,6 +114,54 @@
 			<string>%ld devices connected</string>
 		</dict>
 	</dict>
+	<key>%ld 处冲突</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%ld Conflict</string>
+			<key>other</key>
+			<string>%ld Conflicts</string>
+		</dict>
+	</dict>
+	<key>%ld 张图片</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%ld image</string>
+			<key>other</key>
+			<string>%ld images</string>
+		</dict>
+	</dict>
+	<key>%ld 项结果</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%ld Result</string>
+			<key>other</key>
+			<string>%ld Results</string>
+		</dict>
+	</dict>
 	<key>暂停剪贴板共享（已连接 %ld 台）</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

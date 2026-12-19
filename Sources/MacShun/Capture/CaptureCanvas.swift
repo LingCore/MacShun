@@ -9,7 +9,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var windowRects: [CGRect]
     private(set) var windowTargets: [CaptureWindowTarget]
     private(set) var windowsOnly = false
-    private var discoveredControls: [CGWindowID: [CGRect]] = [:]
+    private(set) var discoveredControls: [CGWindowID: [CGRect]] = [:]
     private var cachedSnapGuides: (x: [CGFloat], y: [CGFloat])?
     private(set) var hoverChain: [CGRect] = []
     private(set) var hoverLevel = 0

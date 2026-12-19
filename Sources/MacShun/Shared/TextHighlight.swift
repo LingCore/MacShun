@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -90,6 +91,21 @@ enum TextHighlight {
             }
             return true
         }
+    }
+
+    /// 深浅主题自适应的高亮色：从系统强调色派生，保留用户的系统强调色与对比度设置，同时在深色模式与选中行保持清晰可读。
+    static func highlightColor(for colorScheme: ColorScheme, selected: Bool = false) -> Color {
+        guard colorScheme == .dark || selected else { return .accentColor }
+        let appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        var resolved = NSColor.controlAccentColor
+        appearance?.performAsCurrentDrawingAppearance {
+            resolved = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.controlAccentColor
+        }
+        if colorScheme == .dark {
+            let lift: CGFloat = selected ? 0.42 : 0.26
+            return Color(nsColor: resolved.blended(withFraction: lift, of: .white) ?? resolved)
+        }
+        return Color(nsColor: resolved.blended(withFraction: 0.22, of: .black) ?? resolved)
     }
 
     /// 构造高亮后的 `AttributedString`。

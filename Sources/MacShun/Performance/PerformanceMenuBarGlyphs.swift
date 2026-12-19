@@ -26,7 +26,42 @@ enum PerformanceMenuBarGlyphs {
             gauge(CGRect(x: 3, y: 6, width: 11, height: 5), value: value, vertical: false, in: context)
         case .temperature:
             thermometer(value, in: context)
+        case .network:
+            drawNetwork(upload: nil, download: value, in: context)
         }
+    }
+
+    static func drawNetwork(upload: Double?, download: Double?, in context: CGContext) {
+        let upActive = (upload ?? 0) > 0
+        let downActive = (download ?? 0) > 0
+
+        // 左侧上传箭头（向上）与垂直活动条
+        context.saveGState()
+        context.setAlpha(upActive ? 1 : 0.5)
+        let upHead = CGMutablePath()
+        upHead.move(to: CGPoint(x: 4.5, y: 1))
+        upHead.addLine(to: CGPoint(x: 1, y: 5))
+        upHead.addLine(to: CGPoint(x: 8, y: 5))
+        upHead.closeSubpath()
+        context.addPath(upHead)
+        context.fillPath()
+        context.restoreGState()
+        gauge(CGRect(x: 3, y: 6, width: 3, height: 11),
+              value: upload.map(NetworkSpeed.logActivityLevel), vertical: true, in: context)
+
+        // 右侧下载垂直活动条与下载箭头（向下）
+        gauge(CGRect(x: 11, y: 1, width: 3, height: 11),
+              value: download.map(NetworkSpeed.logActivityLevel), vertical: true, topDown: true, in: context)
+        context.saveGState()
+        context.setAlpha(downActive ? 1 : 0.5)
+        let downHead = CGMutablePath()
+        downHead.move(to: CGPoint(x: 9, y: 13))
+        downHead.addLine(to: CGPoint(x: 16, y: 13))
+        downHead.addLine(to: CGPoint(x: 12.5, y: 17))
+        downHead.closeSubpath()
+        context.addPath(downHead)
+        context.fillPath()
+        context.restoreGState()
     }
 
     static func drawProcessors(cpu: Double?, gpu: Double?, in context: CGContext) {
@@ -114,7 +149,7 @@ enum PerformanceMenuBarGlyphs {
         return path
     }
 
-    private static func gauge(_ track: CGRect, value: Double?, vertical: Bool, in context: CGContext) {
+    private static func gauge(_ track: CGRect, value: Double?, vertical: Bool, topDown: Bool = false, in context: CGContext) {
         context.setAlpha(0.26)
         context.fill(track)
         context.setAlpha(1)
@@ -128,7 +163,9 @@ enum PerformanceMenuBarGlyphs {
         let length = max(1, (dimension * CGFloat(min(100, value) / 100) * pixels).rounded()) / pixels
         var fill = track
         if vertical {
-            fill.origin.y = track.maxY - length
+            if !topDown {
+                fill.origin.y = track.maxY - length
+            }
             fill.size.height = length
         } else {
             fill.size.width = length
