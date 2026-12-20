@@ -3457,6 +3457,11 @@ struct FileSearchView: View {
                     guard let selected = model.selectedRow else { return }
                     if model.selection == 0 { proxy.scrollTo(ListAnchor.top, anchor: .top) }
                     else { proxy.scrollTo(selected.id) }
+                    // macOS 15 的 LazyVStack 滚到末行时可能把下方 1pt 哨兵留在视口外，选中到达页尾时主动续页。
+                    if expanded && selectionChanged && model.hasMoreResults && !model.rows.isEmpty
+                        && model.selection >= model.rows.count - 1 {
+                        model.loadMoreResults(refocus: false)
+                    }
                 }
             }
             if !expanded {

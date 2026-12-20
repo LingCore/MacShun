@@ -76,6 +76,9 @@ struct FileSearchGalleryView: View {
                     if let id = model.selectedRow?.id {
                         proxy.scrollTo(id)
                     }
+                    if model.hasMoreResults && !model.rows.isEmpty && model.selection >= model.rows.count - 1 {
+                        model.loadMoreResults(refocus: false)
+                    }
                 }
             }
         }
