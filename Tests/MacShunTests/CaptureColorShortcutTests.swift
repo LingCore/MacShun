@@ -104,8 +104,9 @@ struct CaptureColorShortcutTests {
         #expect(abs((1 - cursorLayer.anchorPoint.y) * nativeCursor.image.size.height - nativeCursor.hotSpot.y) < 1e-7)
         let backingOrigin = retinaCanvas.convertToBacking(cursorLayer.frame.origin)
         #expect(abs(backingOrigin.x - backingOrigin.x.rounded()) < 1e-7 && abs(backingOrigin.y - backingOrigin.y.rounded()) < 1e-7)
+        let expectedCursorPixels = Int((nativeCursor.image.size.width * scale * backingScale).rounded())
         let bitmap = try #require(cursorLayer.contents) as! CGImage
-        #expect(bitmap.width >= 48 && cursorLayer.magnificationFilter == .nearest)
+        #expect(bitmap.width >= expectedCursorPixels && cursorLayer.magnificationFilter == .nearest)
         try sendKey(.keyDown, KeyCode.d, in: window, repeating: true)
         #expect(loupe.sample?.pixel == CGPoint(x: 641, y: 420))
         let nextFrame = CACurrentMediaTime() + 1
