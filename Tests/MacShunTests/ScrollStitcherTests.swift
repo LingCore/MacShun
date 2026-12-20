@@ -5,7 +5,7 @@ import SwiftUI
 import Testing
 @testable import MacShun
 
-@Suite("纵向长截图")
+@Suite("纵向长截图", .serialized)
 struct ScrollStitcherTests {
     /// 有留白的文本行、不能随文档移动的多行表头和底栏，颜色可用全页坐标再次生成。
     private func image(top: Int, height: Int, header: Int = 0, footer: Int = 0, repeatEvery: Int? = nil) throws -> CGImage {
@@ -231,18 +231,19 @@ struct ScrollStitcherTests {
         }, freeze: { [FrozenScreen(frame: rect, photo: photo, windowRects: [photo.bounds])] })
         defer { controller.cancel() }
 
-        func waitUntil(_ ready: () -> Bool) async throws {
-            for _ in 0..<200 {
+        func waitUntil(_ label: String, sourceLocation: SourceLocation = #_sourceLocation, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < deadline {
                 if ready() { return }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            try #require(ready())
+            try #require(ready(), "\(label) (stopped=\(stopped), producer=\(producer != nil))", sourceLocation: sourceLocation)
         }
         func start() async throws {
             producer = nil
             controller.start(.image)
             func window() -> NSWindow? { NSApp.windows.first(where: { $0.isVisible && $0.frame == rect && $0.contentView is CaptureCanvas }) }
-            try await waitUntil { window() != nil }
+            try await waitUntil("capture window visible") { window() != nil }
             let panel = try #require(window())
             let canvas = try #require(panel.contentView as? CaptureCanvas)
             let center = CGPoint(x: rect.width / 2, y: rect.height / 2)
@@ -255,7 +256,7 @@ struct ScrollStitcherTests {
                 timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: "l", charactersIgnoringModifiers: "l",
                 isARepeat: false, keyCode: KeyCode.l))
             #expect(canvas.handleKey(e))
-            try await waitUntil { producer != nil }
+            try await waitUntil("scroll producer started") { producer != nil }
         }
         board.setString("original", forType: .string)
         let count = board.changeCount
@@ -266,7 +267,7 @@ struct ScrollStitcherTests {
         try await start()
         producer?.yield(middle)
         // 模拟点击完成后最后一张画面才抵达，缓冲区应先排空再打开预览。
-        try await waitUntil {
+        try await waitUntil("scroll finished") {
             controller.finishScrolling()
             return stopped == 2
         }
@@ -275,7 +276,7 @@ struct ScrollStitcherTests {
                 w.isVisible ? (w.contentView as? NSHostingView<ScrollCapturePreview>)?.rootView : nil
             }.first { $0.image.width == first.width }
         }
-        try await waitUntil { preview() != nil }
+        try await waitUntil("scroll preview visible") { preview() != nil }
         let result = try #require(preview())
         let expected = try image(top: 0, height: 360)
         #expect(result.image.height == 360 && result.message == nil && board.changeCount == count)
