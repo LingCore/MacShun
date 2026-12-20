@@ -199,6 +199,16 @@ struct ClipboardScrollingTests {
             }
             scroll.scrollWheel(with: try trackpadEvent(deltaY: 0, phase: 4))
             try await settle(350)
+            if swipe >= 4 {
+                // 弹性越界后的 AppKit 回弹动画在低帧率虚拟显示环境里可能略晚于 350ms 归位。
+                let bounceDeadline = ContinuousClock.now + .milliseconds(1500)
+                while ContinuousClock.now < bounceDeadline {
+                    let curH = scroll.documentView?.frame.height ?? 0
+                    let curMaxY = max(0, curH - clip.bounds.height)
+                    if abs(curMaxY - clip.bounds.origin.y) <= 2 { break }
+                    try await settle(30)
+                }
+            }
             let docH = scroll.documentView?.frame.height ?? 0
             let maxY = max(0, docH - clip.bounds.height)
             #expect(!model.rowState.visibleIDs.isEmpty)
