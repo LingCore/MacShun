@@ -8,7 +8,8 @@ import Testing
 @Suite("纵向长截图", .serialized)
 struct ScrollStitcherTests {
     /// 有留白的文本行、不能随文档移动的多行表头和底栏，颜色可用全页坐标再次生成。
-    private func image(top: Int, height: Int, header: Int = 0, footer: Int = 0, repeatEvery: Int? = nil) throws -> CGImage {
+    private func image(top: Int, height: Int, header: Int = 0, footer: Int = 0,
+                       repeatEvery: Int? = nil, redraw: Int? = nil) throws -> CGImage {
         let width = 220
         var data = Data(count: width * height * 4)
         data.withUnsafeMutableBytes { buffer in
@@ -20,7 +21,13 @@ struct ScrollStitcherTests {
                 if let repeatEvery { pageY %= repeatEvery }
                 for x in 0..<width {
                     let n = (pageY &* 7771 ^ (x / 5 &* 1129)) &* 2617
-                    let value: UInt8 = pageY % 19 < 6 ? 248 : UInt8(truncatingIfNeeded: n >> (x % 3 + 3))
+                    var value: UInt8 = pageY % 19 < 6 ? 248 : UInt8(truncatingIfNeeded: n >> (x % 3 + 3))
+                    if let redraw {
+                        value = UInt8(min(255, Int(value) + redraw % 2 * 9))
+                        if x < 80, (110..<330).contains(y) {
+                            value = UInt8(truncatingIfNeeded: y * 199 + x * 31 + redraw * 117)
+                        }
+                    }
                     let i = (y * width + x) * 4
                     px[i] = value; px[i + 1] = value; px[i + 2] = value; px[i + 3] = 255
                 }
@@ -65,10 +72,45 @@ struct ScrollStitcherTests {
         #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
     }
 
+    @Test func growsAtBothEndsWithoutDuplicatingChromeOrRetracedRows() throws {
+        func view(_ offset: Int) throws -> CGImage { try image(top: offset, height: 320, header: 51, footer: 47) }
+        var stitch = try #require(ScrollStitcher(try view(310), maximumHeight: 980))
+        for offset in [190, 60, 0, 102, 223, 354, 493, 618, 660] {
+            let expected: ScrollStitcher.Progress = [102, 223].contains(offset) ? .backtracked : .appended
+            #expect(try stitch.append(view(offset)) == expected)
+        }
+        let full = try image(top: 0, height: 980, header: 51, footer: 47)
+        #expect(try stitch.append(view(661)) == .limit)
+        #expect(stitch.takeResult()?.dataProvider?.data as Data? == full.dataProvider?.data as Data?)
+    }
+
+    @Test func fastScrollCanRecoverWithLessThanQuarterOverlap() throws {
+        var stitch = try #require(ScrollStitcher(try image(top: 390, height: 480)))
+        #expect(try stitch.append(image(top: 0, height: 480)) == .appended)
+        let expected = try image(top: 0, height: 870)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+    }
+
+    @Test func localAnimationAndBrightnessChangesDoNotBlockScrolling() throws {
+        func view(_ offset: Int, _ phase: Int) throws -> CGImage {
+            try image(top: offset, height: 480, header: 60, footer: 50, redraw: phase)
+        }
+        var stitch = try #require(ScrollStitcher(try view(0, 0)))
+        #expect(try stitch.append(view(0, 1)) == .unchanged)
+        for (index, y) in [49, 141, 284, 360].enumerated() { _ = try stitch.append(view(y, index + 1)) }
+        #expect(stitch.height == 840)
+        let thumbnail = try #require(stitch.thumbnail())
+        #expect(thumbnail.height == 128 && thumbnail.width <= 112)
+    }
+
     @Test func repeatPatternsAndSizeLimitNeverInventRows() throws {
         var repeated = try #require(ScrollStitcher(try image(top: 0, height: 200, repeatEvery: 22)))
         #expect(try repeated.append(image(top: 7, height: 200, repeatEvery: 22)) == .noOverlap)
         #expect(repeated.height == 200)
+        // 下滚 390 与上滚 60 完全相同，不知道方向时两个边缘都不应增长。
+        var periodic = try #require(ScrollStitcher(try image(top: 0, height: 480, repeatEvery: 450)))
+        #expect(try periodic.append(image(top: 390, height: 480, repeatEvery: 450)) == .noOverlap)
+        #expect(periodic.height == 480)
         var limited = try #require(ScrollStitcher(try image(top: 0, height: 200), maximumHeight: 235))
         #expect(try limited.append(image(top: 35, height: 200)) == .appended)
         #expect(try limited.append(image(top: 40, height: 200)) == .limit)
@@ -234,7 +276,11 @@ struct ScrollStitcherTests {
             buffer.continuation.yield(first)
             return ScrollCaptureSource(frames: buffer.stream) {
                 stopped += 1
-                if stopped == 2 { buffer.continuation.yield(last) }
+                if stopped >= 2 { buffer.continuation.yield(last) }
+                if stopped == 5 {
+                    board.clearContents()
+                    board.setString("newer", forType: .string)
+                }
                 buffer.continuation.finish()
             }
         }, freeze: { [FrozenScreen(frame: rect, photo: photo, windowRects: [photo.bounds])] })
@@ -277,7 +323,7 @@ struct ScrollStitcherTests {
         producer?.yield(middle)
         // 模拟点击完成后最后一张画面才抵达，缓冲区应先排空再打开预览。
         try await waitUntil("scroll finished") {
-            controller.finishScrolling()
+            controller.finishScrolling(.preview)
             return stopped == 2
         }
         func preview() -> ScrollCapturePreview? {
@@ -295,6 +341,46 @@ struct ScrollStitcherTests {
         let data = try #require(board.data(forType: .png))
         #expect(NSBitmapImageRep(data: data)?.pixelsHigh == 360 && preview() == nil)
         #expect(clipboard.containsScreenshot)
+
+        // 默认完成直接复制，排空最后一帧后关闭控制条，不创建预览。
+        let previousCount = board.changeCount
+        try await start()
+        producer?.yield(middle)
+        try await waitUntil("copied without preview") {
+            controller.finishScrolling()
+            return board.changeCount != previousCount
+        }
+        let direct = try #require(board.data(forType: .png))
+        #expect(NSBitmapImageRep(data: direct)?.pixelsHigh == 360)
+        #expect(stopped == 3 && preview() == nil && !FrontAppTracker.shared.scrollingCaptureActive.get())
+
+        // 结束时才发现最后一帧跨过了整屏，原图留在控制条供选择。
+        try await start()
+        producer?.yield(last)
+        producer?.finish()
+        try await waitUntil("stopped on partial capture") { stopped == 4 }
+        #expect(preview() == nil && board.data(forType: .png) == direct)
+        try await waitUntil("copy confirmed part") {
+            controller.finishScrolling()
+            return !FrontAppTracker.shared.scrollingCaptureActive.get()
+        }
+        let partial = try #require(board.data(forType: .png))
+        #expect(NSBitmapImageRep(data: partial)?.pixelsHigh == 160 && preview() == nil)
+
+        // 用户在编码前已另行复制。迟到的长图不能覆盖这次复制。
+        try await start()
+        producer?.yield(middle)
+        try await waitUntil("other copy while draining") {
+            if stopped < 5 { controller.finishScrolling() }
+            return stopped == 5
+        }
+        try await waitUntil("preview preserved image") {
+            controller.finishScrolling(.preview)
+            return preview() != nil
+        }
+        #expect(board.string(forType: .string) == "newer")
+        #expect(preview()?.image.height == 360)
+        controller.cancel()
     }
 
     @Test func regionUsesDisplayLocalPointsForScreenCaptureKit() throws {

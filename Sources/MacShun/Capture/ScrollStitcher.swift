@@ -3,7 +3,7 @@
 import CoreGraphics
 import Foundation
 
-/// 纵向滚动拼接。只保留已经确定的前缀和最后一帧，两帧的接缝选在移动内容的重叠区内。
+/// 纵向滚动拼接。保留连续画布和最近定位成功的视口。只在越过画布边缘时写入像素。
 struct ScrollStitcher {
     enum Progress: Equatable { case appended, unchanged, backtracked, noOverlap, limit }
     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -55,8 +55,9 @@ struct ScrollStitcher {
     }
 
     private var previous: Frame
-    private var prefix = Data()
-    private var start = 0
+    private var canvas: Data
+    private var headroom = 0
+    private var position = 0
     private let maximumHeight: Int
     let width: Int
     private(set) var height: Int
@@ -64,6 +65,7 @@ struct ScrollStitcher {
     init?(_ image: CGImage, maximumHeight: Int = heightLimit) {
         guard let frame = Frame(image) else { return nil }
         previous = frame
+        canvas = frame.pixels
         width = frame.width
         height = frame.height
         self.maximumHeight = min(maximumHeight, Self.heightLimit, Self.pixelLimit / width)
@@ -77,38 +79,57 @@ struct ScrollStitcher {
     }
 
     /// 只在相邻帧发生变化且纵向有细节的区域找特征，静止的表头、页脚和大片空白不投票。
-    private func anchors(in frame: Frame) -> [Anchor] {
+    private func anchors(in frame: Frame, distributed: Bool = false) -> [Anchor] {
         var result: [Anchor] = []
         let step = max(2, frame.height / 48)
         for top in stride(from: 1, to: frame.height - 1, by: step) {
-            var best = 0, winner: Anchor?
-            for y in top..<min(top + step, frame.height - 1) {
-                for band in 0..<Frame.bands {
-                    let col = band * Frame.samples, i = y * Frame.stride + col
-                    let change = distance(frame.rows, i, previous.rows, i)
-                    guard change > 24 else { continue }
-                    let edge = max(distance(frame.rows, i, frame.rows, i - Frame.stride),
-                                   distance(frame.rows, i, frame.rows, i + Frame.stride))
-                    let score = min(change, edge * 3)
-                    if score > max(best, 16) {
-                        best = score
-                        winner = Anchor(row: y, column: col)
+            // 首次匹配失败时分区取样，避免动画或高对比度侧栏占据整行的投票。
+            let span = distributed ? Frame.bands / 4 : Frame.bands
+            for left in stride(from: 0, to: Frame.bands, by: span) {
+                var best = distributed ? 96 : 24
+                var winner: Anchor?
+                for y in top..<min(top + step, frame.height - 1) {
+                    for band in left..<(left + span) {
+                        let col = band * Frame.samples, i = y * Frame.stride + col
+                        let change = distance(frame.rows, i, previous.rows, i)
+                        guard change > best else { continue }
+                        if distributed {
+                            // 留白边缘容易与别处的空白误合，优先取有纹理的一侧。
+                            let sample = frame.rows[i..<(i + Frame.samples)]
+                            guard Int(sample.max()!) - Int(sample.min()!) > 24 else { continue }
+                        }
+                        let edge = max(distance(frame.rows, i, frame.rows, i - Frame.stride),
+                                       distance(frame.rows, i, frame.rows, i + Frame.stride))
+                        let score = min(change, edge * 3)
+                        if score > best {
+                            best = score
+                            winner = Anchor(row: y, column: col)
+                        }
                     }
                 }
+                if let winner { result.append(winner) }
             }
-            if let winner { result.append(winner) }
         }
         return result
     }
 
     /// 在正反两个方向一起找位移。同样可信的多个周期（如重复表格）宁可等下一帧。
-    private func alignment(_ frame: Frame, _ anchors: [Anchor]) -> (shift: Int, seam: Int)? {
-        let h = frame.height, maxShift = h - max(16, h / 4)
+    private func alignment(_ frame: Frame, _ anchors: [Anchor], distributed: Bool = false) -> (shift: Int, seam: Int)? {
+        // 两轮必须搜索相同范围，避免把跨过一个重复周期的大步下滚误判成小步上滚。
+        let h = frame.height, maxShift = h - max(16, h / 10)
+        let tolerance = distributed ? 96 : 48
+        let weight = distributed ? 128 : 64
         // 同位置连续不变的上下边界往往是固定栏。旧帧落在这些区域的样本
         // 不能作反证（内容被遮挡），也不能用作拼接点（容易把固定栏拼进正文）。
         var top = 0, bottom = h
         func stationary(_ row: Int) -> Bool {
             let offset = row * Frame.stride
+            if distributed {
+                for i in offset..<(offset + Frame.stride) where abs(Int(frame.rows[i]) - Int(previous.rows[i])) > 12 {
+                    return false
+                }
+                return true
+            }
             return frame.rows[offset..<(offset + Frame.stride)].elementsEqual(previous.rows[offset..<(offset + Frame.stride)])
         }
         while top < h / 3 && stationary(top) { top += 1 }
@@ -123,16 +144,18 @@ struct ScrollStitcher {
                 total += 1
                 let delta = distance(frame.rows, a.row * Frame.stride + a.column,
                                      previous.rows, old * Frame.stride + a.column)
-                if delta <= 48 {
+                if delta <= tolerance {
                     matches += 1
-                    agreement += 64 - delta
+                    agreement += weight - delta
                     first = min(first, a.row)
                     last = max(last, a.row)
                 }
             }
-            if matches >= 4, matches * 5 >= total * 4, last - first >= min(28, h / 5) {
-                candidates.append((shift, Double(agreement) / Double(total * 64)))
-            } else if matches >= 2, matches == total, agreement >= matches * 56 {
+            let enough = distributed ? matches >= 10 && matches * 100 >= total * 55
+                                     : matches >= 4 && matches * 5 >= total * 4
+            if enough, last - first >= min(28, h / 5) {
+                candidates.append((shift, Double(agreement) / Double(total * weight)))
+            } else if !distributed, matches >= 2, matches == total, agreement >= matches * 56 {
                 // 大片留白的重叠区可能只剩一行字。保留特征一致的位移，交给像素复核。
                 sparseShifts.append(shift)
             }
@@ -157,26 +180,27 @@ struct ScrollStitcher {
 
         let matchingRows = anchors.compactMap { a -> Int? in
             let old = a.row + shift
-            guard old >= max(start, top), old < bottom,
+            guard old >= top, old < bottom,
                   distance(frame.rows, a.row * Frame.stride + a.column,
-                           previous.rows, old * Frame.stride + a.column) <= 48 else { return nil }
+                           previous.rows, old * Frame.stride + a.column) <= tolerance else { return nil }
             return a.row
         }
-        if shift < 0 { return (shift, 0) }
-        if !matchingRows.isEmpty { return (shift, matchingRows[matchingRows.count / 2]) }
+        let sorted = matchingRows.sorted()
+        return (shift, sorted[sorted.count / 2])
+    }
 
-        // 已匹配的文字可能都在上一条接缝之上。重叠尾部完全一致时沿用旧接缝。
-        let seam = start - shift
-        let rowBytes = width * 4
-        guard seam >= 0,
-              previous.pixels[(start * rowBytes)...] ==
-                frame.pixels[(seam * rowBytes)..<((h - shift) * rowBytes)] else { return nil }
-        return (shift, seam)
+    private func match(_ frame: Frame) -> (shift: Int, seam: Int)? {
+        let points = anchors(in: frame)
+        guard points.count >= 2 else { return nil }
+        if let result = alignment(frame, points) { return result }
+        let spread = anchors(in: frame, distributed: true)
+        guard spread.count >= 10 else { return nil }
+        return alignment(frame, spread, distributed: true)
     }
 
     private func verify(_ shifts: [Int], frame: Frame, anchors: [Anchor], sparse: Bool = false) -> Int? {
-        let first = sparse ? 0 : max(0, anchors[0].row - frame.height / 48)
-        let last = sparse ? frame.height : min(frame.height, anchors[anchors.count - 1].row + frame.height / 48 + 1)
+        let first = sparse ? 0 : max(0, (anchors.map(\.row).min() ?? 0) - frame.height / 48)
+        let last = sparse ? frame.height : min(frame.height, (anchors.map(\.row).max() ?? frame.height) + frame.height / 48 + 1)
         return previous.pixels.withUnsafeBytes { oldRaw in
             frame.pixels.withUnsafeBytes { newRaw in
                 let old = oldRaw.bindMemory(to: UInt8.self), new = newRaw.bindMemory(to: UInt8.self)
@@ -222,6 +246,30 @@ struct ScrollStitcher {
         }
     }
 
+    /// 只有局部播放器在动时，同一高度的其余正文仍有大量静止纹理。
+    /// 留白不算静止证据，否则窄列文字、稀疏聊天记录会被误判。
+    private func hasOnlyLocalMotion(_ frame: Frame) -> Bool {
+        var active = 0, stationary = 0, moving = 0, first = frame.height, last = 0
+        for y in stride(from: 1, to: frame.height, by: max(1, frame.height / 64)) {
+            var changed = 0, still = 0
+            for col in stride(from: 0, to: Frame.stride, by: Frame.samples) {
+                let i = y * Frame.stride + col
+                if distance(frame.rows, i, previous.rows, i) > 96 {
+                    changed += 1
+                } else if distance(frame.rows, i, frame.rows, i - Frame.stride) > 96 {
+                    still += 1
+                }
+            }
+            guard changed > 0 else { continue }
+            first = min(first, y)
+            last = y
+            active += 1
+            moving += changed
+            stationary += still
+        }
+        return active > 0 && (last - first) * 3 < frame.height * 2 && moving <= active * 5 && stationary >= active * 4
+    }
+
     /// 光标和滚动条的闪动只改变少量像素列。找不到位移时，检查其余内容是否留在原位。
     private func hasOnlyNarrowChanges(_ frame: Frame) -> Bool {
         let columnLimit = min(24, max(4, width / 50))
@@ -252,39 +300,77 @@ struct ScrollStitcher {
 
     mutating func append(_ image: CGImage) -> Progress {
         guard image.width == width, image.height == previous.height, let frame = Frame(image) else { return .noOverlap }
-        if frame.rows == previous.rows { return .unchanged }
-        let points = anchors(in: frame)
-        guard points.count >= 2, let match = alignment(frame, points) else {
+        if frame.rows == previous.rows || hasOnlyLocalMotion(frame) { return .unchanged }
+        guard height > 0, let match = match(frame) else {
             return hasOnlyNarrowChanges(frame) ? .unchanged : .noOverlap
         }
-        guard match.shift > 0 else { return .backtracked }
-        guard height + match.shift <= maximumHeight else { return .limit }
-        let cut = match.seam + match.shift, bytesPerRow = width * 4
-        prefix.append(previous.pixels[start * bytesPerRow..<cut * bytesPerRow])
-        height += match.shift
+        let next = position + match.shift
+        let above = max(0, -next), below = max(0, next + frame.height - height)
+        let growth = above + below
+        guard height + growth <= maximumHeight else { return .limit }
         previous = frame
-        start = match.seam
+        position = max(0, next)
+        guard growth > 0 else { return .backtracked }
+
+        let stride = width * 4
+        let cut = match.seam * stride
+        if above > 0 {
+            // 预留头部空间，连续向上滚动时无需每帧搬移整幅长图。
+            if headroom < above {
+                let reserve = min(maximumHeight - height, max(above, height))
+                var expanded = Data(count: reserve * stride)
+                expanded.append(canvas[(headroom * stride)...])
+                canvas = expanded
+                headroom = reserve
+            }
+            headroom -= above
+            let start = headroom * stride
+            canvas.replaceSubrange(start..<(start + cut), with: frame.pixels[..<cut])
+        } else {
+            if headroom + height + below > maximumHeight {
+                canvas = Data(canvas.dropFirst(headroom * stride))
+                headroom = 0
+            }
+            let start = (headroom + next) * stride + cut
+            canvas.replaceSubrange(start..<canvas.count, with: frame.pixels[cut...])
+        }
+        height += growth
         return .appended
     }
 
-    func result() -> CGImage? {
-        var data = prefix
-        data.append(previous.pixels[(start * width * 4)...])
-        return makeImage(from: data)
-    }
-
-    /// 移出内部前缀缓冲生成最终图像，避免长图收尾时再做一次整图 CoW 拷贝。
-    mutating func takeResult() -> CGImage? {
+    /// 从画布直接抽样，避免实时缩略图持有整张画布并引发下一帧写时复制。
+    func thumbnail() -> CGImage? {
         guard height > 0 else { return nil }
-        var data = Data()
-        swap(&data, &prefix)
-        data.append(previous.pixels[(start * width * 4)...])
-        let result = makeImage(from: data)
-        height = 0
-        return result
+        let scale = min(1, 112.0 / Double(width), 128.0 / Double(height))
+        let w = max(1, Int(Double(width) * scale)), h = max(1, Int(Double(height) * scale))
+        var data = Data(count: w * h * 4)
+        canvas.withUnsafeBytes { src in
+            data.withUnsafeMutableBytes { dst in
+                for y in 0..<h {
+                    let row = (headroom + y * height / h) * width
+                    for x in 0..<w {
+                        let color = src.loadUnaligned(fromByteOffset: (row + x * width / w) * 4, as: UInt32.self)
+                        dst.storeBytes(of: color, toByteOffset: (y * w + x) * 4, as: UInt32.self)
+                    }
+                }
+            }
+        }
+        return makeImage(from: data, width: w, height: h)
     }
 
-    private func makeImage(from data: Data) -> CGImage? {
+    func result() -> CGImage? {
+        guard height > 0 else { return nil }
+        return makeImage(from: canvas[(headroom * width * 4)...], width: width, height: height)
+    }
+
+    mutating func takeResult() -> CGImage? {
+        let image = result()
+        canvas = Data()
+        height = 0
+        return image
+    }
+
+    private func makeImage(from data: Data, width: Int, height: Int) -> CGImage? {
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                        space: Self.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),

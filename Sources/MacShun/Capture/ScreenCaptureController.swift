@@ -733,7 +733,7 @@ final class ScreenCaptureController: NSObject {
         }
     }
 
-    func finishScrolling() { scrolling?.requestFinish() }
+    func finishScrolling(_ action: ScrollingCapture.Output = .copy) { scrolling?.requestFinish(action) }
     func cancelScrolling() {
         if scrolling != nil { cancel() }
     }

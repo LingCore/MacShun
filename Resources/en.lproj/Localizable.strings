@@ -616,15 +616,18 @@
 "长截图需要矩形选区" = "Scrolling capture requires a rectangular selection";
 "正在准备长截图…" = "Preparing scrolling capture…";
 "长截图 · %ld px" = "Scrolling capture · %ld px";
-"完成" = "Finish";
 "长截图预览" = "Scrolling Screenshot Preview";
-"在蓝框内向下滚动，结束后点“完成”。" = "Scroll down inside the blue frame, then click Finish.";
-"已保留截过的内容，往下滚可继续。" = "Previous content is kept. Scroll down to continue.";
-"预览中只包含已成功拼接的部分。" = "The preview ends at the last confirmed overlap.";
-"未找到重叠内容，请往回滚一些，再慢慢向下。" = "No overlap found. Scroll back a little, then slowly down.";
-"已达到长图尺寸上限，以下是已拼接的内容。" = "Image size limit reached. The preview shows the stitched portion.";
+"在蓝框内上下滚动，结束后点“复制”。" = "Scroll up or down inside the blue frame. Click Copy to finish.";
+"这里已截过，继续滚动可向两端扩展。" = "Already captured. Keep scrolling to extend either end.";
+"只保留了上次接上的部分。" = "Only the last confirmed portion was kept.";
+"没接上，请往回滚一点，接上后再继续。" = "Scroll back a little until the overlap returns, then continue.";
+"已达到长图尺寸上限，可复制已截部分。" = "Size limit reached. Copy the captured portion.";
+"取屏已停止，可复制已截部分。" = "Capture stopped. Copy the captured portion.";
 "取屏已停止：%@" = "Capture stopped: %@";
-"正在生成长图预览…" = "Preparing the preview…";
+"正在生成长图…" = "Preparing screenshot…";
+"剪贴板有新内容。再次点复制可替换。" = "Clipboard changed. Click Copy again to replace it.";
+"复制失败，请重试或从预览保存。" = "Copy failed. Try again or save from Preview.";
+"预览、标注、保存或贴图" = "Preview, annotate, save or pin";
 "选区里的窗口已改变。" = "The window in the selection changed.";
 "先撤销标注，再开始长截图" = "Undo annotations before starting a scrolling screenshot";
 

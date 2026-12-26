@@ -13,9 +13,12 @@ private actor ScrollAssembly {
         self.stitcher = stitcher
     }
 
-    func accept(_ image: CGImage) -> (ScrollStitcher.Progress, Int) {
-        (stitcher.append(image), stitcher.height)
+    func accept(_ image: CGImage) -> (ScrollStitcher.Progress, Int, CGImage?) {
+        let progress = stitcher.append(image)
+        return (progress, stitcher.height, progress == .appended ? stitcher.thumbnail() : nil)
     }
+
+    func thumbnail() -> CGImage? { stitcher.thumbnail() }
 
     func finish() -> (CGImage, Data)? {
         guard let image = stitcher.takeResult() else { return nil }
@@ -60,6 +63,11 @@ private final class ScrollCapturePreviewPanel: NSPanel {
 
 @MainActor
 final class ScrollingCapture: NSObject, NSWindowDelegate {
+    enum Output { case copy, preview }
+    private var requested: Output?
+    private var clipboardVersion: Int?
+    private var warningDelay: Task<Void, Never>?
+    private var retry: (() -> Void)?
     private let region: ScrollCaptureRegion
     private let status: ScrollCaptureStatus
     private let clipboard: CaptureClipboard
@@ -120,9 +128,11 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         outline.setFrame(region.area.insetBy(dx: -2, dy: -2), display: true)
         hud.title = L("长截图")
         let visible = NSScreen.screens.first(where: { $0.frame == region.screen })?.visibleFrame ?? region.screen
-        let width = min(460, visible.width - 12)
+        hud.isMovableByWindowBackground = true
+        let width = min(480, visible.width - 12)
         let host = NSHostingView(rootView: ScrollCaptureControls(status: status,
-            finish: { [weak self] in self?.requestFinish() }, cancel: { [weak self] in self?.onClose() })
+            finish: { [weak self] in self?.requestFinish($0) },
+            retry: { [weak self] in self?.retry?() }, cancel: { [weak self] in self?.onClose() })
             .frame(width: width)
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGSize.self, of: { $0.size }) { [weak self] size in
@@ -137,7 +147,12 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         let x = max(visible.minX + 6, min(region.area.maxX - size.width, visible.maxX - size.width - 6))
         let yBelow = region.area.minY - size.height - 8
         let y = yBelow >= visible.minY + 6 ? yBelow : min(region.area.maxY + 8, visible.maxY - size.height - 6)
-        let frame = CGRect(origin: CGPoint(x: x, y: y), size: size).integral
+        // 控制条可拖离正文，提示换行时保留用户选择的位置。
+        let origin = hud.isVisible ? CGPoint(
+            x: min(max(hud.frame.minX, visible.minX), visible.maxX - size.width),
+            y: min(max(hud.frame.maxY - size.height, visible.minY), visible.maxY - size.height)
+        ) : CGPoint(x: x, y: y)
+        let frame = CGRect(origin: origin, size: size).integral
         if hud.frame != frame { hud.setFrame(frame, display: true) }
     }
 
@@ -154,6 +169,12 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     }
 
     func start(makeSource: @escaping ScrollCaptureSource.Factory) {
+        retry = { [weak self] in self?.start(makeSource: makeSource) }
+        status.canRetry = false
+        status.height = region.height
+        status.thumbnail = nil
+        status.needsBacktrack = false
+        status.message = L("正在准备长截图…")
         FrontAppTracker.shared.scrollingCaptureActive.set(true)
         outline.orderFrontRegardless()
         hud.orderFrontRegardless()
@@ -162,6 +183,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             var assembly: ScrollAssembly?
             var overlap = ScrollCaptureOverlap()
             var notice: String?
+            let guide = L("在蓝框内上下滚动，结束后点“复制”。")
             do {
                 let startedSource = try await makeSource(region, excluded)
                 if Task.isCancelled { startedSource.stop(); return }
@@ -171,34 +193,32 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                     guard let current = assembly else {
                         assembly = await Task.detached(priority: .userInitiated) { ScrollAssembly(frame) }.value
                         try Task.checkCancellation()
-                        guard assembly != nil else { throw ScrollCaptureError.noImage }
-                        status.message = L("在蓝框内向下滚动，结束后点“完成”。")
+                        guard let assembly else { throw ScrollCaptureError.noImage }
+                        let thumbnail = await assembly.thumbnail()
+                        try Task.checkCancellation()
+                        status.thumbnail = thumbnail
+                        status.message = guide
                         status.canFinish = true
                         continue
                     }
-                    let (progress, height) = await current.accept(frame)
+                    let (progress, height, thumbnail) = await current.accept(frame)
                     try Task.checkCancellation()
                     overlap.recordFrame(progress)
                     if status.height != height { status.height = height }
-                    if status.needsBacktrack != overlap.needsBacktrack { status.needsBacktrack = overlap.needsBacktrack }
-                    let message: String
-                    switch progress {
-                    case .unchanged, .appended:
-                        notice = nil
-                        message = L("在蓝框内向下滚动，结束后点“完成”。")
-                    case .backtracked:
-                        notice = nil
-                        message = L("已保留截过的内容，往下滚可继续。")
-                    case .noOverlap:
-                        notice = L("预览中只包含已成功拼接的部分。")
-                        message = overlap.needsBacktrack
-                            ? L("未找到重叠内容，请往回滚一些，再慢慢向下。") : status.message
-                    case .limit:
-                        notice = L("已达到长图尺寸上限，以下是已拼接的内容。")
-                        message = status.message
+                    if let thumbnail { status.thumbnail = thumbnail }
+                    if progress == .limit {
+                        notice = L("已达到长图尺寸上限，可复制已截部分。")
+                        break
                     }
-                    if status.message != message { status.message = message }
-                    if progress == .limit { break }
+                    if progress == .noOverlap {
+                        notice = L("只保留了上次接上的部分。")
+                        if requested == nil { warnIfNeeded(overlap) }
+                    } else {
+                        notice = nil
+                        clearWarning()
+                        let message = progress == .backtracked ? L("这里已截过，继续滚动可向两端扩展。") : guide
+                        if requested == nil, status.message != message { status.message = message }
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -209,33 +229,91 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             stopSource()
             guard let assembly else { fail(ScrollCaptureError.noImage); return }
             status.canFinish = false
-            status.needsBacktrack = false
-            status.message = L("正在生成长图预览…")
-            let output = await assembly.finish()
+            status.message = L("正在生成长图…")
+            let result = await assembly.finish()
             guard !Task.isCancelled else { return }
-            guard let (image, png) = output else { fail(ScrollCaptureError.noImage); return }
-            present(image, png: png, notice: notice)
+            guard let result else { fail(ScrollCaptureError.noImage); return }
+            output = result
+            previewNotice = notice
+            // 失去重叠或取屏异常时，先说明结果不完整，避免无提示覆盖剪贴板。
+            if requested == .preview || (requested == .copy && notice == nil) {
+                export()
+            } else {
+                offerResult(notice ?? L("取屏已停止，可复制已截部分。"))
+            }
         }
     }
 
-    func requestFinish() {
+    private func clearWarning() {
+        warningDelay?.cancel()
+        warningDelay = nil
+        if status.needsBacktrack { status.needsBacktrack = false }
+    }
+
+    private func warnIfNeeded(_ overlap: ScrollCaptureOverlap) {
+        guard !status.needsBacktrack else { return }
+        if overlap.needsBacktrack {
+            clearWarning()
+            showWarning()
+        } else if warningDelay == nil {
+            // 静止页面可能不再出帧，不能仅靠连续失配帧数触发提示。
+            warningDelay = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                self?.showWarning()
+            }
+        }
+    }
+
+    private func showWarning() {
+        status.needsBacktrack = true
+        status.message = L("没接上，请往回滚一点，接上后再继续。")
+    }
+
+    func requestFinish(_ action: Output = .copy) {
         guard status.canFinish else { return }
         status.canFinish = false
+        requested = action
+        clipboardVersion = action == .copy ? clipboard.pasteboard.changeCount : nil
+        if output != nil { export(); return }
+        clearWarning()
+        status.message = L("正在生成长图…")
         // 保留点击完成时仍在输出的帧。停止供帧后，消费循环会处理完已缓存的帧。
         finishDelay = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
             self?.stopSource()
         }
     }
 
+    private func offerResult(_ message: String) {
+        requested = nil
+        status.message = message
+        status.needsBacktrack = true
+        status.canFinish = true
+    }
+
+    private func export() {
+        guard let output, let requested else { return }
+        switch requested {
+        case .preview:
+            present(output.image)
+        case .copy:
+            guard clipboardVersion == clipboard.pasteboard.changeCount else {
+                offerResult(L("剪贴板有新内容。再次点复制可替换。"))
+                return
+            }
+            copyOutput()
+        }
+    }
+
     private func stopSource() {
+        clearWarning()
         finishDelay?.cancel()
         finishDelay = nil
         source?.stop()
         source = nil
     }
 
-    private func present(_ image: CGImage, png: Data, notice: String?) {
+    private func present(_ image: CGImage) {
         FrontAppTracker.shared.scrollingCaptureActive.set(false)
         hud.orderOut(nil)
         outline.orderOut(nil)
@@ -256,8 +334,6 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         preview = panel
         let scale = region.source.width / CGFloat(image.width)
         original = CaptureImage(image: image, size: CGSize(width: region.source.width, height: CGFloat(image.height) * scale))
-        output = (image, png)
-        previewNotice = notice
         showOutput()
         panel.setContentSize(size)
         panel.makeKeyAndOrderFront(nil)
@@ -295,6 +371,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             if let output = self.output { onAutomaticSave?(output.image, output.png) }
             onExport?()
             onClose()
+        } else if preview == nil {
+            offerResult(L("复制失败，请重试或从预览保存。"))
         } else {
             NSSound.beep()
         }
@@ -415,13 +493,13 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     }
 
     private func fail(_ error: Error) {
-        let app = originalApp ?? NSWorkspace.shared.frontmostApplication
-        close()
-        let alert = NSAlert(error: error)
-        NSApp.activate()
-        alert.runModal()
-        if NSApp.isActive, let app, app != .current { app.activate(options: []) }
-        onClose()
+        stopSource()
+        requested = nil
+        status.canFinish = false
+        status.needsBacktrack = true
+        status.canRetry = true
+        FrontAppTracker.shared.scrollingCaptureActive.set(false)
+        status.message = error.localizedDescription
     }
 
     func windowWillClose(_ notification: Notification) { onClose() }
@@ -429,6 +507,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     func close() {
         FrontAppTracker.shared.scrollingCaptureActive.set(false)
         isSaving = false
+        retry = nil
         sampling?.cancel()
         sampling = nil
         renderCancelled?.set(true)

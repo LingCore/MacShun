@@ -7,6 +7,8 @@ final class ScrollCaptureStatus: ObservableObject {
     @Published var height: Int
     @Published var message = L("正在准备长截图…")
     @Published var canFinish = false
+    @Published var thumbnail: CGImage?
+    @Published var canRetry = false
     @Published var needsBacktrack = false
     init(height: Int) { self.height = height }
 }
@@ -46,23 +48,29 @@ struct CaptureActionButton: View {
 
 struct ScrollCaptureControls: View {
     @ObservedObject var status: ScrollCaptureStatus
-    let finish: () -> Void
+    let finish: (ScrollingCapture.Output) -> Void
+    let retry: () -> Void
     let cancel: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) { heading; Spacer(minLength: 0); actions }
-                VStack(alignment: .leading, spacing: 8) { heading; actions }
+        HStack(spacing: 12) {
+            if let thumbnail = status.thumbnail {
+                Image(decorative: thumbnail, scale: 2)
+                    .resizable().scaledToFit()
+                    .frame(width: 56, height: 64)
+                    .background(.primary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
             }
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if status.needsBacktrack {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { heading; Spacer(minLength: 0); actions }
+                    VStack(alignment: .leading, spacing: 8) { heading; actions }
                 }
-                Text(status.message).foregroundStyle(status.needsBacktrack ? .primary : .secondary)
+                Text(status.message)
+                    .foregroundStyle(status.needsBacktrack ? .primary : .secondary)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.callout)
-            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -74,7 +82,9 @@ struct ScrollCaptureControls: View {
     private var heading: some View {
         HStack(spacing: 8) {
             Group {
-                if status.canFinish { Image(systemName: "arrow.up.and.down.text.horizontal").foregroundStyle(Color.accentColor) }
+                if status.needsBacktrack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                } else if status.canFinish { Image(systemName: "arrow.up.and.down.text.horizontal").foregroundStyle(Color.accentColor) }
                 else { ProgressView().controlSize(.small) }
             }
             .frame(width: 20, height: 20)
@@ -86,8 +96,15 @@ struct ScrollCaptureControls: View {
     private var actions: some View {
         HStack(spacing: 6) {
             CaptureActionButton(title: L("取消"), action: cancel)
-            CaptureActionButton(title: L("完成"), symbol: "checkmark", primary: true, action: finish)
-                .disabled(!status.canFinish)
+            if status.canRetry {
+                CaptureActionButton(title: L("重试"), primary: true, action: retry)
+            } else {
+                CaptureActionButton(title: L("预览")) { finish(.preview) }
+                    .help(L("预览、标注、保存或贴图"))
+                    .disabled(!status.canFinish)
+                CaptureActionButton(title: L("复制"), symbol: "doc.on.doc", primary: true) { finish(.copy) }
+                    .disabled(!status.canFinish)
+            }
         }
     }
 }

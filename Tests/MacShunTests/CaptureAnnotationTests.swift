@@ -1541,13 +1541,15 @@ struct CaptureAnnotationTests {
         }
         try await wait { producer != nil }
         producer?.yield(second)
-        producer?.finish()
         func resultWindow() -> NSWindow? {
             NSApp.windows.first { w in
                 w.isVisible && (w.contentView as? NSHostingView<ScrollCapturePreview>)?.rootView.image.width == 840
             }
         }
-        try await wait { resultWindow() != nil }
+        try await wait {
+            flow.requestFinish(.preview)
+            return resultWindow() != nil
+        }
         let win = try #require(resultWindow())
         func preview() throws -> ScrollCapturePreview {
             try #require((win.contentView as? NSHostingView<ScrollCapturePreview>)?.rootView)
