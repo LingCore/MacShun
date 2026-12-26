@@ -419,6 +419,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSViewToolTipOwner {
         quickActionsItem.submenu = quickActions
         menu.addItem(quickActionsItem)
 
+        if !ScreenPins.shared.windows.isEmpty || !ScreenPins.shared.groups.custom.isEmpty {
+            menu.addItem(ScreenPins.shared.groupMenu())
+        }
         if ScreenPins.shared.hasClickThroughWindows {
             menu.addItem(action(L("恢复贴图交互"), #selector(restorePinInteraction), symbol: "hand.raised"))
         }

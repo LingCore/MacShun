@@ -386,16 +386,18 @@ enum ContentExtractor {
     }
 
     struct WorkerRequest: Codable {
-        enum Op: String, Codable { case pdf, image, redact }
+        enum Op: String, Codable { case pdf, image, redact, document, table }
         let op: Op
         let path: String
         let ocr: Bool
+        var redactionScope: CaptureRedaction.Scope? = nil
     }
 
     struct WorkerResponse: Codable {
         let ok: Bool
         let text: String?
         let rects: [[Double]]?
+        var document: CaptureDocument? = nil
     }
 
     /// 供子进程与单测共用：执行一次单文件请求。
@@ -413,10 +415,25 @@ enum ContentExtractor {
                     return WorkerResponse(ok: false, text: nil, rects: nil)
                 }
                 return WorkerResponse(ok: true, text: truncated(text, maxBytes: maxTextBytes), rects: nil)
+            case .document, .table:
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    return WorkerResponse(ok: false, text: nil, rects: nil)
+                }
+                // 仅子进程的同步请求循环在这里等待。客户端始终异步调用，取消时回收子进程。
+                let result = Locked<CaptureDocument?>(nil)
+                let done = DispatchSemaphore(value: 0)
+                Task.detached(priority: .userInitiated) {
+                    defer { done.signal() }
+                    result.set(try? await CaptureDocument.recognize(image, detectStructure: request.op == .table))
+                }
+                done.wait()
+                let document = result.get()
+                return WorkerResponse(ok: document != nil, text: nil, rects: nil, document: document)
             case .redact:
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                       let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
-                      let boxes = try? CaptureRedaction.recognizeInProcess(in: cgImage)
+                      let boxes = try? CaptureRedaction.recognizeInProcess(in: cgImage, scope: request.redactionScope ?? .sensitive)
                 else {
                     return WorkerResponse(ok: false, text: nil, rects: nil)
                 }
@@ -853,6 +870,20 @@ enum ContentExtractor {
         try body(file)
     }
 
+    static func readDocument(_ image: CGImage, table: Bool, cancelled: Locked<Bool>) async -> CaptureDocument? {
+        guard !cancelled.get() else { return nil }
+        guard helperExecutable != nil else { return try? await CaptureDocument.recognize(image, detectStructure: table) }
+        var document: CaptureDocument?
+        withTemporaryPNG(image) { url in
+            let request = WorkerRequest(op: table ? .table : .document, path: url.path, ocr: true)
+            if case .response(let response) = runViaWorker(request, timeout: 45, backgroundQoS: false,
+                                                           isCancelled: { cancelled.get() }), response.ok {
+                document = response.document
+            }
+        }
+        return document
+    }
+
     /// 供截图取字使用：打包版走短命子进程，避免主进程常驻 Vision 模型并支持取消。
     static func recognizeTextInSubprocess(
         in image: CGImage,
@@ -874,13 +905,14 @@ enum ContentExtractor {
     /// 供截图辅助打码使用：打包版走短命子进程，支持取消并释放 Vision 模型内存。
     static func recognizeRedactionInSubprocess(
         in image: CGImage,
+        scope: CaptureRedaction.Scope = .sensitive,
         timeout: TimeInterval = 15,
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) throws -> [CGRect] {
-        guard helperExecutable != nil else { return try CaptureRedaction.recognizeInProcess(in: image) }
+        guard helperExecutable != nil else { return try CaptureRedaction.recognizeInProcess(in: image, scope: scope) }
         var result: [CGRect]?
         withTemporaryPNG(image) { url in
-            let request = WorkerRequest(op: .redact, path: url.path, ocr: true)
+            let request = WorkerRequest(op: .redact, path: url.path, ocr: true, redactionScope: scope)
             if case .response(let response) = runViaWorker(request, timeout: timeout, backgroundQoS: false, isCancelled: isCancelled),
                response.ok, let rects = response.rects {
                 result = rects.compactMap { row in

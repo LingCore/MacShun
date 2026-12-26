@@ -57,6 +57,9 @@ final class CaptureToolbar: NSView {
     private var allowsPolyline = false
     private var hasCursor = false
     var perform: ((Action) -> Void)?
+    var showDocument: ((Bool) -> Void)?
+    var batchRedact: (() -> Void)?
+    var scanText: ((CaptureRedaction.Scope) -> Void)?
     var changeStyle: ((AnnotationStyle) -> Void)?
     var changeLineStyle: ((AnnotationLineStyle) -> Void)?
     var changeLineMode: ((AnnotationLineMode) -> Void)?
@@ -128,8 +131,37 @@ final class CaptureToolbar: NSView {
             let roundButton = button(.roundCorners, L("圆角截图"), "square.dashed")
             roundButton.onRightClick = { [weak self] in self?.perform?(.resetRoundCorners) }
             let cursorButton = button(.cursor, L("包含鼠标指针"), "cursorarrow.motionlines", keys: "M")
-            groups.append([button(.ocr, L("识别选区文字"), "doc.text.viewfinder", keys: "⇧C"),
-                           button(.redact, L("辅助打码"), "text.viewfinder"),
+            let read = button(.ocr, L("识别选区文字"), "doc.text.viewfinder", keys: "⇧C")
+            read.toolTip = L("复制文字 ⇧C · 右键查看文字或表格")
+            read.onRightClick = { [weak self, weak read] in
+                guard let self, let read else { return }
+                let menu = NSMenu()
+                menu.addItem(ActionMenuItem(L("查看识别结果（O）"), symbol: "text.viewfinder") { self.showDocument?(false) })
+                menu.addItem(ActionMenuItem(L("识别表格（T）"), symbol: "tablecells") { self.showDocument?(true) })
+                menu.popUp(positioning: nil, at: CGPoint(x: read.frame.minX, y: read.frame.maxY + 4), in: self)
+            }
+            let redact = button(.redact, L("辅助打码"), "text.viewfinder")
+            redact.onRightClick = { [weak self, weak redact] in
+                guard let self, let redact else { return }
+                let menu = NSMenu()
+                menu.addItem(ActionMenuItem(L("遮挡全部提示（⇧B）"), symbol: "rectangle.fill") { self.batchRedact?() })
+                menu.addItem(ActionMenuItem(L("标出所有文字行"), symbol: "text.alignleft") { self.scanText?(.allText) })
+                menu.addItem(ActionMenuItem(L("标出指定文字…"), symbol: "magnifyingglass") { [weak self] in
+                    let alert = NSAlert()
+                    alert.messageText = L("要遮挡的文字")
+                    let input = NSTextField(frame: CGRect(x: 0, y: 0, width: 280, height: 24))
+                    alert.accessoryView = input
+                    alert.window.initialFirstResponder = input
+                    alert.window.level = .init(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+                    alert.addButton(withTitle: L("查找"))
+                    alert.addButton(withTitle: L("取消"))
+                    guard alert.runModal() == .alertFirstButtonReturn else { return }
+                    let value = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty { self?.scanText?(.keyword(String(value.prefix(128)))) }
+                })
+                menu.popUp(positioning: nil, at: CGPoint(x: redact.frame.minX, y: redact.frame.maxY + 4), in: self)
+            }
+            groups.append([read, redact,
                            roundButton,
                            cursorButton,
                            button(.scroll, L("长截图（⌘L）"), "arrow.up.and.down.text.horizontal")])
@@ -338,8 +370,9 @@ final class CaptureToolbar: NSView {
             case .redact:
                 button.select(redactionStatus != nil)
                 let tip = redactionStatus == nil ? L("辅助打码") : L("退出辅助打码")
-                if button.toolTip != tip {
-                    button.toolTip = tip
+                let hint = tip + L(" · 右键更多打码操作")
+                if button.toolTip != hint {
+                    button.toolTip = hint
                     button.setAccessibilityLabel(tip)
                 }
             case .undo:

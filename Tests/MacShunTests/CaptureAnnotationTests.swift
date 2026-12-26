@@ -242,13 +242,13 @@ struct CaptureAnnotationTests {
             .first { $0.accessibilityLabel() == L("辅助打码") })
         let status = try #require(canvas.toolbar.subviews.compactMap { $0 as? NSTextField }.first)
         assist.performClick(nil)
-        #expect(status.stringValue == L("正在查找手机号和邮箱…"))
+        #expect(status.stringValue == L("正在查找需要遮挡的文字…"))
         // 重选之后，后台回来的旧结果不能覆盖新选区的状态。
         canvas.restoreRegion(selection.offsetBy(dx: 0, dy: -10))
         #expect(status.isHidden)
         canvas.restoreRegion(selection)
         assist.performClick(nil)
-        try await wait { status.stringValue != L("正在查找手机号和邮箱…") }
+        try await wait { status.stringValue != L("正在查找需要遮挡的文字…") }
         #expect(status.stringValue == L("点橙框遮挡 · %ld 处待确认", 2))
         #expect(canvas.marks.isEmpty)
 
@@ -1764,5 +1764,130 @@ struct CaptureAnnotationTests {
         panel.copyImageText(try #require(store.items.first), to: board)
         try await wait { board.string(forType: .string) != nil }
         #expect(board.string(forType: .string)?.lowercased().contains("approved") == true && board.data(forType: .png) == nil)
+    }
+
+    @Test func sensitiveRangesAndBatchUndo() async throws {
+        let line = "邮箱 demo@example.test，证件 110101199001010017，卡 4111 1111 1111 1111，地址 192.0.2.15，密码：sample"
+        let found = CaptureRedaction.ranges(in: line, scope: .sensitive).map { String(line[$0]) }
+        #expect(found == ["demo@example.test", "110101199001010017", "4111 1111 1111 1111", "192.0.2.15", "sample"])
+        #expect(CaptureRedaction.ranges(in: "4111 1111 1111 1112", scope: .sensitive).isEmpty)
+        #expect(CaptureRedaction.ranges(in: "hello HELLO", scope: .keyword("Hello")).count == 2)
+        #expect(CaptureRedaction.ranges(in: "Ａ＠Ｂ．ＣＯＭ", scope: .sensitive).count == 1)
+        let photo = CaptureImage(image: try page(), size: CGSize(width: 840, height: 1400))
+        let canvas = CaptureCanvas(photo: photo, mode: .image, windowRects: [])
+        let panel = NSPanel(contentRect: photo.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        panel.contentView = canvas
+        canvas.restoreRegion(CGRect(x: 0, y: 600, width: 700, height: 300))
+        canvas.toolbar.scanText?(.keyword("ORCHID"))
+        try press(KeyCode.b, on: canvas, modifiers: .shift)
+        #expect(!canvas.permitsOutput())
+        try await wait { !canvas.marks.isEmpty }
+        #expect(canvas.permitsOutput())
+        #expect(canvas.marks.allSatisfy { $0.kind == .cover && $0.bounds.intersects(canvas.selection!) })
+        try press(KeyCode.z, on: canvas, modifiers: .command)
+        #expect(canvas.marks.isEmpty)
+    }
+
+    @Test func tableLayoutExportAndPanelSelection() throws {
+        _ = NSApplication.shared
+        let pieces: [CaptureTable.Piece] = [
+            .init(text: "Name", box: CGRect(x: 1, y: 100, width: 50, height: 12)),
+            .init(text: "ID", box: CGRect(x: 103, y: 100, width: 20, height: 11)),
+            .init(text: "A&B", box: CGRect(x: 2, y: 50, width: 30, height: 12)),
+            .init(text: "001", box: CGRect(x: 100, y: 51, width: 40, height: 13))
+        ]
+        let grid = try #require(CaptureTable.aligned(pieces))
+        #expect(grid.export().text == "Name\tID\nA&B\t001")
+        #expect(grid.export().html.contains("A&amp;B"))
+        #expect(grid.export(selected: IndexSet(integer: 1)).text == "A&B\t001")
+        #expect(CaptureTable.aligned(Array(pieces.prefix(2))) == nil)
+        let span = CaptureTable(rows: [["<Title>", ""], ["=1+1", "2"]], spans: [.init(row: 0, column: 0, height: 1, width: 2)])
+        #expect(span.export().html.contains("colspan=\"2\"") && span.export().html.contains("&lt;Title&gt;"))
+        #expect(span.export().text.hasSuffix("'=1+1\t2"))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let panel = CaptureTextPanel(table: true, board: board)
+        defer { panel.close() }
+        panel.displayResult(.init(text: "one two", tables: [grid, span]))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        panel.copyResult()
+        #expect(board.string(forType: .string) == grid.export().text && board.data(forType: .html) != nil)
+        let scrolls = try #require(panel.contentView?.subviews.compactMap { $0 as? NSScrollView })
+        let table = try #require(scrolls.compactMap { $0.documentView as? NSTableView }.first)
+        table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        panel.copyResult()
+        #expect(board.string(forType: .string) == "A&B\t001")
+        let textPanel = CaptureTextPanel(table: false, board: board)
+        defer { textPanel.close() }
+        textPanel.displayResult(.init(text: "one two", tables: []))
+        let field = try #require(textPanel.contentView?.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTextView }.first)
+        field.setSelectedRange(NSRange(location: 4, length: 3))
+        textPanel.copyResult()
+        #expect(board.string(forType: .string) == "two")
+    }
+
+    @Test func pinGroupVisibilityPersistenceAndDeletion() throws {
+        let name = "pin-test-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let pins = ScreenPins(defaults: defaults)
+        defer { pins.closeAll() }
+        let photo = try captureTestPhoto(width: 80, height: 60, points: CGSize(width: 80, height: 60))
+        let area = photo.bounds.offsetBy(dx: -18000, dy: -19000)
+        let first = try #require(pins.show(PinPicture(cgImage: photo.image), at: area))
+        let id = try #require(pins.saveGroup(" Work "))
+        #expect(pins.saveGroup("work") == nil && pins.saveGroup(" ") == nil)
+        pins.selectGroup(id)
+        let second = try #require(pins.show(PinPicture(cgImage: photo.image), at: area))
+        #expect(!first.isVisible && second.isVisible && second.groupID == id)
+        #expect(ScreenPins.frames.get()[first.windowNumber] == nil)
+        #expect(pins.saveGroup("Research", replacing: id) == id)
+        #expect(ScreenPins(defaults: defaults).groups.custom.first?.name == "Research")
+        pins.cycleGroup()
+        #expect(first.isVisible && !second.isVisible)
+        pins.move(first, to: id)
+        #expect(!first.isVisible)
+        pins.selectGroup(nil)
+        #expect(first.isVisible && second.isVisible)
+        pins.deleteGroup(id)
+        #expect(pins.groups.custom.isEmpty && pins.windows.allSatisfy { $0.groupID == CapturePinGroups.base })
+    }
+
+    @Test func automaticCodeHonorsSelectionChangesAndDoesNotWriteUntilClicked() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("previous", forType: .string)
+        let filter = try #require(CIFilter(name: "CIQRCodeGenerator"))
+        filter.setValue(Data("sample QR".utf8), forKey: "inputMessage")
+        let qr = try #require(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 7, y: 7))
+        let cg = try #require(CIContext().createCGImage(qr, from: qr.extent))
+        let context = try #require(CGContext(data: nil, width: 720, height: 480, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let rect = CGRect(x: 0, y: 0, width: 720, height: 480)
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(rect)
+        context.draw(cg, in: CGRect(x: 110, y: 145, width: cg.width, height: cg.height))
+        let photo = CaptureImage(image: try #require(context.makeImage()), size: rect.size)
+        let panel = NSPanel(contentRect: rect.offsetBy(dx: -18000, dy: -19000), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let canvas = CaptureCanvas(photo: photo, mode: .image, windowRects: [])
+        canvas.imagePasteboard = board
+        panel.contentView = canvas
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+        func button() -> NSButton? { canvas.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("复制二维码内容") } }
+        canvas.restoreRegion(rect)
+        canvas.restoreRegion(CGRect(x: 450, y: 0, width: 240, height: 340))
+        try await Task.sleep(for: .milliseconds(420))
+        #expect(button() == nil && board.string(forType: .string) == "previous")
+        canvas.restoreRegion(rect)
+        try await wait { button() != nil }
+        let hint = try #require(button())
+        #expect(board.string(forType: .string) == "previous")
+        hint.performClick(nil)
+        #expect(board.string(forType: .string) == "sample QR")
+        try press(KeyCode.five, on: canvas)
+        #expect(button() == nil)
+        canvas.clearSelection()
     }
 }

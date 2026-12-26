@@ -144,6 +144,66 @@ enum PinGeometry {
 @MainActor
 final class ScreenPins: NSObject, NSWindowDelegate {
     static let shared = ScreenPins()
+    private static let groupsKey = "screenPinGroups"
+    private let defaults: UserDefaults
+    private(set) var groups: CapturePinGroups
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        groups = defaults.data(forKey: Self.groupsKey).flatMap {
+            try? JSONDecoder().decode(CapturePinGroups.self, from: $0)
+        } ?? CapturePinGroups()
+        super.init()
+    }
+
+    func selectGroup(_ id: UUID?) {
+        groups.select(id)
+        applyGroups()
+    }
+
+    func cycleGroup() {
+        guard !groups.custom.isEmpty else { return }
+        let focused = windows.first { $0.isKeyWindow }
+        groups.cycle()
+        applyGroups()
+        if focused != nil, let next = windows.last(where: { $0.isVisible && !$0.clickThrough }) {
+            next.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func saveGroup(_ name: String, replacing id: UUID? = nil) -> UUID? {
+        guard let saved = groups.save(name: name, replacing: id) else { return nil }
+        applyGroups()
+        return saved
+    }
+
+    func deleteGroup(_ id: UUID) {
+        groups.remove(id)
+        for panel in windows where panel.groupID == id { panel.groupID = CapturePinGroups.base }
+        applyGroups()
+    }
+
+    func move(_ panel: ScreenPinPanel, to id: UUID) {
+        guard windows.contains(panel), groups.groups.contains(where: { $0.id == id }) else { return }
+        panel.groupID = id
+        applyGroups()
+    }
+
+    private func applyGroups() {
+        if let data = try? JSONEncoder().encode(groups) { defaults.set(data, forKey: Self.groupsKey) }
+        for panel in windows {
+            if groups.isVisible(panel.groupID) {
+                if !panel.isVisible {
+                    panel.orderFrontRegardless()
+                    trackFrame(panel)
+                }
+            } else if panel.isVisible {
+                untrack(panel)
+                panel.orderOut(nil)
+            }
+        }
+    }
+
     private(set) var windows: [ScreenPinPanel] = []
     // 支持 Ctrl+滚轮调透明度时，让鼠标引擎放过发往贴图的滚轮（由主线程维护，避免事件线程调 AppKit）。
     nonisolated static let frames = Locked([Int: CGRect]())
@@ -165,9 +225,10 @@ final class ScreenPins: NSObject, NSWindowDelegate {
         }
         let panel = ScreenPinPanel(picture: picture, frame: frame, natural: natural, pasteboard: pasteboard)
         panel.delegate = self
+        panel.groupID = groups.target
         windows.append(panel)
-        trackFrame(panel)
         panel.orderFrontRegardless()
+        trackFrame(panel)
         return panel
     }
 
@@ -185,14 +246,18 @@ final class ScreenPins: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let panel = notification.object as? ScreenPinPanel else { return }
-        let number = panel.windowNumber
-        Self.frames.update { $0.removeValue(forKey: number) }
-        Self.hovered.update { $0.remove(number) }
+        untrack(panel)
         windows.removeAll { $0 === panel }
     }
 
+    private func untrack(_ panel: ScreenPinPanel) {
+        let number = panel.windowNumber
+        Self.frames.update { $0.removeValue(forKey: number) }
+        Self.hovered.update { $0.remove(number) }
+    }
+
     private func trackFrame(_ panel: ScreenPinPanel) {
-        guard windows.contains(where: { $0 === panel }) else { return }
+        guard panel.isVisible, groups.isVisible(panel.groupID), windows.contains(where: { $0 === panel }) else { return }
         let number = panel.windowNumber
         Self.frames.update { $0[number] = panel.frame }
         let underMouse = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == number
@@ -220,6 +285,7 @@ final class ScreenPins: NSObject, NSWindowDelegate {
 
 @MainActor
 final class ScreenPinPanel: NSPanel {
+    fileprivate(set) var groupID = CapturePinGroups.base
     private(set) var picture: PinPicture
     private(set) var naturalSize: CGSize
     let initialZoom: CGFloat
@@ -310,7 +376,7 @@ final class ScreenPinPanel: NSPanel {
         surface.setPicture(updated.cgImage)
         let center = CGPoint(x: frame.midX, y: frame.midY)
         scale(to: zoom, around: center)
-        ScreenPins.frames.update { $0[windowNumber] = frame }
+        if isVisible { ScreenPins.frames.update { $0[windowNumber] = frame } }
     }
 
     func transformPicture(_ op: PinPicture.Transform) {
@@ -337,6 +403,10 @@ final class ScreenPinPanel: NSPanel {
             if alphaValue < 0.99 { alphaValue = 1 }
             surface.showMessage(L("已恢复贴图交互"), duration: 1.2)
         }
+    }
+
+    func showDocument(table: Bool) {
+        CaptureTextPanel.show(picture.cgImage, table: table, board: pasteboard)
     }
 
     func recognizeText() {
@@ -515,6 +585,9 @@ final class ScreenPinPanel: NSPanel {
         case (KeyCode.escape, []): close()
         case (KeyCode.c, .control), (KeyCode.c, .command): copyPicture()
         case (KeyCode.c, .shift), (KeyCode.o, []): recognizeText()
+        case (KeyCode.o, .command): showDocument(table: false)
+        case (KeyCode.t, .command): showDocument(table: true)
+        case (KeyCode.g, []): (delegate as? ScreenPins)?.cycleGroup()
         case (KeyCode.e, []): editAnnotations()
         case (KeyCode.r, []): transformPicture(.rotate90CW)
         case (KeyCode.h, []): transformPicture(.flipHorizontal)
@@ -669,7 +742,7 @@ private final class PinSurface: NSView {
     }
     override func mouseEntered(with event: NSEvent) {
         pointerInside = true
-        if let number = panel?.windowNumber { ScreenPins.hovered.update { $0.insert(number) } }
+        if let panel, panel.isVisible { ScreenPins.hovered.update { $0.insert(panel.windowNumber) } }
         needsLayout = true
     }
     override func mouseExited(with event: NSEvent) {
@@ -739,6 +812,8 @@ private final class PinSurface: NSView {
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(L("复制图片"), symbol: "doc.on.doc") { panel.copyPicture() })
         menu.addItem(ActionMenuItem(L("识别文字"), symbol: "doc.text.viewfinder") { panel.recognizeText() })
+        menu.addItem(ActionMenuItem(L("查看识别结果…"), symbol: "text.viewfinder") { panel.showDocument(table: false) })
+        menu.addItem(ActionMenuItem(L("识别表格…"), symbol: "tablecells") { panel.showDocument(table: true) })
         if let url = panel.recognizedLink {
             let entry = ActionMenuItem(L("打开网址"), symbol: "safari") { NSWorkspace.shared.open(url) }
             entry.toolTip = url.absoluteString
@@ -755,6 +830,7 @@ private final class PinSurface: NSView {
         menu.addItem(ActionMenuItem(L("恢复原始大小")) { panel.scale(to: 1, around: CGPoint(x: panel.frame.midX, y: panel.frame.midY)) })
         menu.addItem(ActionMenuItem(L("恢复不透明")) { panel.adjustOpacity(1) })
         menu.addItem(.separator())
+        if let owner = panel.delegate as? ScreenPins { menu.addItem(owner.groupMenu(for: panel)) }
         menu.addItem(ActionMenuItem(L("关闭贴图"), symbol: "xmark") { panel.close() })
         return menu
     }

@@ -86,7 +86,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         L("点击添加锚点 · Shift 吸附 15° · 点首点或按 Enter 闭合 · Delete 撤回 · Esc 退出")
     }
     private(set) var annotations: CaptureAnnotations {
-        didSet { drawingCache = nil }
+        didSet {
+            drawingCache = nil
+            pendingBoxes = nil
+        }
     }
     private var drawingCache: CaptureDrawingCache?
     private var strokePreview = CaptureStrokePreview()
@@ -109,6 +112,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if let loadedToolbar { return loadedToolbar }
         let bar = CaptureToolbar(document: isDocument)
         bar.perform = { [weak self] action in self?.perform(action) }
+        bar.showDocument = { [weak self] table in self?.openDocument(table: table) }
+        bar.batchRedact = { [weak self] in self?.batchRedact() }
+        bar.scanText = { [weak self] scope in self?.scanRedaction(scope: scope) }
         bar.changeStyle = { [weak self] style in self?.changeAnnotationStyle(style) }
         bar.changeLineStyle = { [weak self] style in self?.changeLineStyle(style) }
         bar.changeLineMode = { [weak self] mode in self?.changeLineMode(mode) }
@@ -142,7 +148,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private enum Redaction {
         case scanning(UUID), ready([CGRect]), failed
     }
-    private var redaction: Redaction?
+    private var redaction: Redaction? {
+        didSet { pendingBoxes = nil }
+    }
+    private var pendingBoxes: [CGRect]?
+    private var shouldCoverAfterScan = false
+    private var redactionScope = CaptureRedaction.Scope.sensitive
     private var redactionScan: DispatchWorkItem?
     private var redactionCancelled: Locked<Bool>?
 
@@ -187,6 +198,17 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onCopy: (() -> Void)?
     var onCopyText: (() -> Void)?
     var onReadCodes: (() -> Void)?
+    var onShowDocument: ((Bool) -> Void)?
+    private var codeHints: CaptureCodeHints?
+    var codeObstacles: [CGRect] {
+        let labels: [NSView] = [dimensions, noticeView, keyHintsView]
+        return (loadedToolbar?.visibleCardFrames ?? []) + labels.filter { !$0.isHidden }.map(\.frame)
+    }
+    func stopCodeHints() {
+        codeHints?.cancel()
+        codeHints = nil
+    }
+
     var imagePasteboard: NSPasteboard = .general
     var onCopyColor: (() -> Void)?
     var canSampleDisplay: (() -> Bool)?
@@ -744,6 +766,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         updateKeyHints(activelyDragging: activelyDragging)
         updateLoupe()
         refreshOverlay(dirtyAnnotation: dirtyAnnotation)
+        if !isDocument, mode == .image, let selection, drag == nil, tool == nil,
+           marks.isEmpty, !isErasing, polygon == nil, cornerRadius == 0, effectiveCapturedCursor == nil,
+           anchorPoints == nil, redaction == nil, !isEditingSize, !isEditingText, !toolbarHidden,
+           window?.isVisible == true {
+            if codeHints == nil { codeHints = CaptureCodeHints() }
+            codeHints?.update(canvas: self, rect: selection)
+        } else if codeHints != nil { stopCodeHints() }
     }
 
     private var displayedHoverRect: CGRect? {
@@ -823,6 +852,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             .init(keys: ["1–9"], label: L("标注工具")),
             .init(keys: ["F"], label: L("尺寸 / 锁比例")),
             .init(keys: ["⇧C"], label: L("识别选区文字")),
+            .init(keys: ["O", "T"], label: L("文字 / 表格面板")),
+            .init(keys: ["⇧B"], label: L("批量遮挡")),
             .init(keys: ["Q"], label: L("复制二维码 / 条码内容")),
             .init(keys: ["⌘V"], label: L("粘贴图片")),
             .init(keys: ["Enter"], label: L("复制图片")),
@@ -2362,6 +2393,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
+            stopCodeHints()
             stopDirectionRepeat()
             stopHoverAnimation()
             endKeyboardPointer()
@@ -2584,18 +2616,28 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private var redactionCandidates: [CGRect] {
+        if let pendingBoxes { return pendingBoxes }
         guard case .ready(let boxes) = redaction else { return [] }
-        let covers = marks.filter { $0.kind == .cover }.map(\.bounds)
-        return boxes.filter { box in !covers.contains { $0.contains(box) } }
+        let covers = marks.filter { $0.kind == .cover && $0.polygon == nil }.map(\.bounds)
+        let remaining = boxes.filter { box in !covers.contains { $0.contains(box) } }
+        pendingBoxes = remaining
+        return remaining
+    }
+
+    /// 批量遮挡完成前，不能把未遮挡的画面写入剪贴板、历史或自动保存目录。
+    func permitsOutput() -> Bool {
+        guard shouldCoverAfterScan else { return true }
+        showNotice(L("正在批量遮挡，请完成后检查选区"))
+        return false
     }
 
     private var redactionStatus: String? {
         switch redaction {
         case nil: return nil
-        case .scanning: return L("正在查找手机号和邮箱…")
+        case .scanning: return shouldCoverAfterScan ? L("正在批量遮挡，请完成后检查选区") : L("正在查找需要遮挡的文字…")
         case .failed: return L("识别失败 · 可手动遮挡")
         case .ready(let boxes):
-            if boxes.isEmpty { return L("未发现可能的手机号或邮箱") }
+            if boxes.isEmpty { return L("未发现匹配文字，请检查选区") }
             let remaining = redactionCandidates.count
             return remaining == 0 ? L("已处理所有提示") : L("点橙框遮挡 · %ld 处待确认", remaining)
         }
@@ -2611,6 +2653,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         redactionScan?.cancel()
         redactionScan = nil
         redaction = nil
+        redactionScope = .sensitive
+        shouldCoverAfterScan = false
+    }
+
+    private func openDocument(table: Bool) {
+        guard mode == .image, !isDocument, selection != nil, drag == nil,
+              finishText(commit: true), anchorPoints == nil, !isEditingSize else { return }
+        finishPolyline()
+        onShowDocument?(table)
     }
 
     private func toggleRedaction() {
@@ -2618,14 +2669,45 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             stopRedaction()
             return
         }
-        guard !isDocument, mode == .image, drag == nil, let selection else { return }
+        scanRedaction(scope: .sensitive)
+    }
+
+    private func batchRedact() {
+        guard !isDocument, mode == .image, drag == nil, selection != nil else { return }
+        switch redaction {
+        case nil, .failed: scanRedaction(scope: redactionScope, cover: true)
+        case .scanning: shouldCoverAfterScan = true; refresh()
+        case .ready:
+            let areas = redactionCandidates
+            guard !areas.isEmpty else { return }
+            let color = coverColor
+            annotations.change { list in
+                list.append(contentsOf: areas.map {
+                    CaptureMark(kind: .cover, start: $0.origin, end: CGPoint(x: $0.maxX, y: $0.maxY), fillColor: color)
+                })
+            }
+            pendingBoxes = []
+            refresh()
+        }
+    }
+
+    private func scanRedaction(scope: CaptureRedaction.Scope, cover: Bool = false) {
+        guard !isDocument, mode == .image, drag == nil, let selection, !isEditingSize,
+              anchorPoints == nil, finishText(commit: true) else { return }
+        stopRedaction()
+        finishPolyline()
+        redactionScope = scope
+        shouldCoverAfterScan = cover
+        isErasing = false
         tool = nil
         selectedMark = nil
         selectedAnchor = nil
         let pixels = photo.pixelRect(selection)
-        let regionImage = polygon == nil ? photo.image.cropping(to: pixels) : photo.render(selection, marks: [], polygon: polygon)
+        let regionImage = photo.render(selection, marks: marks, polygon: polygon, cornerRadius: cornerRadius, cursor: effectiveCapturedCursor)
         guard !pixels.isEmpty, let image = regionImage else {
+            shouldCoverAfterScan = false
             redaction = .failed
+            refresh()
             return
         }
         // 裁切会外扩到整数像素，按实际裁切范围换算识别框。
@@ -2638,7 +2720,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         redactionCancelled = cancelled
         let scan = DispatchWorkItem { [weak self] in
             guard !cancelled.get() else { return }
-            let boxes = try? CaptureRedaction.recognize(in: image, isCancelled: { cancelled.get() }).map { $0.applying(transform) }
+            let boxes = try? CaptureRedaction.recognize(in: image, scope: scope, isCancelled: { cancelled.get() }).map { $0.applying(transform) }
             guard !cancelled.get() else { return }
             DispatchQueue.main.async { [weak self] in
                 self?.finishRedaction(boxes, token: token)
@@ -2646,12 +2728,19 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         }
         redactionScan = scan
         CaptureRedaction.queue.async(execute: scan)
+        refresh()
     }
 
     private func finishRedaction(_ boxes: [CGRect]?, token: UUID) {
         guard case .scanning(let activeToken) = redaction, activeToken == token else { return }
         redactionScan = nil
         redaction = boxes.map(Redaction.ready) ?? .failed
+        let cover = shouldCoverAfterScan
+        shouldCoverAfterScan = false
+        if cover {
+            dismissNotice()
+            if boxes?.isEmpty == false { batchRedact() }
+        }
         refresh()
     }
 
@@ -2831,6 +2920,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             toolbarHidden.toggle()
             showNotice(toolbarHidden ? L("已隐藏工具栏 · 按 H 恢复") : L("已显示工具栏"))
             refresh()
+        case (KeyCode.o, []), (KeyCode.t, []):
+            guard !isDocument, mode == .image, selection != nil else { return false }
+            if !event.isARepeat { openDocument(table: event.keyCode == KeyCode.t) }
+        case (KeyCode.b, .shift) where !isDocument && mode == .image && selection != nil && drag == nil:
+            if !event.isARepeat { batchRedact() }
         case (KeyCode.q, []) where !isDocument && mode == .image && selection != nil && drag == nil:
             if !event.isARepeat { onReadCodes?() }
         case (KeyCode.v, .command) where mode == .image && selection != nil && drag == nil,

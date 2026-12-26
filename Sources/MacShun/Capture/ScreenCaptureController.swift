@@ -392,6 +392,11 @@ final class ScreenCaptureController: NSObject {
             if let canvas { self?.copy(canvas) }
         }
         canvas.imagePasteboard = pasteboard
+        canvas.onShowDocument = { [weak self, weak canvas] table in
+            guard let self, let canvas, self.session != nil, let image = self.output(canvas) else { return }
+            self.cancel()
+            CaptureTextPanel.show(image, table: table, board: self.pasteboard)
+        }
         canvas.onReadCodes = { [weak self, weak canvas] in
             if let canvas { self?.readCodes(canvas) }
         }
@@ -423,7 +428,7 @@ final class ScreenCaptureController: NSObject {
         }
         let display = screen.displayID
         canvas.onScrollCapture = { [weak self, weak canvas] in
-            guard let self, let canvas, let selection = canvas.selection, let window = canvas.window,
+            guard let self, let canvas, canvas.permitsOutput(), let selection = canvas.selection, let window = canvas.window,
                   canvas.marks.isEmpty, canvas.polygon == nil else { return }
             let region = ScrollCaptureRegion(display: display, screen: window.frame, photo: canvas.photo, selection: selection)
             let remembered = regionMemory(canvas)
@@ -735,6 +740,7 @@ final class ScreenCaptureController: NSObject {
         keyboardPointerCanvas = nil
         for panel in panels {
             panel.canvas.stopDirectionRepeat()
+            panel.canvas.stopCodeHints()
             panel.canvas.stopHoverAnimation()
             panel.orderOut(nil)
         }
@@ -782,7 +788,7 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func output(_ canvas: CaptureCanvas) -> CGImage? {
-        guard let selection = canvas.selection else { return nil }
+        guard canvas.permitsOutput(), let selection = canvas.selection else { return nil }
         let cursor = canvas.effectiveCapturedCursor
         let image = canvas.photo.render(selection, marks: canvas.marks, polygon: canvas.polygon,
                                         cornerRadius: canvas.cornerRadius, cursor: cursor)
