@@ -60,7 +60,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     @Published var query = "" {
-        didSet { if query != oldValue && !suppressRefresh { resetResults() } }
+        didSet { if query != oldValue && !suppressRefresh { resetResults(typing: true) } }
     }
     @Published var filter: ClipboardFilter = .all {
         didSet {
@@ -106,8 +106,11 @@ final class ClipboardPanelModel: ObservableObject {
     private(set) var resultVersion: UInt64 = 0
     private var searchTask: Task<Void, Never>?
     private var sourceRevision: UInt64?
-    private var pendingPaste: (revision: UInt64, changeCount: Int, frontPID: pid_t?)?
+    private var pendingPaste: (revision: UInt64, changeCount: Int, frontPID: pid_t?, candidates: [UUID])?
     private var pendingSelectionDelta = 0
+    private var anchorAfterTyping = false
+    private(set) var scrollAnchor: UUID?
+    var scrollingCandidates: () -> [UUID] = { [] }
     func cancelPendingPaste() { pendingPaste = nil }
     @Published private(set) var searchPending = false
     @Published private(set) var isPreviewOpen = false
@@ -287,6 +290,7 @@ final class ClipboardPanelModel: ObservableObject {
         cancelTextCopy()
         cancelPendingPaste()
         pendingSelectionDelta = 0
+        anchorAfterTyping = false
         cancelPendingClick()
         canRememberMovedPosition = false
         editingTextItemID = nil
@@ -334,7 +338,8 @@ final class ClipboardPanelModel: ObservableObject {
         lastViewedTabKey = currentTabKey
     }
 
-    private func resetResults() {
+    private func resetResults(typing: Bool = false) {
+        anchorAfterTyping = typing && !query.isEmpty
         cancelClear()
         cancelPendingClick()
         cancelPendingPaste()
@@ -425,7 +430,20 @@ final class ClipboardPanelModel: ObservableObject {
             let remaining = batchIDs.filter(available.contains)
             if batchIDs != remaining { batchIDs = remaining }
         }
-        if keepingSelection, let previous,
+        // 滚动中换词时先在原视口找仍命中的记录，选中它再一起发布，避免回车粘贴屏外首项。
+        // 已按回车则按提交时的视口选择，不让异步完成时机或后续滚动改变目标。
+        scrollAnchor = nil
+        if anchorAfterTyping && pendingSelectionDelta == 0 && !isPreviewOpen {
+            for id in pendingPaste?.candidates ?? scrollingCandidates() {
+                if let index = results.firstIndex(where: { $0.id == id }) {
+                    scrollAnchor = id
+                    selection = index
+                    break
+                }
+            }
+        }
+        anchorAfterTyping = false
+        if scrollAnchor == nil, keepingSelection, let previous,
            let index = results.firstIndex(where: { $0.id == previous.id || $0.tiffFingerprint == previous.fingerprint }) {
             selection = index
         }
@@ -647,7 +665,9 @@ final class ClipboardPanelModel: ObservableObject {
 
     func pasteSelected() {
         if searchPending {
-            pendingPaste = (store.revision, pasteboard.changeCount, NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            guard pendingPaste == nil else { return }
+            pendingPaste = (store.revision, pasteboard.changeCount, NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                            anchorAfterTyping ? scrollingCandidates() : [])
             return
         }
         if batchIDs.isEmpty {
@@ -1052,7 +1072,6 @@ struct ClipboardPanelView: View {
                 emptyState
             } else {
                 ClipboardHistoryList(model: model, isDisabled: model.isEditingNote || model.isEditingGroup)
-                    .allowsHitTesting(!model.searchPending)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider().opacity(0.6)
@@ -1559,6 +1578,7 @@ struct ClipboardRow: View {
     var clickAction: ClipboardClickAction = .selectOnly
     var showsRowButtons: Bool = true
     var highlightTerms: [String] = []
+    var previewSpans: [Range<String.Index>]? = nil
     var keepPlaceOnPaste: Bool = false
     var pastePlainByDefault: Bool = false
     var inGroupView: Bool = false
@@ -1696,7 +1716,7 @@ struct ClipboardRow: View {
         } else {
             switch item.kind {
             case .text:
-                highlightedText(previewText, fontSize: 13)
+                highlightedText(previewText, fontSize: 13, spans: previewSpans)
                     .lineLimit(2)
                     .truncationMode(.tail)
             case .image:
@@ -1761,7 +1781,14 @@ struct ClipboardRow: View {
         }
     }
 
-    private func highlightedText(_ value: String, fontSize: CGFloat, baseWeight: Font.Weight = .regular) -> Text {
+    private func highlightedText(_ value: String, fontSize: CGFloat, baseWeight: Font.Weight = .regular,
+                                 spans: [Range<String.Index>]? = nil) -> Text {
+        if let spans {
+            guard !spans.isEmpty else { return Text(value).font(.system(size: fontSize, weight: baseWeight)) }
+            let color = TextHighlight.highlightColor(for: colorScheme, selected: isSelected)
+            return Text(TextHighlight.attributed(value, spans: spans, fontSize: fontSize, highlightColor: color))
+                .font(.system(size: fontSize, weight: baseWeight))
+        }
         guard !highlightTerms.isEmpty else {
             return Text(value).font(.system(size: fontSize, weight: baseWeight))
         }

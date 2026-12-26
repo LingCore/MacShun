@@ -117,8 +117,18 @@ enum TextHighlight {
         weight: Font.Weight = .semibold,
         includePinyin: Bool = false
     ) -> AttributedString {
+        attributed(value, spans: ranges(in: value, terms: terms, includePinyin: includePinyin),
+                   fontSize: fontSize, highlightColor: highlightColor, weight: weight)
+    }
+
+    static func attributed(
+        _ value: String,
+        spans: [Range<String.Index>],
+        fontSize: CGFloat,
+        highlightColor: Color,
+        weight: Font.Weight = .semibold
+    ) -> AttributedString {
         var result = AttributedString(value)
-        let spans = ranges(in: value, terms: terms, includePinyin: includePinyin)
         guard !spans.isEmpty else { return result }
         for span in spans {
             guard let lower = AttributedString.Index(span.lowerBound, within: result),
@@ -138,7 +148,14 @@ enum TextHighlight {
         leadIn: Int = 24,
         includePinyin: Bool = false
     ) -> String {
-        guard !raw.isEmpty else { return "" }
+        snippet(raw, terms: terms, maxLength: maxLength, leadIn: leadIn, includePinyin: includePinyin).text
+    }
+
+    /// 未截断时复用定位摘要得到的高亮范围。裁切或插入省略号后索引不再有效，需要按新文本计算。
+    static func snippet(
+        _ raw: String, terms: [String], maxLength: Int, leadIn: Int, includePinyin: Bool
+    ) -> (text: String, spans: [Range<String.Index>]?) {
+        guard !raw.isEmpty else { return ("", []) }
         // 超长文本先在原文定位首个词面命中并截取局部窗口，避免对数百 KB 正文整体做字符拆解。
         let working: String
         var alreadyTrimmedHead = false
@@ -167,20 +184,17 @@ enum TextHighlight {
             working = raw
         }
         let singleLine = working.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard !singleLine.isEmpty else { return "" }
+        guard !singleLine.isEmpty else { return ("", []) }
         let spans = ranges(in: singleLine, terms: terms, includePinyin: includePinyin)
-        guard let first = spans.first else {
+        guard let first = spans.first,
+              singleLine.distance(from: singleLine.startIndex, to: first.lowerBound) > leadIn + 12 else {
+            if !alreadyTrimmedHead && singleLine.count <= maxLength { return (singleLine, spans) }
             let prefix = String(singleLine.prefix(maxLength))
-            return alreadyTrimmedHead ? "…" + prefix : prefix
-        }
-        let offset = singleLine.distance(from: singleLine.startIndex, to: first.lowerBound)
-        guard offset > leadIn + 12 else {
-            let prefix = String(singleLine.prefix(maxLength))
-            return alreadyTrimmedHead ? "…" + prefix : prefix
+            return (alreadyTrimmedHead ? "…" + prefix : prefix, nil)
         }
         let start = singleLine.index(first.lowerBound, offsetBy: -leadIn, limitedBy: singleLine.startIndex) ?? singleLine.startIndex
         let slice = singleLine[start...]
-        return "…" + String(slice.prefix(maxLength))
+        return ("…" + String(slice.prefix(maxLength)), nil)
     }
 
     // MARK: - 核心定位算法（MarkPlace）

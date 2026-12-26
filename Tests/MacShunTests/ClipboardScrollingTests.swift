@@ -316,6 +316,109 @@ struct ClipboardScrollingTests {
         #expect(model.rowState.visibleIDs.contains(target.id))
     }
 
+    @Test(arguments: [false, true])
+    func reversingDuringSearchKeepsVisibleAnchorAndValidQuickPaste(_ above: Bool) async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let board = NSPasteboard.withUniqueName()
+        let store = ClipboardStore(directory: directory)
+        defer {
+            board.releaseGlobally()
+            store.saveNow()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        for i in 0..<180 {
+            let marker = i.isMultiple(of: 2) ? "甲" : "乙"
+            store.add(.init(kind: .text, text: "项目计划 \(marker) \(i)", fingerprint: "\(i)"), maxItems: 200,
+                      now: Date(timeIntervalSince1970: Double(i)))
+        }
+        let model = ClipboardPanelModel(store: store, pasteboard: board)
+        model.prepareForShow(opensAbove: above)
+        let panel = ClipboardPanel()
+        panel.allowKey = false
+        let host = NSHostingView(rootView: ClipboardPanelView(model: model))
+        host.safeAreaRegions = []
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.setFrame(CGRect(x: -9000, y: 0, width: 380, height: 460), display: false)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+
+        func settle() async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while model.searchPending && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            try #require(!model.searchPending)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(35))
+            host.layoutSubtreeIfNeeded()
+        }
+        try await settle()
+        let scroll = try #require(findScrollView(in: host) as? ClipboardHistoryScrollView)
+        let clip = scroll.contentView
+        let document = try #require(scroll.documentView)
+        let maxY = document.frame.height - clip.bounds.height
+        func jump(_ distance: CGFloat) {
+            clip.scroll(to: CGPoint(x: 0, y: above ? maxY - distance : distance))
+            scroll.reflectScrolledClipView(clip)
+            host.layoutSubtreeIfNeeded()
+        }
+        for step in 1...36 {
+            jump(CGFloat(step <= 24 ? step : 48 - step) * 220)
+            #expect(!model.rowState.visibleIDs.isEmpty)
+        }
+        let visible = model.rowState.visibleIDs
+        try #require(!visible.contains(model.results[0].id))
+        #expect(document.subviews.count < 70)
+        let center = try #require(model.scrollingCandidates().first)
+        let text = try #require(model.results.first(where: { $0.id == center })?.text)
+        var pasted: UUID?
+        model.onPaste = { pasted = $0.id }
+        model.query = text.contains("甲") ? "乙" : "甲"
+        try #require(model.searchPending)
+        model.pasteSelected()
+        host.layoutSubtreeIfNeeded()
+        if model.searchPending {
+            #expect(scroll.awaitingResults)
+            #expect(scroll.hitTest(NSPoint(x: scroll.frame.midX, y: scroll.frame.midY)) === scroll)
+        }
+        try await settle()
+        #expect(!model.rowState.visibleIDs.isDisjoint(with: visible))
+        #expect(!scroll.awaitingResults)
+        let current = try #require(model.selectedItem)
+        #expect(visible.contains(current.id) && current.id != center && model.rowState.visibleIDs.contains(current.id))
+        #expect(pasted == current.id)
+        pasted = nil
+        model.pasteSelected()
+        #expect(pasted == current.id)
+        model.showsQuickPasteNumbers = true
+        try await settle()
+        let first = try #require(model.results.first { model.rowState.visibleIDs.contains($0.id) })
+        pasted = nil
+        model.pasteVisibleRow(1)
+        #expect(pasted == first.id)
+        model.showsQuickPasteNumbers = false
+        try await Task.sleep(for: .milliseconds(230))
+        model.query = "jh"
+        try await settle()
+        #expect(model.rowState.visibleIDs.contains(model.results[0].id))
+        store.setMasked(true, for: [first.id])
+        try await Task.sleep(for: .milliseconds(25))
+        try await settle()
+        #expect(!model.results.contains { $0.id == first.id })
+        #expect(!model.rowState.visibleIDs.contains(first.id))
+    }
+
+    @Test func snippetReusesOnlyRangesThatReferToTheDisplayedText() {
+        for term in ["计划", "jh"] {
+            let short = TextHighlight.snippet("项目计划 📎", terms: [term], maxLength: 260, leadIn: 24, includePinyin: true)
+            #expect(short.spans == TextHighlight.ranges(in: short.text, terms: [term], includePinyin: true))
+            let long = String(repeating: "摘要", count: 90) + "计划"
+            let trimmed = TextHighlight.snippet(long, terms: [term], maxLength: 60, leadIn: 24, includePinyin: true)
+            #expect(trimmed.spans == nil)
+            #expect(trimmed.text.hasPrefix("…") && trimmed.text.hasSuffix("计划"))
+        }
+    }
+
     private func findScrollView(in view: NSView) -> NSScrollView? {
         (view as? NSScrollView) ?? view.subviews.lazy.compactMap { findScrollView(in: $0) }.first
     }

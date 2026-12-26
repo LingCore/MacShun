@@ -26,7 +26,8 @@ import SwiftUI
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
 
-    for count in [200, 1000] {
+    let scrollOnly = CommandLine.arguments.contains("--scroll-only")
+    for count in scrollOnly ? [1000] : [200, 1000] {
       let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       defer { try? FileManager.default.removeItem(at: dir) }
@@ -47,6 +48,10 @@ import SwiftUI
       try encoder.encode(rows).write(to: dir.appendingPathComponent("history.json"))
       let store = ClipboardStore(directory: dir)
       precondition(store.items.count == count)
+      if scrollOnly {
+        try panelTest(store, board)
+        return
+      }
       for q in ["", "合同", "htbh", "zzz"] {
         measure("clip \(count) \(q)") { store.search(q).count }
       }
@@ -215,8 +220,39 @@ import SwiftUI
     }
     settle()
     guard let screen = NSScreen.main else { return }
-    let sampler = DisplaySamples()
-    sampler.advance = { step in
+    if CommandLine.arguments.contains("--scroll-only") {
+      for amplitude in [6, 16] {
+        index = 0
+        measure("reverse x240 span \(amplitude)", 192) {
+          index += 1
+          let phase = index % (2 * amplitude)
+          let y = min(phase, 2 * amplitude - phase) * 240
+          clip.scroll(to: CGPoint(x: 0, y: y))
+          scroll.reflectScrolledClipView(clip)
+          host.layoutSubtreeIfNeeded()
+          return Int(clip.bounds.origin.y)
+        }
+        settle()
+      }
+    }
+    func sample(_ name: String, advance: @escaping (Int) -> Void) {
+      let sampler = DisplaySamples()
+      sampler.advance = advance
+      let link = screen.displayLink(target: sampler, selector: #selector(DisplaySamples.tick(_:)))
+      link.add(to: .main, forMode: .common)
+      let deadline = Date(timeIntervalSinceNow: 12)
+      while sampler.gaps.count < 120 && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+      }
+      link.invalidate()
+      let gaps = sampler.gaps.sorted()
+      precondition(gaps.count >= 120)
+      print(
+        name, "n", gaps.count, "median", gaps[gaps.count / 2], "p95",
+        gaps[Int(ceil(Double(gaps.count) * 0.95)) - 1], "max", gaps.last!, "over 33 ms",
+        gaps.filter { $0 > 33 }.count)
+    }
+    sample("display callback ms") { step in
       if step % 10 == 0 {
         model.query = step.isMultiple(of: 20) ? "计划" : "jh"
       } else {
@@ -225,19 +261,26 @@ import SwiftUI
       }
       host.layoutSubtreeIfNeeded()
     }
-    let link = screen.displayLink(target: sampler, selector: #selector(DisplaySamples.tick(_:)))
-    link.add(to: .main, forMode: .common)
-    let deadline = Date(timeIntervalSinceNow: 12)
-    while sampler.gaps.count < 120 && Date() < deadline {
-      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+    if CommandLine.arguments.contains("--scroll-only") {
+      settle()
+      sample("rapid reversals ms") { step in
+        let phase = step % 16
+        clip.scroll(to: CGPoint(x: 0, y: min(phase, 16 - phase) * 240))
+        scroll.reflectScrolledClipView(clip)
+        host.layoutSubtreeIfNeeded()
+      }
+      settle()
+      let terms = ["项", "项目", "项目计", "项目计划", "xm", "xmj", "xmjh", "x", "合同", "ht"]
+      sample("typing + reversals ms") { step in
+        if step % 6 == 0 { model.query = terms[(step / 6) % terms.count] }
+        let phase = step % 14
+        clip.scroll(to: CGPoint(x: 0, y: min(phase, 14 - phase) * 220))
+        scroll.reflectScrolledClipView(clip)
+        host.layoutSubtreeIfNeeded()
+      }
+      settle()
+      precondition(!model.rowState.visibleIDs.isEmpty)
     }
-    link.invalidate()
-    let gaps = sampler.gaps.sorted()
-    precondition(gaps.count >= 120)
-    print(
-      "display callback ms", "n", gaps.count, "median", gaps[gaps.count / 2], "p95",
-      gaps[Int(ceil(Double(gaps.count) * 0.95)) - 1], "max", gaps.last!, "over 33 ms",
-      gaps.filter { $0 > 33 }.count)
   }
 }
 

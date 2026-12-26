@@ -27,6 +27,7 @@ struct ClipboardHistoryList: NSViewRepresentable {
     func updateNSView(_ scrollView: ClipboardHistoryScrollView, context: Context) {
         let env = CellEnvironment(from: context.environment, isEnabled: !isDisabled)
         scrollView.isInteractionDisabled = isDisabled
+        scrollView.awaitingResults = model.searchPending
         context.coordinator.update(model: model, environment: env, isDisabled: isDisabled)
     }
 
@@ -61,6 +62,7 @@ private struct RowDescriptor {
     let groupTitle: String?
     var previewText: String
     var matchedImageLine: String?
+    var previewSpans: [Range<String.Index>]?
     var needsSnippet = false
 }
 
@@ -93,6 +95,7 @@ private struct CellPayload: Equatable {
     let clickAction: ClipboardClickAction
     let showsRowButtons: Bool
     let highlightTerms: [String]
+    let previewSpans: [Range<String.Index>]?
     let keepPlaceOnPaste: Bool
     let pastePlainByDefault: Bool
     let inGroupView: Bool
@@ -124,6 +127,7 @@ private struct ClipboardCellContainer: View {
                     clickAction: payload.clickAction,
                     showsRowButtons: payload.showsRowButtons,
                     highlightTerms: payload.highlightTerms,
+                    previewSpans: payload.previewSpans,
                     keepPlaceOnPaste: payload.keepPlaceOnPaste,
                     pastePlainByDefault: payload.pastePlainByDefault,
                     inGroupView: payload.inGroupView
@@ -168,6 +172,7 @@ final class ClipboardHistoryScrollView: NSScrollView {
     var onLayout: (() -> Void)?
     var onScrollWheel: (() -> Void)?
     var isInteractionDisabled = false
+    var awaitingResults = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -207,7 +212,9 @@ final class ClipboardHistoryScrollView: NSScrollView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        isInteractionDisabled ? nil : super.hitTest(point)
+        guard !isInteractionDisabled, let hit = super.hitTest(point) else { return nil }
+        // 搜索未完成时仍接收滚轮和触控板事件，但旧行不可点击。
+        return awaitingResults ? self : hit
     }
 }
 
@@ -375,6 +382,14 @@ extension ClipboardHistoryList {
         private var estimatedHeights: [RowHeightKey: CGFloat] = [:]
 
         private var activeCells: [Int: CellSlot] = [:]
+        // 刚离开预取区的行保留宿主与布局。只按条目身份取回，超出上限才改给别的行。
+        private static let maxRecent = 48
+        private var recentLimit = 4
+        private var previousLeadingRow: Int?
+        private var rowTravel = 0
+        private var recent: [CellSlot] = []
+        private var storeRevision: UInt64?
+        private var lastScrollTime: TimeInterval = -.infinity
         private var reusePool: [NSHostingView<ClipboardCellContainer>] = []
         private var visibleIDs: Set<UUID> = []
         private var quickPasteMap: [UUID: Int] = [:]
@@ -406,6 +421,7 @@ extension ClipboardHistoryList {
         func attach(scrollView: ClipboardHistoryScrollView, documentView: ClipboardHistoryDocumentView) {
             self.scrollView = scrollView
             self.documentView = documentView
+            model.scrollingCandidates = { [weak self] in self?.scrollingCandidates() ?? [] }
 
             scrollView.onLayout = { [weak self] in
                 self?.handleViewportLayout()
@@ -445,6 +461,7 @@ extension ClipboardHistoryList {
             scrollView?.onScrollWheel = nil
             documentView?.onHoverPoint = nil
 
+            clearRecent()
             for slot in activeCells.values {
                 slot.view.rootView = ClipboardCellContainer(model: model, payload: nil)
                 slot.view.removeFromSuperview()
@@ -502,9 +519,11 @@ extension ClipboardHistoryList {
             self.sourceApp = model.sourceApp
             if !model.searchPending { self.query = model.query }
             self.showToken = model.showToken
-            self.selection = model.selection
-            self.selectedItemID = model.selectedItem?.id
-            self.selectedItemPinned = model.selectedItem?.pinned
+            if !model.searchPending {
+                self.selection = model.selection
+                self.selectedItemID = model.selectedItem?.id
+                self.selectedItemPinned = model.selectedItem?.pinned
+            }
             self.batchIDs = model.batchIDs
             self.showsQuickPasteNumbers = model.showsQuickPasteNumbers
             self.clickAction = model.clickAction
@@ -516,13 +535,13 @@ extension ClipboardHistoryList {
             self.pastePlainByDefault = model.pastePlainByDefault
             self.hoveredID = model.hoveredID
 
-            let contextReset = (previousShowToken != showToken)
+            let scopeReset = (previousShowToken != showToken)
                 || (previousOpensAbove != opensAbove)
                 || (previousFilter != filter)
                 || (previousGroupID != activeGroupID)
                 || (previousSourceApp != sourceApp)
-                || (previousQuery != query)
                 || (previousPinnedFirst != pinnedFirst)
+            let contextReset = scopeReset || previousQuery != query
             let resultsChanged = previousVersion != resultVersion
                 || previousFilter != filter
                 || previousGroupID != activeGroupID
@@ -547,6 +566,18 @@ extension ClipboardHistoryList {
                 estimatedHeights.removeAll(keepingCapacity: true)
             }
 
+            if scopeReset || storeRevision != model.store.revision {
+                clearRecent()
+                storeRevision = model.store.revision
+            }
+            var anchor: ScrollAnchor?
+            if contextReset, !scopeReset, let id = model.scrollAnchor, id == selectedItemID,
+               let clip = scrollView?.contentView, let oldIndex = descriptors.firstIndex(where: { $0.item.id == id }) {
+                let oldDisplay = displayIndex(forLogical: oldIndex)
+                if yOrigins.indices.contains(oldDisplay) {
+                    anchor = ScrollAnchor(index: selection, offset: yOrigins[oldDisplay] - clip.bounds.minY)
+                }
+            }
             if resultsChanged {
                 rebuildDescriptors(from: model.results)
             }
@@ -557,7 +588,10 @@ extension ClipboardHistoryList {
                 quickPasteMap.removeAll(keepingCapacity: true)
             }
 
-            if contextReset {
+            if anchor != nil {
+                needsEdgeSnap = false
+                pendingSelectionScroll = false
+            } else if contextReset {
                 userHasScrolled = false
                 needsEdgeSnap = selection == 0
                 pendingSelectionScroll = selection > 0
@@ -579,7 +613,7 @@ extension ClipboardHistoryList {
             let heightChanged = abs(viewport.height - lastLayoutHeight) > 0.5
 
             if resultsChanged || contextReset || widthChanged || heightChanged || envChanged || heights.count != descriptors.count {
-                recomputeGeometry(viewportSize: viewport, preserveBottom: wasAtBottom && !contextReset)
+                recomputeGeometry(viewportSize: viewport, preserveBottom: wasAtBottom && !contextReset, anchor: anchor)
             }
 
             if needsEdgeSnap && selection == 0 {
@@ -589,7 +623,7 @@ extension ClipboardHistoryList {
                 pendingSelectionScroll = false
                 scrollSelectionIntoViewAndMeasure()
             } else if resultsChanged || contextReset || envChanged || decorationChanged || widthChanged || heightChanged {
-                syncVisibleCells(forceRefreshPayloads: true)
+                syncVisibleCells(forceRefreshPayloads: true, anchor: anchor)
             }
         }
 
@@ -618,7 +652,26 @@ extension ClipboardHistoryList {
             }
         }
 
+        /// 连续滚动中换词时，尽量让仍命中的行留在指针附近。停稳后输入或切换分组仍回到首项。
+        private struct ScrollAnchor {
+            let index: Int
+            let offset: CGFloat
+        }
+
+        private func scrollingCandidates() -> [UUID] {
+            guard userHasScrolled, CACurrentMediaTime() - lastScrollTime < 0.18,
+                  let rect = scrollView?.contentView.bounds, !descriptors.isEmpty,
+                  abs(rect.minY - nearestEdgeOriginY(viewportHeight: rect.height)) > 1,
+                  descriptors.count == heights.count, descriptors.count == yOrigins.count else { return [] }
+            let range = displayIndexRange(intersectingMinY: rect.minY, maxY: rect.maxY)
+            func distance(_ d: Int) -> CGFloat { abs(yOrigins[d] + heights[d] / 2 - rect.midY) }
+            return range.sorted { distance($0) < distance($1) }
+                .map { descriptor(atDisplay: $0).item.id }
+                .filter(visibleIDs.contains)
+        }
+
         private func handleScrollWheel() {
+            lastScrollTime = CACurrentMediaTime()
             hoverHoldSettleWork?.cancel()
             hoverHoldSettleWork = nil
             userHasScrolled = true
@@ -633,6 +686,7 @@ extension ClipboardHistoryList {
             let y = scrollView.contentView.bounds.origin.y
             let edgeY = nearestEdgeOriginY(viewportHeight: scrollView.contentView.bounds.height)
             if abs(y - edgeY) > 1 {
+                lastScrollTime = CACurrentMediaTime()
                 userHasScrolled = true
                 needsEdgeSnap = false
             }
@@ -643,7 +697,7 @@ extension ClipboardHistoryList {
             if point == nil, RunLoop.current.currentMode == .eventTracking { return }
             hoverHoldSettleWork?.cancel()
             hoverHoldSettleWork = nil
-            guard !isDisabled, let scrollView, scrollView.window?.isVisible == true else {
+            guard !isDisabled, !model.searchPending, let scrollView, scrollView.window?.isVisible == true else {
                 if model.hoveredID != nil { model.hoveredID = nil }
                 return
             }
@@ -715,11 +769,7 @@ extension ClipboardHistoryList {
             }
             var newDescriptors: [RowDescriptor] = []
             newDescriptors.reserveCapacity(results.count)
-            var activeIDs = Set<UUID>()
-            activeIDs.reserveCapacity(results.count)
-
             for (index, item) in results.enumerated() {
-                activeIDs.insert(item.id)
                 let title: String?
                 if leadingPinnedCount > 0 {
                     if index == 0 {
@@ -774,8 +824,9 @@ extension ClipboardHistoryList {
                 ))
             }
 
-            if previewCache.count > activeIDs.count * 2 + 64 {
-                previewCache = previewCache.filter { activeIDs.contains($0.key) }
+            if previewCache.count > results.count * 2 + 64 {
+                let ids = Set(results.map(\.id))
+                previewCache = previewCache.filter { ids.contains($0.key) }
             }
             let cacheLimit = max(400, model.store.items.count * 2 + 64)
             if measuredHeights.count > cacheLimit || estimatedHeights.count > cacheLimit {
@@ -792,9 +843,14 @@ extension ClipboardHistoryList {
             descriptors[i].needsSnippet = false
             let item = descriptors[i].item
             if item.kind == .text {
-                let text = TextHighlight.centeredSnippet(item.text ?? "", terms: contentSearchTerms,
-                                                        maxLength: 260, leadIn: 24, includePinyin: true)
-                descriptors[i].previewText = text.isEmpty && item.hasFormattedExtras ? L("空白表格") : text
+                let snippet = TextHighlight.snippet(item.text ?? "", terms: contentSearchTerms,
+                                                   maxLength: 260, leadIn: 24, includePinyin: true)
+                if snippet.text.isEmpty && item.hasFormattedExtras {
+                    descriptors[i].previewText = L("空白表格")
+                } else {
+                    descriptors[i].previewText = snippet.text
+                    descriptors[i].previewSpans = snippet.spans
+                }
             } else if let text = item.imageText {
                 let lines = text.split(whereSeparator: \.isNewline)
                 let line = lines.first {
@@ -838,7 +894,7 @@ extension ClipboardHistoryList {
             )
         }
 
-        private func recomputeGeometry(viewportSize: CGSize, preserveBottom: Bool) {
+        private func recomputeGeometry(viewportSize: CGSize, preserveBottom: Bool, anchor: ScrollAnchor? = nil) {
             guard let scrollView, let documentView else { return }
             isUpdatingLayout = true
             defer { isUpdatingLayout = false }
@@ -852,11 +908,13 @@ extension ClipboardHistoryList {
             var newHeights = [CGFloat](repeating: 0, count: count)
             for d in 0..<count {
                 let desc = descriptor(atDisplay: d)
-                let key = heightKey(for: desc, rowWidth: rWidth)
                 if desc.needsSnippet {
                     let lines: CGFloat = desc.item.kind == .text && (desc.item.text?.utf8.count ?? 0) > 64 ? 2 : 1
                     newHeights[d] = desc.item.kind == .image ? ClipboardRow.thumbnailSize(for: desc.item).height + 64 : 44 + lines * 17
-                } else if let exact = measuredHeights[key] {
+                    continue
+                }
+                let key = heightKey(for: desc, rowWidth: rWidth)
+                if let exact = measuredHeights[key] {
                     newHeights[d] = exact
                 } else if let est = estimatedHeights[key] {
                     newHeights[d] = est
@@ -882,7 +940,10 @@ extension ClipboardHistoryList {
 
             let maxY = maxScrollOriginY(viewportHeight: height)
             let targetY: CGFloat
-            if preserveBottom {
+            if let anchor {
+                let y = yOrigins[displayIndex(forLogical: anchor.index)] - anchor.offset
+                targetY = min(max(y, 0), maxY)
+            } else if preserveBottom {
                 targetY = maxY
             } else {
                 targetY = min(max(oldOriginY, 0), maxY)
@@ -1020,7 +1081,7 @@ extension ClipboardHistoryList {
 
         // MARK: - 虚拟化与实测修正
 
-        private func syncVisibleCells(forceRefreshPayloads: Bool, pass: Int = 0) {
+        private func syncVisibleCells(forceRefreshPayloads: Bool, pass: Int = 0, anchor: ScrollAnchor? = nil) {
             guard let scrollView, let documentView else { return }
             let clip = scrollView.contentView
             let viewportSize = clip.bounds.size
@@ -1037,14 +1098,37 @@ extension ClipboardHistoryList {
             // 即使在触控板弹性越界期间，也保持边缘附近的行处于挂载状态，避免闪白或丢失锚点。
             let clampedMinY = min(max(visibleRect.minY, 0), maxScrollOriginY(viewportHeight: viewportSize.height))
             let clampedMaxY = clampedMinY + viewportSize.height
-            let overscanMinY = max(0, clampedMinY - Self.overscan)
-            let overscanMaxY = min(documentHeight, clampedMaxY + Self.overscan)
+            // 搜索时只预热相邻一行，避免每次键入都对两侧整屏之外的内容做高亮和布局。
+            let margin = contentSearchTerms.isEmpty ? Self.overscan : 84
+            let overscanMinY = max(0, clampedMinY - margin)
+            let overscanMaxY = min(documentHeight, clampedMaxY + margin)
 
             let activeRange = displayIndexRange(intersectingMinY: overscanMinY, maxY: overscanMaxY)
+            if pass == 0 {
+                let leading = opensAbove ? -activeRange.upperBound : activeRange.lowerBound
+                if !forceRefreshPayloads, let previousLeadingRow {
+                    let delta = leading - previousLeadingRow
+                    if delta != 0 {
+                        // 单向扫过只保留少量行。发生折返后按刚滑过的距离扩容，避免长列表持续创建宿主。
+                        if rowTravel != 0 && delta.signum() != rowTravel.signum() {
+                            recentLimit = max(recentLimit, min(Self.maxRecent, abs(rowTravel)))
+                            rowTravel = 0
+                        }
+                        rowTravel += delta
+                    }
+                }
+                previousLeadingRow = leading
+            }
 
             // 1. 回收滑出缓冲区的单元。
             for existingIndex in Array(activeCells.keys) where !activeRange.contains(existingIndex) {
-                if let slot = activeCells.removeValue(forKey: existingIndex) {
+                guard let slot = activeCells.removeValue(forKey: existingIndex) else { continue }
+                if !forceRefreshPayloads && slot.payload.item.kind == .text {
+                    if let previous = recent.firstIndex(where: { $0.payload.item.id == slot.payload.item.id }) {
+                        recycle(recent.remove(at: previous).view)
+                    }
+                    recent.append(slot)
+                } else {
                     recycle(slot.view)
                 }
             }
@@ -1054,18 +1138,23 @@ extension ClipboardHistoryList {
             var measuredAdjustments: [(displayIndex: Int, oldOriginY: CGFloat, oldHeight: CGFloat, delta: CGFloat)] = []
 
             for d in activeRange {
+                if !forceRefreshPayloads, let slot = activeCells[d], slot.payload.item.id == descriptor(atDisplay: d).item.id {
+                    continue
+                }
                 prepareSnippet(atDisplay: d)
                 let desc = descriptor(atDisplay: d)
                 let key = heightKey(for: desc, rowWidth: rWidth)
+                if activeCells[d] == nil, let i = recent.lastIndex(where: { $0.payload.item.id == desc.item.id }) {
+                    activeCells[d] = recent.remove(at: i)
+                }
                 if let slot = activeCells[d] {
-                    if forceRefreshPayloads || slot.payload.item != desc.item || slot.heightKey != key {
-                        let needsMeasure = slot.heightKey != key && measuredHeights[key] == nil
-                        refreshCell(slot, atDisplay: d, measureHeight: needsMeasure)
-                    }
+                    refreshCell(slot, atDisplay: d, measureHeight: measuredHeights[key] == nil)
+                    if slot.view.isHidden { slot.view.isHidden = false }
                 } else {
                     let payload = makePayload(for: desc, rowWidth: rWidth)
                     let view = dequeueCell(in: documentView)
                     view.rootView = ClipboardCellContainer(model: model, payload: payload)
+                    if view.isHidden { view.isHidden = false }
                     let slot = CellSlot(view: view, payload: payload, heightKey: key)
                     activeCells[d] = slot
 
@@ -1083,18 +1172,25 @@ extension ClipboardHistoryList {
                 }
             }
 
+            while recent.count > recentLimit { recycle(recent.removeFirst().view) }
+            // 同一轮立即改给别的行的宿主不必先隐藏再显示。
+            for slot in recent.reversed() {
+                if slot.view.isHidden { break }
+                slot.view.isHidden = true
+            }
+
             // 3. 若有实测高度偏差，一次性更新偏移并保持当前视口视觉锚点不动；若行高变矮露出了新行，补一轮挂载。
             if !measuredAdjustments.isEmpty {
-                applyMeasuredAdjustments(measuredAdjustments, scrollView: scrollView, documentView: documentView)
+                applyMeasuredAdjustments(measuredAdjustments, scrollView: scrollView, documentView: documentView, anchor: anchor)
                 if pass == 0 {
                     let updatedRect = scrollView.contentView.bounds
                     let updatedMinY = min(max(updatedRect.minY, 0), maxScrollOriginY(viewportHeight: updatedRect.height))
                     let updatedRange = displayIndexRange(
-                        intersectingMinY: max(0, updatedMinY - Self.overscan),
-                        maxY: min(documentHeight, updatedMinY + updatedRect.height + Self.overscan)
+                        intersectingMinY: max(0, updatedMinY - margin),
+                        maxY: min(documentHeight, updatedMinY + updatedRect.height + margin)
                     )
                     if updatedRange != activeRange {
-                        syncVisibleCells(forceRefreshPayloads: false, pass: 1)
+                        syncVisibleCells(forceRefreshPayloads: false, pass: 1, anchor: anchor)
                         return
                     }
                 }
@@ -1115,7 +1211,8 @@ extension ClipboardHistoryList {
         private func applyMeasuredAdjustments(
             _ adjustments: [(displayIndex: Int, oldOriginY: CGFloat, oldHeight: CGFloat, delta: CGFloat)],
             scrollView: ClipboardHistoryScrollView,
-            documentView: ClipboardHistoryDocumentView
+            documentView: ClipboardHistoryDocumentView,
+            anchor: ScrollAnchor?
         ) {
             let clip = scrollView.contentView
             let viewportHeight = clip.bounds.height
@@ -1126,9 +1223,10 @@ extension ClipboardHistoryList {
             let isOverscrolling = oldOriginY < -0.5 || oldOriginY > oldMaxY + 0.5
 
             var aboveDelta: CGFloat = 0
+            let anchorIndex = anchor.map { displayIndex(forLogical: $0.index) }
             for adj in adjustments {
                 heights[adj.displayIndex] = adj.oldHeight + adj.delta
-                if adj.oldOriginY < oldOriginY + 0.5 {
+                if anchorIndex.map({ adj.displayIndex < $0 }) ?? (adj.oldOriginY < oldOriginY + 0.5) {
                     aboveDelta += adj.delta
                 }
             }
@@ -1210,8 +1308,10 @@ extension ClipboardHistoryList {
         private func recomputeQuickPasteMap() {
             var newMap: [UUID: Int] = [:]
             var number = 1
-            for desc in descriptors where visibleIDs.contains(desc.item.id) {
-                newMap[desc.item.id] = number
+            for index in activeCells.keys.map(logicalIndex(forDisplay:)).sorted() where descriptors.indices.contains(index) {
+                let id = descriptors[index].item.id
+                guard visibleIDs.contains(id) else { continue }
+                newMap[id] = number
                 number += 1
                 if number > 9 { break }
             }
@@ -1234,11 +1334,17 @@ extension ClipboardHistoryList {
 
         // MARK: - 单元复用与更新
 
+        private func clearRecent() {
+            for slot in recent { recycle(slot.view) }
+            recent.removeAll(keepingCapacity: true)
+            recentLimit = 4
+            previousLeadingRow = nil
+            rowTravel = 0
+        }
+
         private func dequeueCell(in documentView: NSView) -> NSHostingView<ClipboardCellContainer> {
-            if let reused = reusePool.popLast() {
-                reused.isHidden = false
-                return reused
-            }
+            if recent.count > recentLimit { return recent.removeFirst().view }
+            if let reused = reusePool.popLast() { return reused }
             let view = NSHostingView(rootView: ClipboardCellContainer(model: model, payload: nil))
             view.sizingOptions = []
             documentView.addSubview(view)
@@ -1281,7 +1387,9 @@ extension ClipboardHistoryList {
                 isBatchSelected: batchIndex != nil,
                 clickAction: clickAction,
                 showsRowButtons: showsRowButtons,
-                highlightTerms: contentSearchTerms,
+                // 不含备注、且高亮范围已知时，关键词改变但视觉结果相同的行不必重建。
+                highlightTerms: descriptor.previewSpans != nil && item.note == nil ? [] : contentSearchTerms,
+                previewSpans: descriptor.previewSpans,
                 keepPlaceOnPaste: keepPlaceOnPaste,
                 pastePlainByDefault: pastePlainByDefault,
                 inGroupView: activeGroupID != nil,
