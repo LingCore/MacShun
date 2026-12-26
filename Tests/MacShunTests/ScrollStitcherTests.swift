@@ -441,6 +441,139 @@ struct ScrollStitcherTests {
         #expect(stitch.height == 900)
     }
 
+    @Test(arguments: [true, false])
+    func jumpingAcrossCapturedPagesResumesAtTheVerifiedEdge(assisted: Bool) throws {
+        func view(_ y: Int) throws -> CGImage { try image(top: y, height: 320, header: 32, footer: 28) }
+        func reference(_ y: Int) -> Int? { assisted ? y : nil }
+        var stitch = try #require(ScrollStitcher(try view(0), reference: reference(0)))
+        for y in stride(from: 150, through: 900, by: 150) {
+            #expect(try stitch.append(view(y), reference: reference(y)) == .appended)
+        }
+        #expect(try stitch.append(view(1850), reference: reference(1850)) == .noOverlap)
+        #expect(try stitch.append(view(171), reference: reference(171)) == .backtracked)
+        #expect(stitch.height == 1220 && stitch.pastView == 729)
+        #expect(try stitch.append(view(1000), reference: reference(1000)) == .appended)
+        let expected = try image(top: 0, height: 1320, header: 32, footer: 28)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+    }
+
+    @Test(arguments: [true, false])
+    func trimRestoresOneStickyEndAndCanGrowAgain(up: Bool) throws {
+        func view(_ y: Int) throws -> CGImage { try image(top: y, height: 360, header: 50, footer: 80) }
+        var stitch = try #require(ScrollStitcher(try view(up ? 310 : 0)))
+        for y in (up ? [210, 100, 0] : [100, 210, 310]) {
+            #expect(try stitch.append(view(y)) == .appended)
+        }
+        #expect(stitch.cutAtView() == 0)
+        let target = up ? 100 : 210
+        #expect(try stitch.append(view(target)) == .backtracked)
+        #expect(stitch.pastView == 100)
+        #expect(try stitch.append(view(1900)) == .noOverlap)
+        #expect(stitch.cutAtView() == 0)
+        #expect(try stitch.append(view(target)) == .unchanged)
+        #expect(stitch.cutAtView() == 100)
+        #expect(stitch.pastView == 0 && stitch.height == 570)
+        let trimmed = try image(top: up ? 100 : 0, height: 570, header: 50, footer: 80)
+        #expect(stitch.result()?.dataProvider?.data as Data? == trimmed.dataProvider?.data as Data?)
+        #expect(try stitch.append(view(up ? 0 : 310)) == .appended)
+        let full = try image(top: 0, height: 670, header: 50, footer: 80)
+        #expect(stitch.result()?.dataProvider?.data as Data? == full.dataProvider?.data as Data?)
+    }
+
+    @Test func relayoutCannotTurnIntoAShortAnimationOrFalseReversal() throws {
+        var stitch = try #require(ScrollStitcher(try image(top: 0, height: 480), reference: 0))
+        #expect(try stitch.append(image(top: 210, height: 480), reference: 210) == .appended)
+        #expect(try stitch.append(image(top: 232, height: 480), reference: 450) == .noOverlap)
+        #expect(try stitch.append(image(top: 70, height: 480), reference: 460) == .noOverlap)
+        #expect(stitch.height == 690)
+        #expect(try stitch.append(image(top: 320, height: 480), reference: 320) == .appended)
+        #expect(stitch.height == 800)
+    }
+
+    @Test func animatedBannerBeforeFirstScrollCannotGrowTheCanvas() throws {
+        let initial = try image(top: 0, height: 480)
+        let ctx = try #require(CGContext(data: nil, width: 220, height: 480, bitsPerComponent: 8,
+                                         bytesPerRow: 880, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(initial, in: CGRect(x: 0, y: 0, width: 220, height: 480))
+        ctx.clip(to: CGRect(x: 0, y: 398, width: 220, height: 50))
+        ctx.draw(try image(top: 8, height: 480), in: CGRect(x: 0, y: 0, width: 220, height: 480))
+        var stitch = try #require(ScrollStitcher(initial, reference: 0))
+        let animated = try #require(ctx.makeImage())
+        #expect(stitch.append(animated, reference: 0) == .unchanged)
+        #expect(stitch.height == 480)
+        #expect(try stitch.append(image(top: 52, height: 480), reference: 52) == .appended)
+        #expect(stitch.height == 532)
+    }
+
+    @Test func stationaryBarsCannotOverrideTheMovingBody() throws {
+        func view(_ y: Int) throws -> CGImage { try image(top: y, height: 480, header: 110, footer: 110) }
+        var stitch = try #require(ScrollStitcher(try view(0), reference: 0))
+        #expect(try stitch.append(view(100), reference: 0) == .appended)
+        #expect(stitch.height == 580)
+    }
+
+    @Test func tinyTrackpadStepsAccumulateButJitterDoesNotReverseDirection() {
+        var direction = ScrollAutoController.Direction()
+        for shift in [4, -3, -3, 0, -3, 2] { direction.record(shift) }
+        #expect(direction.lastShift == -9)
+        direction.record(6)
+        #expect(direction.lastShift == 8)
+    }
+
+    @Test func autoWaitsForLoadingAndAcknowledgementThenRecoversOnce() {
+        var auto = ScrollAutoController(viewport: 800, lastShift: 0, loading: true, now: 0)
+        #expect(auto.next(now: 0.2) == .wait)
+        #expect(auto.next(now: 0.4) == .scroll(80))
+        #expect(auto.next(now: 0.6) == .wait)
+        auto.observe(.appended, shift: 80, loading: true, capturedAt: 0.61, now: 0.61)
+        #expect(auto.next(now: 0.8) == .wait)
+        #expect(auto.next(now: 1.0) == .scroll(80))
+        auto.observe(.noOverlap, shift: 0, loading: false, capturedAt: 1.06, now: 1.06)
+        #expect(auto.next(now: 1.35) == .wait)
+        #expect(auto.next(now: 1.4) == .scroll(-40))
+        #expect(auto.next(now: 1.53) == .wait)
+        auto.observe(.backtracked, shift: -18, loading: false, capturedAt: 1.55, now: 1.55)
+        #expect(auto.next(now: 1.72) == .wait)
+        #expect(auto.next(now: 1.8) == .scroll(60))
+        auto.observe(.noOverlap, shift: 0, loading: false, capturedAt: 1.9, now: 1.9)
+        #expect(auto.next(now: 2.25) == .stop)
+    }
+
+    @Test func autoFollowsDirectionAndStopsOnNoResponseOrTakeover() {
+        var auto = ScrollAutoController(viewport: 600, lastShift: -12, loading: false, now: 0)
+        #expect(auto.next(now: 0.14) == .scroll(-60))
+        var uncertain = auto
+        uncertain.observe(.noOverlap, shift: 0, loading: false, capturedAt: 0.2, now: 0.2)
+        #expect(uncertain.next(now: 0.6) == .stop)
+        var idle = auto
+        #expect(idle.next(now: 0.81) == .stop)
+        auto.observe(.appended, shift: -200, loading: false, capturedAt: 0.3, now: 0.3)
+        #expect(auto.next(now: 0.4) == .scroll(-45))
+        auto.observe(.backtracked, shift: 50, loading: false, capturedAt: 0.5, now: 0.5)
+        #expect(auto.next(now: 0.6) == .stop)
+    }
+
+    @Test func queuedFramesAndStationaryAnimationCannotAcknowledgeAutoScroll() {
+        var auto = ScrollAutoController(viewport: 600, lastShift: 0, loading: false, now: 1)
+        #expect(auto.next(now: 1.15) == .scroll(60))
+        auto.observe(.appended, shift: 40, loading: false, capturedAt: 1.1, now: 1.2)
+        #expect(auto.next(now: 1.3) == .wait)
+        auto.observe(.noOverlap, shift: 0, loading: false, capturedAt: 1.35, now: 1.4)
+        auto.observe(.unchanged, shift: 0, loading: false, capturedAt: 1.45, now: 1.5)
+        #expect(auto.next(now: 1.7) == .wait)
+        #expect(auto.next(now: 1.85) == .stop)
+    }
+
+    @MainActor @Test func autoStartsOffAndConstructsOnlyTaggedVerticalWheelEvents() throws {
+        #expect(!ScrollCaptureStatus(height: 480).isAuto)
+        let event = try #require(ScrollCaptureSource.scrollEvent(window: 991234, point: CGPoint(x: 120, y: 200), delta: -48))
+        #expect(event.type == .scrollWheel && Synthetic.isSynthetic(event))
+        #expect(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -48)
+        #expect(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 0)
+        #expect(NSEvent(cgEvent: event)?.windowNumber == 991234)
+    }
+
     @Test func warnsAfterThreeMissesAndClearsWhenOverlapReturns() {
         var overlap = ScrollCaptureOverlap()
         overlap.recordFrame(.noOverlap)

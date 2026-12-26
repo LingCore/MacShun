@@ -1380,3 +1380,10 @@
 "复制或贴图时自动保存" = "Save automatically when copying or pinning";
 "请先选择默认保存目录" = "Choose a default folder first.";
 "将最终图片存到默认目录，包括长截图。" = "Save the final image, including scrolling screenshots, to the default folder.";
+"自动滚动" = "Auto-scroll";
+"截到这里" = "Trim here";
+"沿上次滚动方向继续，默认向下。每次截图都需手动开启。" = "Continue in the last direction, or down by default. Turn this on for each capture.";
+"回滚后去掉多截的部分，仍可继续滚动。" = "Scroll back and trim the excess. You can keep scrolling afterward.";
+"自动滚动需要辅助功能权限，仍可手动滚动。" = "Auto-scroll needs Accessibility access. You can still scroll manually.";
+"正在自动滚动，移动鼠标或手动滚动即可停止。" = "Auto-scrolling. Move the pointer or scroll manually to stop.";
+"自动滚动已停止，可手动滚动或复制。" = "Auto-scroll stopped. Scroll manually or copy the image.";

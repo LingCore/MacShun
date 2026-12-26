@@ -40,8 +40,10 @@ struct ScrollCaptureSource {
     struct Sample {
         let image: CGImage
         let reference: Int?
+        let capturedAt: TimeInterval
 
-        init(_ image: CGImage, reference: Int? = nil) {
+        init(_ image: CGImage, reference: Int? = nil, capturedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+            self.capturedAt = capturedAt
             self.image = image
             self.reference = reference
         }
@@ -50,6 +52,7 @@ struct ScrollCaptureSource {
     typealias Factory = @MainActor (ScrollCaptureRegion, Set<CGWindowID>) async throws -> ScrollCaptureSource
 
     let frames: Frames
+    var scrollBy: (@MainActor (Int) -> Bool)?
     let stop: @MainActor () -> Void
 
     static func buffer(width: Int, height: Int) -> (stream: Frames, continuation: Frames.Continuation) {
@@ -112,11 +115,44 @@ struct ScrollCaptureSource {
         receiver.queue.asyncAfter(deadline: .now() + 3) {
             if !receiver.hasFrame { buffer.continuation.finish(throwing: ScrollCaptureError.noImage) }
         }
-        return Self(frames: buffer.stream) {
+        // 只向取景开始时的目标进程发送滚轮。无需移动指针、激活窗口或全局投递。
+        let scroll: @MainActor (Int) -> Bool = { pixels in
+            guard let target, target.pid > 0, target.pid != getpid(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
+                  NSEvent.pressedMouseButtons == 0,
+                  NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  CGPreflightPostEventAccess(), window(at: center) == target else { return false }
+            let points = Double(pixels) * region.area.height / Double(region.height)
+            let delta = -pixels.signum() * max(1, Int(abs(points).rounded()))
+            let local = CGPoint(x: center.x - target.bounds.minX, y: center.y - target.bounds.minY)
+            guard let event = scrollEvent(window: target.id, point: local, delta: Int32(delta)) else { return false }
+            event.postToPid(target.pid)
+            return true
+        }
+        return Self(frames: buffer.stream, scrollBy: scroll) {
             buffer.continuation.finish()
             try? stream.removeStreamOutput(receiver, type: .screen)
             Task { try? await stream.stopCapture() }
         }
+    }
+
+    /// 跨进程直接发送裸滚轮时 AppKit 会收到窗口号 0。借用带窗口号的事件构造器，
+    /// 仅发送转换后的滚轮。目标窗口左上角为原点，不能再写全局 location（会清除局部坐标）。
+    @MainActor static func scrollEvent(window: CGWindowID, point: CGPoint, delta: Int32) -> CGEvent? {
+        guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                  wheel1: delta, wheel2: 0, wheel3: 0),
+              let event = NSEvent.mouseEvent(with: .mouseMoved, location: ScreenGeometry.axPoint(point),
+                                             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: Int(window), context: nil, eventNumber: 0,
+                                             clickCount: 0, pressure: 0)?.cgEvent?.copy() else { return nil }
+        event.type = .scrollWheel
+        event.flags = []
+        for field: CGEventField in [.scrollWheelEventIsContinuous, .scrollWheelEventDeltaAxis1,
+                                    .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventPointDeltaAxis1] {
+            event.setIntegerValueField(field, value: wheel.getIntegerValueField(field))
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: Synthetic.marker)
+        return event
     }
 
     private static func window(at point: CGPoint) -> Target? {
@@ -177,10 +213,12 @@ private final class ScrollFrameReceiver: NSObject, SCStreamOutput, SCStreamDeleg
             }
             // 积压帧不匹配更晚的元素位置；读不到或权限未授予时沿用图像匹配。
             var reference: Int?
-            if let probe, let stamp = attachments.first?[.displayTime] as? UInt64 {
+            var capturedAt = now
+            if let stamp = attachments.first?[.displayTime] as? UInt64 {
                 let time = CMClockMakeHostTimeFromSystemUnits(stamp)
                 let elapsed = CMClockGetTime(CMClockGetHostTimeClock()) - time
-                if (0...0.016).contains(elapsed.seconds) { reference = probe.read() }
+                if elapsed.seconds.isFinite { capturedAt -= max(0, elapsed.seconds) }
+                if (0...0.016).contains(elapsed.seconds) { reference = probe?.read() }
             }
             let input = CIImage(cvPixelBuffer: pixels)
             guard let image = context.createCGImage(input, from: input.extent) else {
@@ -188,7 +226,7 @@ private final class ScrollFrameReceiver: NSObject, SCStreamOutput, SCStreamDeleg
                 return
             }
             hasFrame = true
-            frames.yield(.init(image, reference: reference))
+            frames.yield(.init(image, reference: reference, capturedAt: capturedAt))
         }
     }
 

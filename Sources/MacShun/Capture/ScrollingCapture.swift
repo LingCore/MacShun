@@ -18,14 +18,39 @@ private actor ScrollAssembly {
         self.stitcher = stitcher
     }
 
-    func accept(_ sample: ScrollCaptureSource.Sample) -> (ScrollStitcher.Progress, Int, CGImage?, Range<Int>?) {
-        let progress = stitcher.append(sample.image, reference: sample.reference)
-        if progress == .appended { lastGrowth = .now }
-        let update = progress == .refreshed || progress == .appended
-        return (progress, stitcher.height, update ? stitcher.thumbnail() : nil, stitcher.bodyColumns)
+    struct Update {
+        let progress: ScrollStitcher.Progress
+        let shift: Int
+        let height: Int
+        let thumbnail: CGImage?
+        let columns: Range<Int>?
+        let loading: Bool
+        let cutRevision: Int?
     }
 
-    func thumbnail() -> CGImage? { stitcher.thumbnail() }
+    private var revision = 0
+
+    func snapshot(_ progress: ScrollStitcher.Progress = .refreshed) -> Update {
+        let moved = progress == .appended || progress == .backtracked
+        let update = progress == .refreshed || progress == .appended
+        return Update(progress: progress, shift: moved ? stitcher.lastShift : 0, height: stitcher.height,
+                      thumbnail: update ? stitcher.thumbnail() : nil, columns: stitcher.bodyColumns,
+                      loading: (moved || update) && stitcher.mayBeLoading,
+                      cutRevision: stitcher.pastView > 0 ? revision : nil)
+    }
+
+    func accept(_ sample: ScrollCaptureSource.Sample) -> Update {
+        let progress = stitcher.append(sample.image, reference: sample.reference)
+        if progress == .appended { lastGrowth = .now }
+        if progress != .unchanged { revision += 1 }
+        return snapshot(progress)
+    }
+
+    func cut(at expected: Int) -> Update? {
+        guard revision == expected, stitcher.cutAtView() > 0 else { return nil }
+        revision += 1
+        return snapshot()
+    }
 
     func finish(columns: Range<Int>?) -> (CGImage, Data)? {
         guard let image = stitcher.takeResult(columns: columns) else { return nil }
@@ -75,6 +100,13 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private var clipboardVersion: Int?
     private var waitingForOverlap = false
     private var activeAssembly: ScrollAssembly?
+    private var cutRevision: Int?
+    private var lastDirection = ScrollAutoController.Direction()
+    private var loading = false
+    private var auto: ScrollAutoController?
+    private var autoTask: Task<Void, Never>?
+    private var globalInput: Any?
+    private var localInput: Any?
     private var warningDelay: Task<Void, Never>?
     private var retry: (() -> Void)?
     private let region: ScrollCaptureRegion
@@ -142,6 +174,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         let host = NSHostingView(rootView: ScrollCaptureControls(status: status,
             finish: { [weak self] in self?.requestFinish($0) },
             setTrim: { [weak self] in self?.setTrim($0) },
+            setAuto: { [weak self] in self?.setAuto($0) },
+            cut: { [weak self] in self?.cutHere() },
             retry: { [weak self] in self?.retry?() }, cancel: { [weak self] in self?.onClose() })
             .frame(width: width)
             .fixedSize(horizontal: false, vertical: true)
@@ -150,6 +184,78 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             })
         hud.contentView = host
         placeControls(size: host.fittingSize, in: visible)
+    }
+
+    private func cutHere() {
+        guard status.canFinish, let assembly = activeAssembly, let revision = cutRevision else { return }
+        stopAuto()
+        status.canCut = false
+        Task { [weak self] in
+            let result = await assembly.cut(at: revision)
+            guard let self, activeAssembly === assembly, requested == nil else { return }
+            guard let result else {
+                status.canCut = cutRevision != nil
+                return
+            }
+            cutRevision = nil
+            status.height = result.height
+            status.thumbnail = result.thumbnail
+            status.canCut = false
+        }
+    }
+
+    private func setAuto(_ enabled: Bool) {
+        stopAuto()
+        guard enabled, status.canAuto, status.canFinish, !waitingForOverlap, let scroll = source?.scrollBy else { return }
+        guard Permissions.accessibility, CGPreflightPostEventAccess() else {
+            status.message = L("自动滚动需要辅助功能权限，仍可手动滚动。")
+            return
+        }
+        let inputs: NSEvent.EventTypeMask = [.scrollWheel, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                            .keyDown, .flagsChanged, .leftMouseDragged, .rightMouseDragged]
+        globalInput = NSEvent.addGlobalMonitorForEvents(matching: inputs.union(.mouseMoved)) { [weak self] event in
+            if event.type == .scrollWheel, let cg = event.cgEvent, Synthetic.isSynthetic(cg) { return }
+            self?.stopAuto()
+        }
+        // 控制条本身的按钮各自处理点击，避免按下开关时先关后开。
+        localInput = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown, .leftMouseDragged]) { [weak self] event in
+            self?.stopAuto()
+            return event
+        }
+        guard globalInput != nil, localInput != nil else { stopAuto(); return }
+        auto = ScrollAutoController(viewport: region.height, lastShift: lastDirection.lastShift, loading: loading,
+                                    now: ProcessInfo.processInfo.systemUptime)
+        status.isAuto = true
+        status.message = L("正在自动滚动，移动鼠标或手动滚动即可停止。")
+        let pointer = NSEvent.mouseLocation
+        autoTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
+                guard let self, let action = auto?.next(now: ProcessInfo.processInfo.systemUptime) else { return }
+                switch action {
+                case .wait: continue
+                case .scroll(let pixels):
+                    // 鼠标在控制条内部移动不会进入全局监听，发送前也要核对。
+                    if NSEvent.mouseLocation == pointer, scroll(pixels) { continue }
+                case .stop: break
+                }
+                stopAuto()
+                return
+            }
+        }
+    }
+
+    private func stopAuto() {
+        autoTask?.cancel()
+        autoTask = nil
+        auto = nil
+        if let globalInput { NSEvent.removeMonitor(globalInput) }
+        if let localInput { NSEvent.removeMonitor(localInput) }
+        globalInput = nil
+        localInput = nil
+        guard status.isAuto else { return }
+        status.isAuto = false
+        if !waitingForOverlap, requested == nil { status.message = L("自动滚动已停止，可手动滚动或复制。") }
     }
 
     private func setTrim(_ enabled: Bool) {
@@ -191,6 +297,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
 
     func start(makeSource: @escaping ScrollCaptureSource.Factory) {
         retry = { [weak self] in self?.start(makeSource: makeSource) }
+        stopAuto()
+        lastDirection = ScrollAutoController.Direction()
         waitingForOverlap = false
         status.canRetry = false
         status.height = region.height
@@ -218,20 +326,33 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                         assembly = await Task.detached(priority: .userInitiated) { ScrollAssembly(frame) }.value
                         try Task.checkCancellation()
                         guard let assembly else { throw ScrollCaptureError.noImage }
-                        let thumbnail = await assembly.thumbnail()
+                        let initial = await assembly.snapshot()
                         try Task.checkCancellation()
                         activeAssembly = assembly
-                        status.thumbnail = thumbnail
+                        status.thumbnail = initial.thumbnail
+                        loading = initial.loading
+                        status.canAuto = startedSource.scrollBy != nil
                         status.message = guide
                         status.canFinish = true
                         continue
                     }
-                    let (progress, height, thumbnail, columns) = await current.accept(frame)
+                    let update = await current.accept(frame)
                     try Task.checkCancellation()
+                    let progress = update.progress, height = update.height, columns = update.columns
+                    if activeAssembly === current, requested == nil {
+                        lastDirection.record(update.shift)
+                        if progress != .unchanged { loading = update.loading }
+                        cutRevision = update.cutRevision
+                        if status.canCut != (cutRevision != nil) { status.canCut = cutRevision != nil }
+                        let available = progress != .noOverlap && startedSource.scrollBy != nil
+                        if status.canAuto != available { status.canAuto = available }
+                        auto?.observe(progress, shift: update.shift, loading: loading,
+                                      capturedAt: frame.capturedAt, now: ProcessInfo.processInfo.systemUptime)
+                    }
                     overlap.recordFrame(progress)
                     waitingForOverlap = progress == .noOverlap
                     if status.height != height { status.height = height }
-                    if let thumbnail { status.thumbnail = thumbnail }
+                    if let thumbnail = update.thumbnail { status.thumbnail = thumbnail }
                     // 勾选后冻结蓝框边界，最后到达的帧不能改变已确认的导出区域。
                     if requested == nil, !status.trimSidebars, status.bodyColumns != columns {
                         status.bodyColumns = columns
@@ -244,10 +365,14 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                         notice = L("只保留了上次接上的部分。")
                         if requested == nil { warnIfNeeded(overlap) }
                     } else {
+                        let reconnected = notice != nil
                         notice = nil
                         clearWarning()
-                        let message = progress == .backtracked ? L("这里已截过，继续滚动可向两端扩展。") : guide
-                        if requested == nil, status.message != message { status.message = message }
+                        let message = status.isAuto ? L("正在自动滚动，移动鼠标或手动滚动即可停止。")
+                            : progress == .backtracked ? L("这里已截过，继续滚动可向两端扩展。") : guide
+                        if requested == nil, progress != .unchanged || reconnected, status.message != message {
+                            status.message = message
+                        }
                     }
                 }
             } catch {
@@ -303,6 +428,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
 
     func requestFinish(_ action: Output = .copy) {
         guard status.canFinish else { return }
+        stopAuto()
         status.canFinish = false
         requested = action
         clipboardVersion = action == .copy ? clipboard.pasteboard.changeCount : nil
@@ -345,6 +471,10 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     }
 
     private func stopSource() {
+        stopAuto()
+        cutRevision = nil
+        status.canCut = false
+        status.canAuto = false
         activeAssembly = nil
         clearWarning()
         finishDelay?.cancel()

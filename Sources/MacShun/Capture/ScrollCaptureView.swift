@@ -10,6 +10,9 @@ final class ScrollCaptureStatus: ObservableObject {
     @Published var thumbnail: CGImage?
     @Published var bodyColumns: Range<Int>?
     @Published var trimSidebars = false
+    @Published var canAuto = false
+    @Published var isAuto = false
+    @Published var canCut = false
     @Published var canRetry = false
     @Published var needsBacktrack = false
     init(height: Int) { self.height = height }
@@ -52,6 +55,8 @@ struct ScrollCaptureControls: View {
     @ObservedObject var status: ScrollCaptureStatus
     let finish: (ScrollingCapture.Output) -> Void
     let setTrim: (Bool) -> Void
+    let setAuto: (Bool) -> Void
+    let cut: () -> Void
     let retry: () -> Void
     let cancel: () -> Void
 
@@ -73,11 +78,14 @@ struct ScrollCaptureControls: View {
                     .foregroundStyle(status.needsBacktrack ? .primary : .secondary)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
-                if status.bodyColumns != nil {
-                    Toggle(L("去除固定侧栏"), isOn: Binding(get: { status.trimSidebars }, set: setTrim))
-                        .toggleStyle(.checkbox)
-                        .font(.callout)
-                        .disabled(!status.canFinish)
+                if !status.canRetry {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 14) { options }
+                        VStack(alignment: .leading, spacing: 8) { options }
+                    }
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+                    .disabled(!status.canFinish)
                 }
             }
         }
@@ -86,6 +94,18 @@ struct ScrollCaptureControls: View {
         .environment(\.controlActiveState, .key)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(.primary.opacity(0.16)) }
+    }
+
+    @ViewBuilder private var options: some View {
+        Toggle(L("自动滚动"), isOn: Binding(get: { status.isAuto }, set: setAuto))
+            .disabled(!status.canAuto && !status.isAuto)
+            .help(L("沿上次滚动方向继续，默认向下。每次截图都需手动开启。"))
+        if status.bodyColumns != nil {
+            Toggle(L("去除固定侧栏"), isOn: Binding(get: { status.trimSidebars }, set: setTrim))
+        }
+        Button(L("截到这里"), action: cut)
+            .disabled(!status.canCut)
+            .help(L("回滚后去掉多截的部分，仍可继续滚动。"))
     }
 
     private var heading: some View {
