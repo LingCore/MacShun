@@ -1158,42 +1158,35 @@ final class FileIndex: ObservableObject {
         driveCacheQueue.async { cache.clearAll() }
     }
 
-    /// 退出前取消延迟落盘并把较小的脏外接盘快速落盘；超大盘依赖已落盘快照 + 下次启动 FSEvents 追赶，不阻塞退出。
+    /// 退出时尽力保存小盘。监听、索引、写盘共用同一个期限，不能在主线程同步等扫描或 FSEvents 冲刷。
     func prepareForQuit() {
         guard let cache = driveCache else { return }
-        let deadline = Date().addingTimeInterval(0.6)
-        var snapshots: [(root: String, identity: DriveIdentity, folders: [String: FolderEntries])] = []
-        queue.sync {
-            self.driveCacheFlushWork?.cancel()
-            self.driveCacheFlushWork = nil
-            self.driveCacheFlushDeadline = 0
-            let dirty = self.dirtyDriveRoots
-            self.dirtyDriveRoots.removeAll()
-            self.driveCacheGate.reset()
-            self.syncHealthMetrics()
-            for root in dirty {
-                guard let identity = self.driveIdentities[root] else { continue }
-                let subset = self.extractDriveFolders(under: root)
-                // 超过 5 万文件的大盘不在退出主线程同步重写，避免卡住退出；已有磁盘快照会在下次启动由 FSEvents 补齐增量。
-                let count = subset.values.reduce(0) { $0 + $1.count }
-                if count <= 50_000 {
-                    snapshots.append((root, identity, subset))
+        let deadline = DispatchTime.now() + .milliseconds(600)
+        let group = DispatchGroup()
+        watchQueue.async(group: group) {
+            guard DispatchTime.now() < deadline else { return }
+            // 先取事件断点，再排队读快照。宁可重放少量事件，也不能让断点越过尚未应用的变化。
+            let eventIDs = self.latestExternalEventIDs()
+            self.queue.async(group: group) {
+                guard DispatchTime.now() < deadline else { return }
+                self.driveCacheFlushWork?.cancel()
+                self.driveCacheFlushWork = nil
+                self.driveCacheFlushDeadline = 0
+                guard self.pendingDriveChanges.isEmpty else { return }
+                for root in self.dirtyDriveRoots {
+                    guard DispatchTime.now() < deadline else { return }
+                    guard let identity = self.driveIdentities[root], let eventID = eventIDs[root],
+                          !self.pendingRoots.contains(root) else { continue }
+                    let subset = self.extractDriveFolders(under: root)
+                    guard subset.values.reduce(0, { $0 + $1.count }) <= 50_000 else { continue }
+                    self.driveCacheQueue.async(group: group) {
+                        cache.save(root: root, identity: identity, eventID: eventID, folders: subset,
+                                   isCancelled: { DispatchTime.now() >= deadline })
+                    }
                 }
             }
         }
-        guard !snapshots.isEmpty else { return }
-        let eventIDs = watchQueue.sync { self.latestExternalEventIDs() }
-        let fallbackEventID = FSEventsGetCurrentEventId()
-        let group = DispatchGroup()
-        for item in snapshots {
-            group.enter()
-            let eventID = eventIDs[item.root] ?? fallbackEventID
-            driveCacheQueue.async {
-                cache.save(root: item.root, identity: item.identity, eventID: eventID, folders: item.folders)
-                group.leave()
-            }
-        }
-        _ = group.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow))
+        _ = group.wait(timeout: deadline)
     }
 
     private func assignDriveToken(for roots: [String]) -> Int {

@@ -71,15 +71,26 @@ echo "已生成：$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
     # 改名前的进程叫 WinShun、装在 Win顺.app，一并退出、删掉
-    for process in MacShun WinShun; do
-        if pgrep -x "$process" >/dev/null; then
-            # 程序收到终止信号后会正常退出，把鼠标设置恢复原样
-            pkill -TERM -x "$process" || true
-            sleep 1
+    # 程序收到终止信号后会恢复鼠标设置并保存数据。旧实例存活时 open 只会激活它。
+    pkill -TERM -u "$UID" -x 'MacShun|WinShun' || true
+    deadline=$((SECONDS + 90))
+    while pgrep -u "$UID" -x 'MacShun|WinShun' >/dev/null; do
+        if (( SECONDS >= deadline )); then
+            echo "旧进程仍在退出，已停止安装，保留原应用。" >&2
+            exit 1
         fi
+        sleep 0.1
     done
     rm -rf "$INSTALLED" "/Applications/Win顺.app"
     ditto "$APP" "$INSTALLED"
     open "$INSTALLED"
+    deadline=$((SECONDS + 15))
+    while ! pgrep -u "$UID" -fx "$INSTALLED/Contents/MacOS/MacShun" >/dev/null; do
+        if (( SECONDS >= deadline )); then
+            echo "已安装，但未检测到新启动的主进程：$INSTALLED" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
     echo "已安装并启动：$INSTALLED"
 fi

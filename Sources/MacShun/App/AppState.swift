@@ -60,10 +60,23 @@ final class AppState: ObservableObject {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
         let args = showSettings ? " --args \(showSettingsArgument)" : ""
-        // 等这个进程真的退出了（最多 10 秒）再打开：还没退出时 open 只会把旧的切到前台
-        let wait = "i=0; while /bin/kill -0 $1 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done"
-        task.arguments = ["-c", "\(wait); /usr/bin/open \"$0\"\(args)", path, "\(getpid())"]
-        try? task.run()
+        // open 在旧进程退出前只会激活旧实例。等待放在子进程，不能因保存数据耗时就提前打开。
+        let command = """
+        i=0
+        while kill -0 "$1" 2>/dev/null; do
+            [ "$i" -lt 450 ] || exit 1
+            /bin/sleep 0.2
+            i=$((i+1))
+        done
+        exec /usr/bin/open "$0"\(args)
+        """
+        task.arguments = ["-c", command, path, "\(getpid())"]
+        do {
+            try task.run()
+        } catch {
+            Log.app.error("无法启动重启助手，保留当前进程：\(error.localizedDescription, privacy: .public)")
+            return
+        }
         NSApp.terminate(nil)
     }
 }

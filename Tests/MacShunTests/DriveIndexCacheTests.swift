@@ -6,6 +6,23 @@ import Testing
 @testable import MacShun
 
 struct DriveIndexCacheTests {
+    @Test @MainActor func quitDoesNotWaitForABlockedIndexQueue() {
+        let writer = DispatchQueue(label: "test.blocked-index")
+        let release = DispatchSemaphore(value: 0)
+        let timedOut = Locked(false)
+        writer.async {
+            if release.wait(timeout: .now() + 3) == .timedOut { timedOut.set(true) }
+        }
+        let index = FileIndex(mainRoots: [], indexQueue: writer)
+        let start = ContinuousClock.now
+        index.prepareForQuit()
+        let elapsed = start.duration(to: .now)
+        release.signal()
+        writer.sync {}
+        #expect(!timedOut.get())
+        #expect(elapsed < .seconds(1.5))
+    }
+
     @Test func roundTripPreservesEntriesPinyinAndMountRelocation() throws {
         let fm = FileManager.default
         let cacheDir = fm.temporaryDirectory.appendingPathComponent("DriveIndexCacheTest-\(UUID().uuidString)")
