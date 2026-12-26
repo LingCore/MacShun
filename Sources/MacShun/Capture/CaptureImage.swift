@@ -442,7 +442,7 @@ enum AnnotationStyle: Equatable {
 
 struct CaptureMark: Equatable {
     enum Kind: CaseIterable {
-        case arrow, line, rectangle, ellipse, pen, highlighter, polygon, mosaic, cover, spotlight, text, number
+        case arrow, line, rectangle, ellipse, pen, highlighter, polygon, mosaic, cover, spotlight, text, number, picture
 
         var isLine: Bool { self == .line || self == .arrow }
         var isFreehand: Bool { self == .pen || self == .highlighter }
@@ -465,6 +465,7 @@ struct CaptureMark: Equatable {
             case .spotlight: L("聚光灯")
             case .text: L("文字标注")
             case .number: L("步骤序号")
+            case .picture: L("粘贴图片")
             }
         }
         var symbol: String {
@@ -481,6 +482,7 @@ struct CaptureMark: Equatable {
             case .spotlight: "lightbulb.max"
             case .text: "text.cursor"
             case .number: "1.circle"
+            case .picture: "photo"
             }
         }
         var shortcutHint: String? {
@@ -506,6 +508,7 @@ struct CaptureMark: Equatable {
     var number = 0
     var polygon: CapturePolygon?
     var freehandPoints: [CGPoint] = []
+    var picture: CGImage?
     var stroke = AnnotationStroke()
     var letteringStyle: AnnotationLettering?
     var fillColor: AnnotationColor = .black
@@ -608,7 +611,7 @@ struct CaptureMark: Equatable {
         case .pen, .highlighter: return freehandPath.boundingBoxOfPath
         case .polygon: return polygon?.bounds ?? .null
         case .cover: return polygon?.bounds ?? CaptureImage.rect(from: start, to: end)
-        case .mosaic, .spotlight: return CaptureImage.rect(from: start, to: end)
+        case .picture, .mosaic, .spotlight: return CaptureImage.rect(from: start, to: end)
         case .number: return badgeBounds(for: CTLineGetBoundsWithOptions(numberLine, .useGlyphPathBounds))
         case .text:
             let maxWidth = textLayoutWidth
@@ -1045,7 +1048,7 @@ struct CaptureMark: Equatable {
         return (result, drawRect)
     }
 
-    func draw(in context: CGContext, backdrop: CaptureImage? = nil) {
+    func draw(in context: CGContext, backdrop: CaptureImage? = nil, previewPath: CGPath? = nil) {
         context.saveGState()
         defer { context.restoreGState() }
         let rect = CaptureImage.rect(from: start, to: end)
@@ -1055,12 +1058,17 @@ struct CaptureMark: Equatable {
         context.setLineJoin(.round)
         context.setStrokeColor(ink)
         switch kind {
+        case .picture:
+            if let picture {
+                context.interpolationQuality = .high
+                context.draw(picture, in: rect)
+            }
         case .pen:
-            context.addPath(freehandPath)
+            context.addPath(previewPath ?? freehandPath)
             context.strokePath()
         case .highlighter:
             context.setStrokeColor(ink.copy(alpha: 0.36) ?? ink)
-            context.addPath(freehandPath)
+            context.addPath(previewPath ?? freehandPath)
             context.strokePath()
         case .mosaic:
             guard !rect.isEmpty else { return }

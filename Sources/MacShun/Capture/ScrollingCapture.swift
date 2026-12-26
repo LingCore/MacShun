@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 import AppKit
-import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -29,6 +28,16 @@ private actor ScrollAssembly {
     }
 
     private var revision = 0
+    private var prepared: PinPicture?
+
+    // 只在按下复制且画面已停稳时抢先编码，和最后的取帧窗口并行。
+    // 留出末帧改动画布时的写时复制空间，大图和正在加载的页面走常规路径。
+    func prepareCopy() {
+        guard !Task.isCancelled, !mayBeLoading(),
+              stitcher.width <= 20_000_000 / max(1, stitcher.height),
+              let image = stitcher.result() else { return }
+        prepared = PinPicture(cgImage: image)
+    }
 
     func snapshot(_ progress: ScrollStitcher.Progress = .refreshed) -> Update {
         let moved = progress == .appended || progress == .backtracked
@@ -42,28 +51,23 @@ private actor ScrollAssembly {
     func accept(_ sample: ScrollCaptureSource.Sample) -> Update {
         let progress = stitcher.append(sample.image, reference: sample.reference)
         if progress == .appended { lastGrowth = .now }
-        if progress != .unchanged { revision += 1 }
+        if progress != .unchanged {
+            prepared = nil
+            revision += 1
+        }
         return snapshot(progress)
     }
 
     func cut(at expected: Int) -> Update? {
         guard revision == expected, stitcher.cutAtView() > 0 else { return nil }
+        prepared = nil
         revision += 1
         return snapshot()
     }
 
-    func finish(columns: Range<Int>?) -> (CGImage, Data)? {
-        guard let image = stitcher.takeResult(columns: columns) else { return nil }
-        guard let png = Self.encode(image) else { return nil }
-        return (image, png)
-    }
-
-    static func encode(_ image: CGImage) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return data as Data
+    func finish(columns: Range<Int>?) -> PinPicture? {
+        if columns == nil, let prepared { return prepared }
+        return stitcher.takeResult(columns: columns).map(PinPicture.init(cgImage:))
     }
 }
 
@@ -99,6 +103,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private var requested: Output?
     private var clipboardVersion: Int?
     private var waitingForOverlap = false
+    private var lastChange = ContinuousClock.now
     private var activeAssembly: ScrollAssembly?
     private var cutRevision: Int?
     private var lastDirection = ScrollAutoController.Direction()
@@ -123,12 +128,13 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private var savePanel: NSSavePanel?
     private var original: CaptureImage?
     private var annotations = CaptureAnnotations()
-    private var output: (image: CGImage, png: Data)?
+    private var output: PinPicture?
     private var previewNotice: String?
     private weak var viewport: CaptureImageViewport?
-    var onAutomaticSave: ((CGImage, Data) -> Void)?
+    var onAutomaticSave: ((CGImage, PreparedPNG) -> Void)?
     var onExport: (() -> Void)?
     private var sampling: Task<Void, Never>?
+    private var copyTask: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
     private var renderCancelled: Locked<Bool>?
     private var isSaving = false
@@ -328,6 +334,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                         guard let assembly else { throw ScrollCaptureError.noImage }
                         let initial = await assembly.snapshot()
                         try Task.checkCancellation()
+                        lastChange = .now
                         activeAssembly = assembly
                         status.thumbnail = initial.thumbnail
                         loading = initial.loading
@@ -349,6 +356,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                         auto?.observe(progress, shift: update.shift, loading: loading,
                                       capturedAt: frame.capturedAt, now: ProcessInfo.processInfo.systemUptime)
                     }
+                    if progress != .unchanged { lastChange = .now }
                     overlap.recordFrame(progress)
                     waitingForOverlap = progress == .noOverlap
                     if status.height != height { status.height = height }
@@ -436,16 +444,38 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         clearWarning()
         status.message = L("正在生成长图…")
         // 保留点击完成时仍在输出的帧。停止供帧后，消费循环会处理完已缓存的帧。
+        let began = ContinuousClock.now
+        let settled = began - lastChange >= .milliseconds(120)
+        let drain = Duration.milliseconds(settled ? 70 : 120)
+        let encodeEarly = settled && action == .copy && !status.trimSidebars && !waitingForOverlap
         finishDelay = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            // 只在末帧未接上或刚截到疑似占位图时短暂等待重绘。等待有固定上限。
-            let loading = await self?.activeAssembly?.mayBeLoading() ?? false
-            guard !Task.isCancelled else { return }
-            if self?.waitingForOverlap == true || loading {
-                self?.status.message = L("正在等待画面加载，自动接续中…")
-                do { try await Task.sleep(for: .milliseconds(580)) } catch { return }
+            // 已静止的画面也留两帧给合成器。滚动中则等到最后一次变化后安静 70ms，
+            // 最多排空 220ms。失配或占位图单独保留原来的 700ms 加载预算。
+            if encodeEarly { await self?.activeAssembly?.prepareCopy() }
+            var awaitingRepaint = false
+            var delay = max(.zero, (began + drain) - ContinuousClock.now)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard let self, let assembly = self.activeAssembly else { return }
+                let loading = await assembly.mayBeLoading()
+                guard !Task.isCancelled, self.activeAssembly === assembly else { return }
+                let now = ContinuousClock.now
+                let elapsed = now - began
+                delay = .milliseconds(35)
+                if self.waitingForOverlap || loading {
+                    if !awaitingRepaint {
+                        self.status.message = L("正在等待画面加载，自动接续中…")
+                        awaitingRepaint = true
+                    }
+                    if elapsed < .milliseconds(700) { continue }
+                } else {
+                    let quiet = now - self.lastChange
+                    let limit = Duration.milliseconds(awaitingRepaint ? 700 : 220)
+                    if elapsed < limit && quiet < .milliseconds(70) { continue }
+                }
+                self.stopSource()
+                return
             }
-            self?.stopSource()
         }
     }
 
@@ -460,7 +490,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         guard let output, let requested else { return }
         switch requested {
         case .preview:
-            present(output.image)
+            present(output.cgImage)
         case .copy:
             guard clipboardVersion == clipboard.pasteboard.changeCount else {
                 offerResult(L("剪贴板有新内容。再次点复制可替换。"))
@@ -518,7 +548,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             copyOutput()
             return true
         case (KeyCode.s, .command), (KeyCode.s, .control):
-            if let data = output?.png { save(data) }
+            if let png = output?.encoded { save(png) }
             return true
         case (KeyCode.f3, []):
             pinOutput()
@@ -535,10 +565,37 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     }
 
     private func copyOutput() {
-        guard !isSaving, let data = output?.png else { return }
-        if clipboard.copy(data) {
+        guard !isSaving, copyTask == nil, let output else { return }
+        let count = clipboard.pasteboard.changeCount
+        // 长图可能接近像素上限。预览可立即操作，但编码成功前保留原剪贴板及可重试的画面。
+        if output.encoded.isComplete {
+            commitCopy(output, count: count)
+            return
+        }
+        copyTask = Task { [weak self] in
+            _ = await Task.detached(priority: .userInitiated) { output.encoded.data() != nil }.value
+            guard let self, !Task.isCancelled else { return }
+            self.copyTask = nil
+            self.commitCopy(output, count: count)
+        }
+    }
+
+    private func commitCopy(_ output: PinPicture, count: Int) {
+        guard self.output?.encoded === output.encoded, !isSaving else { return }
+        guard clipboard.pasteboard.changeCount == count else {
+            if preview == nil { offerResult(L("剪贴板有新内容。再次点复制可替换。")) }
+            else { NSSound.beep() }
+            return
+        }
+        guard output.encoded.data() != nil else {
+            self.output = PinPicture(cgImage: output.cgImage)
+            if preview == nil { offerResult(L("复制失败，请重试或从预览保存。")) }
+            else { NSSound.beep() }
+            return
+        }
+        if clipboard.copy(output.encoded) {
             if shutterSound { FeedbackSound.shared.playShutter() }
-            if let output = self.output { onAutomaticSave?(output.image, output.png) }
+            onAutomaticSave?(output.cgImage, output.encoded)
             onExport?()
             onClose()
         } else if preview == nil {
@@ -549,9 +606,9 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     }
 
     private func pinOutput() {
-        guard !isSaving, let output, let picture = PinPicture(cgImage: output.image, png: output.png) else { return }
+        guard !isSaving, let picture = output else { return }
         if ScreenPins.shared.show(picture, pasteboard: clipboard.pasteboard) != nil {
-            if let output = self.output { onAutomaticSave?(output.image, output.png) }
+            onAutomaticSave?(picture.cgImage, picture.encoded)
             onExport?()
             onClose()
         }
@@ -560,15 +617,17 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private func showOutput(position: CGFloat = 0) {
         guard let preview, let output else { return }
         preview.title = L("长截图预览")
-        preview.contentView = NSHostingView(rootView: ScrollCapturePreview(image: output.image, message: previewNotice,
+        preview.contentView = NSHostingView(rootView: ScrollCapturePreview(image: output.cgImage, message: previewNotice,
             position: position, attach: { [weak self] in self?.viewport = $0 },
             edit: { [weak self] in self?.edit() }, copy: { [weak self] in self?.copyOutput() },
             save: { [weak self] in
-                if let self, let data = self.output?.png { save(data) }
+                if let self, let png = self.output?.encoded { save(png) }
             }, pin: { [weak self] in self?.pinOutput() }))
     }
 
     private func edit() {
+        copyTask?.cancel()
+        copyTask = nil
         guard !isSaving, let preview, let original, let frame = preview.contentView?.bounds else { return }
         let editor = LongCaptureEditor(photo: original, annotations: annotations, frame: frame, position: viewport?.position ?? 0,
             onDone: { [weak self] in self?.apply($0) }, onBack: { [weak self] in
@@ -593,12 +652,11 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         let cancelled = Locked(false)
         renderCancelled = cancelled
         renderTask = Task {
-            let rendered = await Task.detached(priority: .userInitiated) { () -> (CGImage, Data)? in
+            let rendered = await Task.detached(priority: .userInitiated) { () -> CGImage? in
                 guard !cancelled.get(),
                       let image = original.render(original.bounds, marks: changes.marks),
-                      !cancelled.get(),
-                      let data = ScrollAssembly.encode(image) else { return nil }
-                return (image, data)
+                      !cancelled.get() else { return nil }
+                return image
             }.value
             guard !cancelled.get(), !Task.isCancelled, self.preview === preview, preview.contentView === editor else { return }
             renderTask = nil
@@ -608,13 +666,15 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                 _ = await NSAlert(error: ScrollCaptureError.noImage).beginSheetModal(for: preview)
                 return
             }
-            output = rendered
+            output = PinPicture(cgImage: rendered)
             annotations = changes
             showOutput(position: editor.scroller.position)
         }
     }
 
-    private func save(_ png: Data) {
+    private func save(_ png: PreparedPNG) {
+        copyTask?.cancel()
+        copyTask = nil
         guard let preview, savePanel == nil, !isSaving else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
@@ -625,7 +685,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                 panel.directoryURL = directory
             }
         }
-        let pxSize = output.map { CGSize(width: $0.image.width, height: $0.image.height) } ?? .zero
+        let pxSize = output?.pixels ?? .zero
         let stem = CaptureFileNameTemplate.formatStem(
             filenameTemplate,
             pixelSize: pxSize,
@@ -646,7 +706,11 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             let playsShutter = shutterSound
             Task {
                 let error: Error? = await Task.detached(priority: .userInitiated) {
-                    do { try png.write(to: url, options: .atomic); return nil }
+                    do {
+                        guard let data = png.data() else { throw ScrollCaptureError.noImage }
+                        try data.write(to: url, options: .atomic)
+                        return nil
+                    }
                     catch { return error }
                 }.value
                 self.isSaving = false
@@ -678,6 +742,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         FrontAppTracker.shared.scrollingCaptureActive.set(false)
         isSaving = false
         retry = nil
+        copyTask?.cancel()
+        copyTask = nil
         sampling?.cancel()
         sampling = nil
         renderCancelled?.set(true)

@@ -171,6 +171,7 @@ final class ScreenCaptureController: NSObject {
     private var isSaving = false
     private var activatedForSave = false
     private var isRecognizingText = false
+    private var codeTask: Task<Void, Never>?
     private var ocrCancelled: Locked<Bool>?
     private var previousApp: NSRunningApplication?
     private var notice: NSPanel?
@@ -390,6 +391,10 @@ final class ScreenCaptureController: NSObject {
         canvas.onCopy = { [weak self, weak canvas] in
             if let canvas { self?.copy(canvas) }
         }
+        canvas.imagePasteboard = pasteboard
+        canvas.onReadCodes = { [weak self, weak canvas] in
+            if let canvas { self?.readCodes(canvas) }
+        }
         canvas.onCopyText = { [weak self, weak canvas] in
             if let canvas { self?.copyText(canvas) }
         }
@@ -436,8 +441,8 @@ final class ScreenCaptureController: NSObject {
             ) { [weak self] in
                 if self?.session == token { self?.cancel() }
             }
-            capture.onAutomaticSave = { [weak self] image, data in
-                self?.automaticSave(for: image)?.save(PreparedPNG(data: data)) { [weak self] in self?.autoSaveFailed() }
+            capture.onAutomaticSave = { [weak self] image, encoded in
+                self?.automaticSave(for: image)?.save(encoded) { [weak self] in self?.autoSaveFailed() }
             }
             capture.onExport = { [weak self] in self?.rememberRegion(remembered) }
             scrolling = capture
@@ -716,6 +721,8 @@ final class ScreenCaptureController: NSObject {
     }
 
     private func hidePanels() {
+        codeTask?.cancel()
+        codeTask = nil
         if panels.contains(where: \.isVisible) {
             let changes = panels.reduce(0) { $0 + $1.canvas.hoverChanges }
             Log.capture.notice("capture.hide pointerEvents=\(self.pointerEvents, privacy: .public) hoverChanges=\(changes, privacy: .public) axAnswers=\(self.axAnswers, privacy: .public) axFailures=\(self.axFailures, privacy: .public)")
@@ -741,6 +748,7 @@ final class ScreenCaptureController: NSObject {
     /// 屏幕参数变化、切换桌面或休眠时，只取消依赖当前冻结屏幕或实时取帧的阶段；
     /// 保存对话框、异步写盘阶段、已完成的长截图预览/标注窗口、以及后台文字识别不受影响。
     @objc private func cancelScreenBoundCapture() {
+        FrozenScreen.invalidateDisplays()
         guard session != nil else { return }
         if savePanel != nil || isSaving || isRecognizingText { return }
         if let scrolling {
@@ -810,6 +818,47 @@ final class ScreenCaptureController: NSObject {
             rememberCaptureHistory(snapshot)
         } else {
             toast(L("未能写入剪贴板"))
+        }
+    }
+
+    private func readCodes(_ canvas: CaptureCanvas) {
+        guard codeTask == nil, let token = session, let image = output(canvas) else { return }
+        let count = pasteboard.changeCount
+        let photoID = canvas.photo.id, rect = canvas.selection, marks = canvas.marks
+        let shape = canvas.polygon, radius = canvas.cornerRadius, cursor = canvas.showsCapturedCursor
+        canvas.showNotice(L("正在识别二维码和条码…"))
+        codeTask = Task { [weak self, weak canvas] in
+            let values = await Task.detached(priority: .userInitiated) {
+                try? CaptureCodes.read(image)
+            }.value
+            guard let self, !Task.isCancelled, self.session == token else { return }
+            self.codeTask = nil
+            guard let canvas, let window = canvas.window, window.isVisible, !canvas.isDragging,
+                  canvas.photo.id == photoID, canvas.selection == rect, canvas.marks == marks,
+                  canvas.polygon == shape, canvas.cornerRadius == radius, canvas.showsCapturedCursor == cursor,
+                  !canvas.isEditingText, !canvas.isEditingSize, !canvas.isPlacingAnchors else { return }
+            guard let values else { canvas.showNotice(L("识别失败，请重试")); return }
+            guard let first = values.first else { canvas.showNotice(L("选区内未发现二维码或条码")); return }
+            // 仅由用户明确选择的内容写入纯文本，不自动打开链接。
+            let copy: (String) -> Void = { [weak self, weak canvas] text in
+                guard let self, let canvas, self.session == token, canvas.window?.isVisible == true else { return }
+                guard self.pasteboard.changeCount == count else {
+                    canvas.showNotice(L("剪贴板已更改，请重新识别"))
+                    return
+                }
+                let item = NSPasteboardItem()
+                item.setString(text, forType: .string)
+                if self.write(item) { canvas.showNotice(L("已复制码内容")) }
+            }
+            if values.count == 1 { copy(first); return }
+            let menu = NSMenu()
+            for (index, value) in values.enumerated() {
+                let title = value.prefix(54).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                menu.addItem(ActionMenuItem("\(index + 1)  \(title)\(value.count > 54 ? "…" : "")") { copy(value) })
+            }
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem(L("复制全部码内容")) { copy(values.joined(separator: "\n")) })
+            menu.popUp(positioning: nil, at: window.mouseLocationOutsideOfEventStream, in: canvas)
         }
     }
 

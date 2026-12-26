@@ -113,8 +113,11 @@ final class CaptureLoupe: NSView {
     var displayedColor: String? { sample == nil ? nil : valueLabel.stringValue }
     var displayedCoords: String { coordsLabel.stringValue }
 
+    private weak var sampledImage: CGImage?
+
     func updateSample(image: CGImage, pixel: CGPoint) {
-        guard sample?.pixel != pixel else { return }
+        guard sampledImage !== image || sample?.pixel != pixel else { return }
+        sampledImage = image
         sample = CaptureLoupeSample(image: image, pixel: pixel, scratchContext: sampleContext)
     }
 

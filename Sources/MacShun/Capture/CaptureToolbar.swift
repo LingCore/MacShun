@@ -110,7 +110,7 @@ final class CaptureToolbar: NSView {
         }
         let primaryOrder: [CaptureMark.Kind] = [.rectangle, .arrow, .pen, .mosaic, .text, .number]
         let tools = document
-            ? CaptureMark.Kind.allCases.map(toolButton) + [eraserButton]
+            ? CaptureMark.Kind.allCases.filter { $0 != .picture }.map(toolButton) + [eraserButton]
             : primaryOrder.map(toolButton)
         groups.append(document ? [select] + tools : tools)
         if document { groups.append(styleButtons) }

@@ -1387,3 +1387,14 @@
 "自动滚动需要辅助功能权限，仍可手动滚动。" = "Auto-scroll needs Accessibility access. You can still scroll manually.";
 "正在自动滚动，移动鼠标或手动滚动即可停止。" = "Auto-scrolling. Move the pointer or scroll manually to stop.";
 "自动滚动已停止，可手动滚动或复制。" = "Auto-scroll stopped. Scroll manually or copy the image.";
+
+"复制二维码 / 条码内容" = "Copy QR / barcode text";
+"粘贴图片" = "Paste image";
+"剪贴板里没有可粘贴的图片" = "No image to paste from the clipboard";
+"正在识别二维码和条码…" = "Scanning for QR codes and barcodes…";
+"识别失败，请重试" = "Scan failed. Try again.";
+"选区内未发现二维码或条码" = "No QR code or barcode in the selection";
+"剪贴板已更改，请重新识别" = "Clipboard changed. Scan again.";
+"已复制码内容" = "Code text copied";
+"复制全部码内容" = "Copy all code text";
+"画布图片已达内存上限" = "Image memory limit reached for this canvas";

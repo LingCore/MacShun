@@ -33,8 +33,19 @@ struct PinPicture {
         pixels = CGSize(width: cg.width, height: cg.height)
     }
 
-    static func read(_ pasteboard: NSPasteboard) -> PinPicture? {
+    @MainActor static func read(_ pasteboard: NSPasteboard) -> PinPicture? {
         if let data = pasteboard.data(forType: .png), let picture = PinPicture(png: data) { return picture }
+        guard let cg = readImage(pasteboard), let data = CaptureImage.pngData(cg) else { return nil }
+        return PinPicture(cgImage: cg, png: data)
+    }
+
+    /// 画布粘贴只需要像素，避免再同步编码一份 PNG。
+    @MainActor static func readImage(_ pasteboard: NSPasteboard, maxSide: Int? = nil) -> CGImage? {
+        if let maxSide, let type = pasteboard.availableType(from: [.png, .tiff, .init(UTType.jpeg.identifier)]),
+           let data = pasteboard.data(forType: type),
+           let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            return orientedCGImage(from: source, maxSide: maxSide)
+        }
         let image: NSImage?
         if pasteboard.types?.contains(.fileURL) == true {
             let options: [NSPasteboard.ReadingOptionKey: Any] = [
@@ -43,32 +54,32 @@ struct PinPicture {
             guard let url = (pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL])?.first,
                   url.isFileURL else { return nil }
             if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-               let cg = orientedCGImage(from: source),
-               let data = CaptureImage.pngData(cg) {
-                return PinPicture(cgImage: cg, png: data)
-            }
+               let cg = orientedCGImage(from: source, maxSide: maxSide) { return cg }
+            guard maxSide == nil else { return nil }
             image = NSImage(contentsOf: url)
         } else {
+            guard maxSide == nil else { return nil }
             image = NSImage(pasteboard: pasteboard)
         }
-        guard let cg = image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let data = CaptureImage.pngData(cg) else { return nil }
-        return PinPicture(cgImage: cg, png: data)
+        return image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 
     /// 按 EXIF 方向解码文件图片，避免竖拍照片贴到屏幕后倒转。
-    private static func orientedCGImage(from source: CGImageSource) -> CGImage? {
+    private static func orientedCGImage(from source: CGImageSource, maxSide: Int? = nil) -> CGImage? {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let orientation = (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1
-        if orientation == 1 {
-            return CGImageSourceCreateImageAtIndex(source, 0, nil)
-        }
         let width = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
         let height = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        if orientation == 1, maxSide == nil { return CGImageSourceCreateImageAtIndex(source, 0, nil) }
         var options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
         ]
+        if let maxSide {
+            guard width > 0, height > 0 else { return nil }
+            options[kCGImageSourceThumbnailMaxPixelSize] = min(maxSide, max(width, height))
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
         if max(width, height) > 0 {
             options[kCGImageSourceThumbnailMaxPixelSize] = max(width, height)
         }

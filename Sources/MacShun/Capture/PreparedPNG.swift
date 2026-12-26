@@ -44,6 +44,12 @@ final class PreparedPNG: NSObject, NSPasteboardItemDataProvider, @unchecked Send
         condition.unlock()
     }
 
+    var isComplete: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return completed
+    }
+
     func data() -> Data? {
         if let image = claim() { Self.requested.async { self.encode(image) } }
         condition.lock()

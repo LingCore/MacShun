@@ -85,7 +85,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     private var anchorHint: String {
         L("点击添加锚点 · Shift 吸附 15° · 点首点或按 Enter 闭合 · Delete 撤回 · Esc 退出")
     }
-    private(set) var annotations: CaptureAnnotations
+    private(set) var annotations: CaptureAnnotations {
+        didSet { drawingCache = nil }
+    }
+    private var drawingCache: CaptureDrawingCache?
+    private var strokePreview = CaptureStrokePreview()
     var marks: [CaptureMark] { annotations.marks }
     let isDocument: Bool
     private var selectedMark: Int?
@@ -159,15 +163,21 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case moveSelectionVertex(Int, CapturePolygon)
         case moveMark(Int, CaptureMark, vertex: Int? = nil)
         case resizeTextBox(Int, CaptureMark, TextEdge)
+        case resizePicture(Int, CaptureMark, CaptureSelectionHandle)
 
         var annotationIndex: Int? {
             switch self {
-            case .moveMark(let index, _, _), .resizeTextBox(let index, _, _): index
+            case .moveMark(let index, _, _), .resizePicture(let index, _, _), .resizeTextBox(let index, _, _): index
             default: nil
             }
         }
     }
-    private var drag: Drag?
+    private var drag: Drag? {
+        didSet {
+            strokePreview = CaptureStrokePreview()
+            drawingCache = nil
+        }
+    }
     var isDragging: Bool { drag != nil }
     private var nudgedWhileSelecting = false
     private var start = CGPoint.zero
@@ -176,6 +186,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onPointerEntered: (() -> Void)?
     var onCopy: (() -> Void)?
     var onCopyText: (() -> Void)?
+    var onReadCodes: (() -> Void)?
+    var imagePasteboard: NSPasteboard = .general
     var onCopyColor: (() -> Void)?
     var canSampleDisplay: (() -> Bool)?
     var onNudgePointer: ((_ dx: Int, _ dy: Int) -> Void)?
@@ -546,7 +558,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let w = min(bounds.width - 32, ceil(noticeLabel.frame.width) + 24)
         let h = ceil(noticeLabel.frame.height) + 12
         noticeLabel.frame = CGRect(x: 12, y: 6, width: max(1, w - 24), height: max(1, h - 12)).integral
-        noticeView.frame = CGRect(x: floor((bounds.width - w) / 2), y: 24, width: w, height: h).integral
+        var frame = CGRect(x: floor((bounds.width - w) / 2), y: 24, width: w, height: h).integral
+        if !dimensions.isHidden, dimensions.frame.insetBy(dx: -6, dy: -6).intersects(frame) {
+            frame.origin.y = max(6, dimensions.frame.minY - h - 8)
+        }
+        noticeView.frame = frame
         noticeView.isHidden = false
         let work = DispatchWorkItem { [weak self] in self?.dismissNotice() }
         noticeHideWork = work
@@ -807,6 +823,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             .init(keys: ["1–9"], label: L("标注工具")),
             .init(keys: ["F"], label: L("尺寸 / 锁比例")),
             .init(keys: ["⇧C"], label: L("识别选区文字")),
+            .init(keys: ["Q"], label: L("复制二维码 / 条码内容")),
+            .init(keys: ["⌘V"], label: L("粘贴图片")),
             .init(keys: ["Enter"], label: L("复制图片")),
             .init(keys: ["⌘S"], label: L("保存（⇧⌘S 另存为）")),
             .init(keys: ["F3"], label: L("贴到屏幕")),
@@ -958,10 +976,32 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         if !visibleSpotlights.isEmpty {
             CaptureMark.drawSpotlights(visibleSpotlights, within: area, in: ctx)
         }
-        for (i, mark) in marks.enumerated() where i != editingIndex && i != draggedMark && !erasingIndices.contains(i) && mark.kind != .spotlight {
-            if mark.selectionBounds.intersects(dirtyRect) { mark.draw(in: ctx, backdrop: photo) }
+        if draft != nil, editingIndex == nil, !isErasing, !marks.isEmpty {
+            let scale = hypot(ctx.ctm.a, ctx.ctm.b)
+            var rect = (isDocument ? visibleRect.intersection(area) : area).integral
+            if !rect.isEmpty, scale > 0 {
+                rect.size.width = ceil(rect.width * scale) / scale
+                rect.size.height = ceil(rect.height * scale) / scale
+            }
+            if drawingCache?.rect != rect || drawingCache?.scale != scale {
+                drawingCache = CaptureDrawingCache(rect: rect, scale: scale, marks: marks, excluding: draggedMark, photo: photo)
+            }
         }
-        if let draft, draft.kind != .spotlight { draft.draw(in: ctx, backdrop: photo) }
+        if let drawingCache, draft != nil {
+            ctx.draw(drawingCache.image, in: drawingCache.rect)
+        } else {
+            for (i, mark) in marks.enumerated() where i != editingIndex && i != draggedMark && !erasingIndices.contains(i) && mark.kind != .spotlight {
+                if mark.selectionBounds.intersects(dirtyRect) { mark.draw(in: ctx, backdrop: photo) }
+            }
+        }
+        if let draft, draft.kind != .spotlight {
+            var path: CGPath?
+            if case .mark(let kind, _) = drag, kind.isFreehand {
+                let margin = draft.effectiveStrokeWidth / 2 + 2 * screenPoint
+                path = strokePreview.path(for: draft.freehandPoints, intersecting: dirtyRect.insetBy(dx: -margin, dy: -margin))
+            }
+            draft.draw(in: ctx, backdrop: photo, previewPath: path)
+        }
         if let anchorPoints {
             drawAnchors(anchorPoints, in: ctx)
         } else if !polylineNodes.isEmpty {
@@ -970,6 +1010,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             drawVertices(selectedPolygon.vertices, color: NSColor.systemBlue.cgColor, in: ctx, activeIndex: selectedAnnotationNode)
         } else if let selectedLine = editableLine {
             drawLineHandles(draft ?? selectedLine, in: ctx)
+        } else if let mark = selectedAnnotation, mark.kind == .picture {
+            let box = (draft ?? mark).bounds
+            let color = NSColor.systemBlue.cgColor
+            ctx.setStrokeColor(color)
+            ctx.setLineWidth(screenPoint)
+            ctx.stroke(box)
+            drawVertices([box.origin, CGPoint(x: box.maxX, y: box.minY), CGPoint(x: box.minX, y: box.maxY),
+                          CGPoint(x: box.maxX, y: box.maxY)], color: color, in: ctx)
         } else if let box = editableTextBox, drag == nil || draft?.kind == .text {
             drawTextBoxHandles((draft ?? box).bounds, in: ctx)
         } else if let i = selectedMark, marks.indices.contains(i), editingIndex == nil, drag == nil,
@@ -1559,6 +1607,48 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         return marks[selectedMark]
     }
 
+    private func pictureCorner(at point: CGPoint) -> CaptureSelectionHandle? {
+        guard let mark = selectedAnnotation, mark.kind == .picture else { return nil }
+        let reach = min(7 * screenPoint, min(mark.bounds.width, mark.bounds.height) / 3)
+        guard let hit = CaptureSelectionGeometry.handle(at: point, in: mark.bounds, reach: reach),
+              hit.isCorner else { return nil }
+        return hit
+    }
+
+    private func pastePicture() {
+        guard let selection, !selection.isEmpty else { return }
+        let pixels = photo.pixelRect(selection)
+        let budget = annotations.availablePictureBytes
+        let maxSide = min(Int(max(pixels.width, pixels.height)), Int(sqrt(Double(budget / 4))))
+        guard maxSide > 0 else { showNotice(L("画布图片已达内存上限")); return }
+        guard let image = PinPicture.readImage(imagePasteboard, maxSide: maxSide) else {
+            showNotice(L("剪贴板里没有可粘贴的图片"))
+            return
+        }
+        guard image.bytesPerRow <= budget / max(1, image.height) else {
+            showNotice(L("画布图片已达内存上限"))
+            return
+        }
+        let target = isDocument ? selection.intersection(visibleRect) : selection
+        guard !target.isEmpty else { return }
+        let scale = min(photo.size.width / CGFloat(photo.image.width),
+                        target.width * 0.7 / CGFloat(image.width), target.height * 0.7 / CGFloat(image.height))
+        let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        let center = pointer.flatMap { target.contains($0) && containsSelection($0) ? $0 : nil }
+            ?? CGPoint(x: target.midX, y: target.midY)
+        let x = min(max(target.minX, center.x - size.width / 2), target.maxX - size.width)
+        let y = min(max(target.minY, center.y - size.height / 2), target.maxY - size.height)
+        let mark = CaptureMark(kind: .picture, start: CGPoint(x: x, y: y),
+                               end: CGPoint(x: x + size.width, y: y + size.height), picture: image)
+        stopRedaction()
+        tool = nil
+        isErasing = false
+        selectedAnchor = nil
+        annotations.change { $0.append(mark) }
+        selectedMark = marks.indices.last
+        refresh()
+    }
+
     private func textEdge(at point: CGPoint, in box: CGRect) -> TextEdge? {
         let tolerance = 7 * screenPoint
         guard point.y >= box.minY - tolerance, point.y <= box.maxY + tolerance else { return nil }
@@ -1757,13 +1847,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         switch drag {
         case .move, .moveSelectionVertex, .moveMark: return .closedHand
         case .resizeTextBox: return .resizeLeftRight
-        case .resize(_, let h): return resizeCursor(h)
+        case .resize(_, let h), .resizePicture(_, _, let h): return resizeCursor(h)
         case .select, .pendingSelect, .mark, .erase: return .crosshair
         case nil: break
         }
         guard let selection else { return .crosshair }
         if isErasing { return containsSelection(p) ? .crosshair : .arrow }
         if redaction != nil { return redactionCandidate(at: p) == nil ? .arrow : .pointingHand }
+        if let corner = pictureCorner(at: p) { return resizeCursor(corner) }
         if let mark = editableTextBox, textEdge(at: p, in: mark.bounds) != nil { return .resizeLeftRight }
         if annotationVertex(at: p) != nil || vertex(at: p, in: editableSelectionPolygon?.vertices) != nil { return .openHand }
         if let h = handle(at: p, in: selection) { return resizeCursor(h) }
@@ -1829,6 +1920,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 refresh()
                 cursor(at: start).set()
             }
+            return
+        }
+        if let index = selectedMark, let corner = pictureCorner(at: start) {
+            drag = .resizePicture(index, marks[index], corner)
+            refresh()
+            cursor(at: start).set()
             return
         }
         if event.clickCount != 2, let index = selectedMark, let mark = editableTextBox,
@@ -1975,7 +2072,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     private func updateDrag(to raw: CGPoint) {
-        let previousDraft = draft
+        let previousDraft = draft?.kind.isFreehand == true ? nil : draft
         guard let drag else { return }
         pointer = raw
         let p = CGPoint(x: min(max(0, raw.x), bounds.width), y: min(max(0, raw.y), bounds.height))
@@ -2066,6 +2163,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             let target = CGPoint(x: old.x + (raw.x - start.x), y: old.y + (raw.y - start.y))
             let updated = raw == start ? original : original.movingVertex(vertex, to: target, in: bounds, snap: snapAngles)
             if let updated { setSelectionPolygon(updated) }
+        case .resizePicture(_, let original, let corner):
+            guard let r = selection, let image = original.picture else { return }
+            let box = CaptureSelectionGeometry.resized(from: original.bounds, handle: corner,
+                delta: CGSize(width: p.x - start.x, height: p.y - start.y), in: r,
+                aspectRatio: CGFloat(image.width) / CGFloat(image.height))
+            draft = CaptureMark(kind: .picture, start: box.origin, end: CGPoint(x: box.maxX, y: box.maxY), picture: image)
         case .resizeTextBox(_, let original, let edge):
             guard let r = selection else { return }
             let box = original.bounds
@@ -2126,7 +2229,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             lastErasePoint = clamped
         case .mark(let kind, let overMark):
             guard let r = selection else { return }
-            if overMark != nil, hypot(p.x - start.x, p.y - start.y) < 3 * screenPoint {
+            if overMark != nil, !kind.isFreehand || draft == nil, hypot(p.x - start.x, p.y - start.y) < 3 * screenPoint {
                 draft = nil
                 break
             }
@@ -2134,18 +2237,31 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 let clamped = CaptureLineShape.clamped(p, in: r)
                 let strokeStyle = kind == .highlighter ? highlighterStroke : drawingStroke
                 if snapAngles {
+                    strokePreview = CaptureStrokePreview()
                     let snapped = CaptureLineShape.point(clamped, from: start, in: r, snap: true)
                     draft = CaptureMark(kind: kind, start: start, end: snapped,
                                         freehandPoints: [start, snapped], stroke: strokeStyle)
                 } else {
-                    var pts = draft?.freehandPoints ?? [start]
-                    if let last = pts.last, hypot(clamped.x - last.x, clamped.y - last.y) >= 2 * screenPoint {
-                        pts.append(clamped)
-                    } else if pts.count == 1, clamped != start {
-                        pts.append(clamped)
+                    let began = draft == nil
+                    if began {
+                        strokePreview = CaptureStrokePreview()
+                        draft = CaptureMark(kind: kind, start: start, end: clamped,
+                                            freehandPoints: [start], stroke: strokeStyle)
                     }
-                    draft = CaptureMark(kind: kind, start: start, end: clamped,
-                                        freehandPoints: pts, stroke: strokeStyle)
+                    guard let last = draft?.freehandPoints.last else { return }
+                    draft?.end = clamped
+                    if hypot(clamped.x - last.x, clamped.y - last.y) >= 2 * screenPoint ||
+                        (draft?.freehandPoints.count == 1 && clamped != start) {
+                        draft?.freehandPoints.append(clamped)
+                    } else if !began { return }
+                    if !began, let draft {
+                        let tail = draft.freehandPoints.suffix(3).reduce(CGRect.null) {
+                            $0.union(CGRect(origin: $1, size: .zero))
+                        }
+                        let margin = draft.effectiveStrokeWidth / 2 + 3 * screenPoint
+                        refresh(dirtyAnnotation: tail.insetBy(dx: -margin, dy: -margin).intersection(bounds))
+                        return
+                    }
                 }
                 break
             }
@@ -2283,7 +2399,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             }
             lastErasePoint = nil
         case .mark(let kind, let overMark):
-            if let draft, draft.start != draft.end {
+            if let draft, draft.start != draft.end || (kind.isFreehand && draft.freehandPoints.count > 2) {
                 annotations.change { $0.append(draft) }
                 selectedMark = marks.indices.last
             } else if let overMark {
@@ -2296,7 +2412,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 pathIsSpline = true
                 polylineNodes = [start]
             }
-        case .moveMark(let index, _, _), .resizeTextBox(let index, _, _):
+        case .moveMark(let index, _, _), .resizePicture(let index, _, _), .resizeTextBox(let index, _, _):
             if let draft { annotations.change { $0[index] = draft } }
         case .moveSelectionVertex(_, let original), .move(_, .some(let original)):
             if let polygon { annotations.recordPolygonChange(from: original, to: polygon) }
@@ -2715,6 +2831,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             toolbarHidden.toggle()
             showNotice(toolbarHidden ? L("已隐藏工具栏 · 按 H 恢复") : L("已显示工具栏"))
             refresh()
+        case (KeyCode.q, []) where !isDocument && mode == .image && selection != nil && drag == nil:
+            if !event.isARepeat { onReadCodes?() }
+        case (KeyCode.v, .command) where mode == .image && selection != nil && drag == nil,
+             (KeyCode.v, .control) where mode == .image && selection != nil && drag == nil:
+            if !event.isARepeat { pastePicture() }
         case (KeyCode.c, .shift) where !isDocument && mode == .image && selection != nil && drag == nil:
             guard !event.isARepeat else { break }
             onCopyText?()
@@ -2848,7 +2969,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 selection = old
             case .moveSelectionVertex(_, let original):
                 setSelectionPolygon(original)
-            case .mark, .moveMark, .resizeTextBox:
+            case .mark, .moveMark, .resizePicture, .resizeTextBox:
                 draft = nil
             case .erase:
                 erasingIndices.removeAll()

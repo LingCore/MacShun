@@ -730,6 +730,39 @@ struct ScrollStitcherTests {
         #expect(stopped == 6 && preview() == nil)
     }
 
+    @MainActor @Test func lastFrameInvalidatesEarlyCopy() async throws {
+        _ = NSApplication.shared
+        let first = try image(top: 0, height: 160)
+        let final = try image(top: 100, height: 160)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let frame = CGRect(x: -20000, y: -18000, width: 220, height: 160)
+        let photo = CaptureImage(image: first, size: frame.size)
+        let region = ScrollCaptureRegion(display: 0, screen: frame, photo: photo, selection: photo.bounds)
+        let buffer = ScrollCaptureSource.buffer(width: 220, height: 160)
+        var closed = false
+        let flow = ScrollingCapture(region: region, clipboard: CaptureClipboard(pasteboard: board)) { closed = true }
+        defer { flow.close() }
+        flow.start { _, _ in
+            ScrollCaptureSource(frames: buffer.stream, stop: {
+                buffer.continuation.yield(.init(final))
+                buffer.continuation.finish()
+            })
+        }
+        buffer.continuation.yield(.init(first))
+        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !closed && ContinuousClock.now < deadline {
+            flow.requestFinish()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(closed)
+        let bytes = try #require(board.data(forType: .png))
+        let result = try #require(NSBitmapImageRep(data: bytes)?.cgImage)
+        let expected = try image(top: 0, height: 260)
+        #expect(ScrollStitcher(result)?.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+    }
+
     @MainActor @Test func finishWaitsForPhotoAfterSuccessfulOverlap() async throws {
         _ = NSApplication.shared
         let first = try image(top: 0, height: 480)

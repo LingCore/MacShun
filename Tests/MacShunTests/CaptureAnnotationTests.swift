@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import AppKit
+import CoreImage
 import SwiftUI
 import Testing
 @testable import MacShun
@@ -67,6 +68,143 @@ struct CaptureAnnotationTests {
             try await Task.sleep(for: .milliseconds(30))
         }
         try #require(ready())
+    }
+
+
+    @Test func historySamplesSamePixelFromNewPhoto() throws {
+        _ = NSApplication.shared
+        let photo = try captureTestPhoto(width: 640, height: 420, points: CGSize(width: 640, height: 420))
+        let canvas = CaptureCanvas(photo: photo, mode: .image, windowRects: [])
+        let p = CGPoint(x: 175, y: 260)
+        #expect(canvas.colorToCopy(at: p) == "#0000FF")
+        let fill = CaptureMark(kind: .cover, start: .zero, end: CGPoint(x: 640, y: 420), fillColor: .black)
+        let other = CaptureImage(image: try #require(photo.render(photo.bounds, marks: [fill])), size: photo.size)
+        canvas.replaceSnapshot(photo: other, windowTargets: [], selection: other.bounds, polygon: nil, marks: [], isLive: false)
+        #expect(canvas.colorToCopy(at: p) == "#000000")
+        canvas.replaceSnapshot(photo: photo, windowTargets: [], selection: nil, polygon: nil, marks: [])
+        #expect(canvas.colorToCopy(at: p) == "#0000FF")
+    }
+
+    @Test func pastedPictureMovesResizesAndExports() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let photo = try captureTestPhoto(width: 1280, height: 840, points: CGSize(width: 640, height: 420))
+        let insert = try captureTestPhoto(width: 240, height: 120, points: CGSize(width: 120, height: 60))
+        let insertedPNG = try #require(CaptureImage.pngData(insert.image))
+        board.setData(insertedPNG, forType: .png)
+        let canvas = CaptureCanvas(photo: photo, mode: .image, windowRects: [])
+        let panel = NSPanel(contentRect: photo.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        panel.contentView = canvas
+        canvas.imagePasteboard = board
+        canvas.restoreRegion(photo.bounds)
+        try press(KeyCode.v, on: canvas, modifiers: .command)
+        let original = try #require(canvas.marks.first)
+        #expect(original.kind == .picture && original.bounds.size == insert.size)
+        let p = CGPoint(x: original.bounds.midX, y: original.bounds.midY)
+        try gesture(canvas, from: p, to: CGPoint(x: p.x + 40, y: p.y - 80))
+        let moved = try #require(canvas.marks.first)
+        #expect(moved.bounds == original.bounds.offsetBy(dx: 40, dy: -80))
+        let corner = CGPoint(x: moved.bounds.maxX, y: moved.bounds.maxY)
+        try gesture(canvas, from: corner, to: CGPoint(x: corner.x + 60, y: corner.y + 10))
+        let scaled = try #require(canvas.marks.first)
+        #expect(scaled.bounds.size == CGSize(width: 180, height: 90))
+        let image = try #require(photo.render(photo.bounds, marks: canvas.marks))
+        let sample = try #require(photo.pixel(at: CGPoint(x: scaled.bounds.midX, y: scaled.bounds.maxY - 10)))
+        #expect(CaptureLoupeSample(image: image, pixel: sample)?.hex == "#0000FF")
+        try press(KeyCode.z, on: canvas, modifiers: .command)
+        #expect(canvas.marks == [moved])
+        try press(KeyCode.z, on: canvas, modifiers: [.command, .shift])
+        #expect(canvas.marks == [scaled])
+        let tiny = try captureTestPhoto(width: 16, height: 16, points: CGSize(width: 8, height: 8))
+        board.clearContents()
+        board.setData(CaptureImage.pngData(tiny.image), forType: .png)
+        try press(KeyCode.v, on: canvas, modifiers: .control)
+        let icon = try #require(canvas.marks.last)
+        let center = CGPoint(x: icon.bounds.midX, y: icon.bounds.midY)
+        try gesture(canvas, from: center, to: CGPoint(x: center.x - 12, y: center.y))
+        #expect(canvas.marks.last?.bounds == icon.bounds.offsetBy(dx: -12, dy: 0))
+        #expect(canvas.annotations.availablePictureBytes == 64 * 1024 * 1024 -
+                canvas.marks.compactMap(\.picture).reduce(0) { $0 + $1.bytesPerRow * $1.height })
+    }
+
+    @Test func codeShortcutCopiesOnlyTheFinalSelection() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let text = "MacShun Test 12345"
+        let ci = CIContext()
+        func code(_ name: String) throws -> CGImage {
+            let filter = try #require(CIFilter(name: name))
+            filter.setValue(Data(text.utf8), forKey: "inputMessage")
+            let image = try #require(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+            return try #require(ci.createCGImage(image, from: image.extent))
+        }
+        let barcode = try code("CICode128BarcodeGenerator")
+        #expect(try CaptureCodes.read(barcode) == [text])
+        let qr = try code("CIQRCodeGenerator")
+        let size = CGSize(width: 680, height: 440)
+        let bounds = CGRect(origin: .zero, size: size)
+        let frame = bounds.offsetBy(dx: -18000, dy: -17000)
+        let ctx = try #require(CGContext(data: nil, width: 680, height: 440, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(bounds)
+        ctx.draw(qr, in: CGRect(x: 200, y: 100, width: qr.width, height: qr.height))
+        let photo = CaptureImage(image: try #require(ctx.makeImage()), size: size)
+        let covered = CaptureMark(kind: .cover, start: .zero, end: CGPoint(x: 680, y: 440))
+        #expect(try CaptureCodes.read(#require(photo.render(bounds, marks: [covered]))).isEmpty)
+        board.clearContents()
+        board.setString("initial", forType: .string)
+        let controller = ScreenCaptureController(clipboard: CaptureClipboard(pasteboard: board),
+            freeze: { [FrozenScreen(frame: frame, photo: photo, windowRects: [])] })
+        defer { controller.cancel() }
+        controller.start(.image)
+        func canvas() -> CaptureCanvas? {
+            NSApp.windows.first { $0.isVisible && $0.frame == frame }?.contentView as? CaptureCanvas
+        }
+        try await wait { canvas() != nil }
+        let active = try #require(canvas())
+        active.restoreRegion(bounds)
+        try press(KeyCode.q, on: active)
+        try await wait { board.string(forType: .string) == text }
+        #expect(active.selection == bounds)
+        try press(KeyCode.q, on: active)
+        board.clearContents()
+        board.setString("newer", forType: .string)
+        try await wait {
+            active.subviews.flatMap(\.subviews).compactMap { $0 as? NSTextField }
+                .contains { $0.stringValue == L("剪贴板已更改，请重新识别") }
+        }
+        #expect(board.string(forType: .string) == "newer")
+    }
+
+    @Test func incrementalStrokeMatchesWholePathAtCrossings() throws {
+        var preview = CaptureStrokePreview()
+        var points: [CGPoint] = []
+        let rect = CGRect(x: 107, y: 104, width: 43, height: 48)
+        for i in 0..<600 {
+            let t = Double(i) * 0.04
+            points.append(CGPoint(x: 128 + sin(t) * 100, y: 128 + sin(2 * t) * 100))
+            guard i == 159 || i == 599 else { continue }
+            let candidate = preview.path(for: points, intersecting: rect.insetBy(dx: -20, dy: -20))
+            let path = try #require(candidate)
+            let mark = CaptureMark(kind: .highlighter, start: points[0], end: points[i], freehandPoints: points)
+            func pixels(_ path: CGPath?) throws -> Data {
+                let ctx = try #require(CGContext(data: nil, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                ctx.clip(to: rect)
+                mark.draw(in: ctx, previewPath: path)
+                return Data(bytes: try #require(ctx.data), count: ctx.bytesPerRow * ctx.height)
+            }
+            let full = try pixels(nil)
+            #expect(try pixels(path) == full)
+        }
+        let restarted = Array(points.prefix(33))
+        let next = preview.path(for: restarted, intersecting: .infinite)
+        var fresh = CaptureStrokePreview()
+        let expected = fresh.path(for: restarted, intersecting: .infinite)
+        #expect(next == expected)
     }
 
     @Test func redactionMatchesCommonContactsWithoutTakingPartOfAnIdentifier() {
