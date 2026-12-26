@@ -73,7 +73,10 @@ struct ScrollCaptureSource {
         config.height = region.height
         config.showsCursor = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        // 图片在两帧之间加载完时，过渡帧可能是唯一可用的重叠。每帧不超过
+        // 16 MiB 时队列能保留至少四帧；大选区沿用 30 Hz，避免内存和处理延迟陡增。
+        let smallFrame = region.width * region.height <= 4 * 1024 * 1024
+        config.minimumFrameInterval = CMTime(value: 1, timescale: smallFrame ? 60 : 30)
         let buffer = buffer(width: region.width, height: region.height)
         let receiver = ScrollFrameReceiver(width: region.width, height: region.height, frames: buffer.continuation) {
             Self.window(at: center) == target

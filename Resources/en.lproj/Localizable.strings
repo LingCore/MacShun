@@ -625,6 +625,7 @@
 "已达到长图尺寸上限，可复制已截部分。" = "Size limit reached. Copy the captured portion.";
 "取屏已停止，可复制已截部分。" = "Capture stopped. Copy the captured portion.";
 "取屏已停止：%@" = "Capture stopped: %@";
+"正在等待画面加载，自动接续中…" = "Waiting for the page to load and reconnect…";
 "正在生成长图…" = "Preparing screenshot…";
 "剪贴板有新内容。再次点复制可替换。" = "Clipboard changed. Click Copy again to replace it.";
 "复制失败，请重试或从预览保存。" = "Copy failed. Try again or save from Preview.";

@@ -180,6 +180,58 @@ struct ScrollStitcherTests {
         #expect(rule.height == 480)
     }
 
+    private func placeholder(top: Int, rows: Range<Int>) throws -> CGImage {
+        let photo = try image(top: top, height: 480)
+        let context = try #require(CGContext(data: nil, width: photo.width, height: photo.height, bitsPerComponent: 8,
+                                             bytesPerRow: photo.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(photo, in: CGRect(x: 0, y: 0, width: photo.width, height: photo.height))
+        context.setFillColor(CGColor(gray: 0.91, alpha: 1))
+        context.fill(CGRect(x: 0, y: photo.height - rows.upperBound, width: photo.width, height: rows.count))
+        return try #require(context.makeImage())
+    }
+
+    @Test func loadedImageReplacesPlaceholderWithoutChangingScrollPosition() throws {
+        var first = try #require(ScrollStitcher(try placeholder(top: 0, rows: 220..<460)))
+        #expect(first.mayBeLoading)
+        #expect(try first.append(image(top: 0, height: 480)) == .refreshed)
+        #expect(!first.mayBeLoading)
+        var gap = try #require(ScrollStitcher(try columns(body: 0, sidebar: 0)))
+        #expect(try gap.append(columns(body: 700, sidebar: 8)) == .noOverlap)
+        #expect(try gap.append(columns(body: 840, sidebar: 8)) == .noOverlap)
+        #expect(try gap.append(columns(body: 290, sidebar: 0)) == .appended)
+        #expect(gap.height == 770)
+        var stitch = try #require(ScrollStitcher(try image(top: 0, height: 480)))
+        let pending = try placeholder(top: 250, rows: 270..<460)
+        #expect(stitch.append(pending) == .appended)
+        let ready = try image(top: 250, height: 480)
+        #expect(stitch.append(ready) == .refreshed)
+        #expect(stitch.height == 730)
+        #expect(stitch.append(ready) == .unchanged)
+        #expect(try stitch.append(image(top: 620, height: 480)) == .appended)
+        let expected = try image(top: 0, height: 1100)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+    }
+
+    @Test func pictureAppearingDuringScrollUsesRemainingText() throws {
+        // 中间图片从占位符变成实图，只剩两侧文字可用于定位。
+        let photo = try image(top: 0, height: 480)
+        let context = try #require(CGContext(data: nil, width: photo.width, height: photo.height, bitsPerComponent: 8,
+                                             bytesPerRow: photo.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(photo, in: CGRect(x: 0, y: 0, width: 220, height: 480))
+        context.setFillColor(CGColor(gray: 0.95, alpha: 1))
+        context.fill(CGRect(x: 42, y: 0, width: 136, height: 160))
+        let pending = try #require(context.makeImage())
+        var stitch = try #require(ScrollStitcher(pending))
+        #expect(try stitch.append(image(top: 320, height: 480)) == .appended)
+        #expect(stitch.height == 800)
+        let expected = try image(top: 0, height: 800)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+        #expect(try stitch.append(image(top: 1120, height: 480)) == .noOverlap)
+        #expect(stitch.height == 800)
+    }
+
     @Test func repeatPatternsAndSizeLimitNeverInventRows() throws {
         var repeated = try #require(ScrollStitcher(try image(top: 0, height: 200, repeatEvery: 22)))
         #expect(try repeated.append(image(top: 7, height: 200, repeatEvery: 22)) == .noOverlap)
@@ -353,7 +405,7 @@ struct ScrollStitcherTests {
             buffer.continuation.yield(first)
             return ScrollCaptureSource(frames: buffer.stream) {
                 stopped += 1
-                if stopped >= 2 { buffer.continuation.yield(last) }
+                if (2...5).contains(stopped) { buffer.continuation.yield(last) }
                 if stopped == 5 {
                     board.clearContents()
                     board.setString("newer", forType: .string)
@@ -458,6 +510,50 @@ struct ScrollStitcherTests {
         #expect(board.string(forType: .string) == "newer")
         #expect(preview()?.image.height == 360)
         controller.cancel()
+
+        // 等待末帧的图片加载。首个失配帧不应让完成操作过早丢弃稍后抵达的画面。
+        try await start()
+        producer?.yield(last)
+        let beforeRetry = board.changeCount
+        try await Task.sleep(for: .milliseconds(100))
+        controller.finishScrolling()
+        try await Task.sleep(for: .milliseconds(250))
+        producer?.yield(middle)
+        producer?.yield(last)
+        try await waitUntil("late repaint after finish") { board.changeCount != beforeRetry }
+        let reconnected = try #require(board.data(forType: .png))
+        #expect(NSBitmapImageRep(data: reconnected)?.pixelsHigh == 360)
+        #expect(stopped == 6 && preview() == nil)
+    }
+
+    @MainActor @Test func finishWaitsForPhotoAfterSuccessfulOverlap() async throws {
+        _ = NSApplication.shared
+        let first = try image(top: 0, height: 480)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let area = CGRect(x: -19000, y: -18000, width: 220, height: 480)
+        let region = ScrollCaptureRegion(display: 0, screen: area, photo: CaptureImage(image: first, size: area.size),
+                                         selection: CGRect(origin: .zero, size: area.size))
+        let buffer = ScrollCaptureSource.buffer(width: 220, height: 480)
+        var closed = false
+        let flow = ScrollingCapture(region: region, clipboard: CaptureClipboard(pasteboard: board)) { closed = true }
+        defer { flow.close() }
+        flow.start { _, _ in
+            ScrollCaptureSource(frames: buffer.stream, stop: { buffer.continuation.finish() })
+        }
+        buffer.continuation.yield(first)
+        buffer.continuation.yield(try placeholder(top: 250, rows: 270..<460))
+        try await Task.sleep(for: .milliseconds(140))
+        flow.requestFinish()
+        try await Task.sleep(for: .milliseconds(250))
+        buffer.continuation.yield(try image(top: 250, height: 480))
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !closed && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(closed)
+        let png = try #require(board.data(forType: .png))
+        let finished = try #require(NSBitmapImageRep(data: png)?.cgImage)
+        let expected = try image(top: 0, height: 730)
+        #expect(ScrollStitcher(finished)?.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
     }
 
     @Test func regionUsesDisplayLocalPointsForScreenCaptureKit() throws {

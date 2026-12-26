@@ -7,6 +7,11 @@ import UniformTypeIdentifiers
 
 private actor ScrollAssembly {
     private var stitcher: ScrollStitcher
+    private var lastGrowth = ContinuousClock.now
+
+    func mayBeLoading() -> Bool {
+        ContinuousClock.now - lastGrowth < .milliseconds(600) && stitcher.mayBeLoading
+    }
 
     init?(_ image: CGImage) {
         guard let stitcher = ScrollStitcher(image) else { return nil }
@@ -15,7 +20,9 @@ private actor ScrollAssembly {
 
     func accept(_ image: CGImage) -> (ScrollStitcher.Progress, Int, CGImage?, Range<Int>?) {
         let progress = stitcher.append(image)
-        return (progress, stitcher.height, progress == .appended ? stitcher.thumbnail() : nil, stitcher.bodyColumns)
+        if progress == .appended { lastGrowth = .now }
+        let update = progress == .refreshed || progress == .appended
+        return (progress, stitcher.height, update ? stitcher.thumbnail() : nil, stitcher.bodyColumns)
     }
 
     func thumbnail() -> CGImage? { stitcher.thumbnail() }
@@ -66,6 +73,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     enum Output { case copy, preview }
     private var requested: Output?
     private var clipboardVersion: Int?
+    private var waitingForOverlap = false
+    private var activeAssembly: ScrollAssembly?
     private var warningDelay: Task<Void, Never>?
     private var retry: (() -> Void)?
     private let region: ScrollCaptureRegion
@@ -182,6 +191,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
 
     func start(makeSource: @escaping ScrollCaptureSource.Factory) {
         retry = { [weak self] in self?.start(makeSource: makeSource) }
+        waitingForOverlap = false
         status.canRetry = false
         status.height = region.height
         status.thumbnail = nil
@@ -210,6 +220,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                         guard let assembly else { throw ScrollCaptureError.noImage }
                         let thumbnail = await assembly.thumbnail()
                         try Task.checkCancellation()
+                        activeAssembly = assembly
                         status.thumbnail = thumbnail
                         status.message = guide
                         status.canFinish = true
@@ -218,6 +229,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                     let (progress, height, thumbnail, columns) = await current.accept(frame)
                     try Task.checkCancellation()
                     overlap.recordFrame(progress)
+                    waitingForOverlap = progress == .noOverlap
                     if status.height != height { status.height = height }
                     if let thumbnail { status.thumbnail = thumbnail }
                     // 勾选后冻结蓝框边界，最后到达的帧不能改变已确认的导出区域。
@@ -273,14 +285,14 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private func warnIfNeeded(_ overlap: ScrollCaptureOverlap) {
         guard !status.needsBacktrack else { return }
         if overlap.needsBacktrack {
-            clearWarning()
-            showWarning()
-        } else if warningDelay == nil {
-            // 静止页面可能不再出帧，不能仅靠连续失配帧数触发提示。
-            warningDelay = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-                self?.showWarning()
-            }
+            let message = L("正在等待画面加载，自动接续中…")
+            if status.message != message { status.message = message }
+        }
+        guard warningDelay == nil else { return }
+        // 图片解码期间可能连续输出很多占位帧。按时间而非帧数决定何时提示回滚。
+        warningDelay = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+            self?.showWarning()
         }
     }
 
@@ -300,6 +312,13 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         // 保留点击完成时仍在输出的帧。停止供帧后，消费循环会处理完已缓存的帧。
         finishDelay = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            // 只在末帧未接上或刚截到疑似占位图时短暂等待重绘。等待有固定上限。
+            let loading = await self?.activeAssembly?.mayBeLoading() ?? false
+            guard !Task.isCancelled else { return }
+            if self?.waitingForOverlap == true || loading {
+                self?.status.message = L("正在等待画面加载，自动接续中…")
+                do { try await Task.sleep(for: .milliseconds(580)) } catch { return }
+            }
             self?.stopSource()
         }
     }
@@ -326,6 +345,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     }
 
     private func stopSource() {
+        activeAssembly = nil
         clearWarning()
         finishDelay?.cancel()
         finishDelay = nil

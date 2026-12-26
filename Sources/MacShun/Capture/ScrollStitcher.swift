@@ -5,7 +5,7 @@ import Foundation
 
 /// 纵向滚动拼接。保留连续画布和最近定位成功的视口。只在越过画布边缘时写入像素。
 struct ScrollStitcher {
-    enum Progress: Equatable { case appended, unchanged, backtracked, noOverlap, limit }
+    enum Progress: Equatable { case appended, refreshed, unchanged, backtracked, noOverlap, limit }
     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     static let pixelLimit = 32_000_000
     static let heightLimit = 30_000
@@ -96,6 +96,7 @@ struct ScrollStitcher {
 
     private var previous: Frame
     private var priorRows: [UInt8] = []
+    private var misses = 0
     private var canvas: Data
     private var headroom = 0
     private var position = 0
@@ -308,6 +309,59 @@ struct ScrollStitcher {
         return result
     }
 
+    /// 图片刚填入占位区时，整行和高对比度锚点可能一起失效。只用同一列内唯一、
+    /// 相邻两行完全相同的局部边缘投票。新图片不参与，不能仅靠一条横线接图。
+    private func stableMatch(_ frame: Frame) -> (shift: Int, seam: Int)? {
+        let h = frame.height, step = Frame.stride
+        let maxShift = h - max(16, h / 10)
+        var votes = [Int](repeating: 0, count: 2 * h)
+        var bands = [Int](repeating: 0, count: 2 * h)
+        var hits = [(index: Int, row: Int)]()
+        for band in 0..<Frame.bands {
+            let column = band * Frame.samples
+            func key(_ rows: [UInt8], _ y: Int) -> Int? {
+                let start = y * step + column
+                var edge = 0, code = 0
+                for i in start..<(start + Frame.samples) {
+                    let value = Int(rows[i]), above = Int(rows[i - step])
+                    edge += abs(value - above)
+                    code = code &* 31 &+ (value | (above << 8))
+                }
+                return edge >= 32 ? code : nil
+            }
+            var index = [Int: Int]()
+            for y in 1..<h {
+                if let k = key(previous.rows, y) { index[k] = index[k] == nil ? y : -1 }
+            }
+            for y in 1..<h {
+                guard let k = key(frame.rows, y), let p = index[k], p > 0, p != y, abs(p - y) <= maxShift else { continue }
+                let a = y * step + column, b = p * step + column
+                guard frame.rows[a..<(a + Frame.samples)].elementsEqual(previous.rows[b..<(b + Frame.samples)]),
+                      frame.rows[(a - step)..<(a - step + Frame.samples)].elementsEqual(
+                        previous.rows[(b - step)..<(b - step + Frame.samples)]) else { continue }
+                let i = p - y + h
+                votes[i] += 1
+                bands[i] |= 1 << band
+                hits.append((i, y))
+            }
+        }
+        guard let best = votes.indices.max(by: { votes[$0] < votes[$1] }),
+              votes[best] >= 16, bands[best].nonzeroBitCount >= 2 else { return nil }
+        for i in votes.indices where i != best && votes[i] >= 4 {
+            if votes[i] * 3 >= votes[best] || (bands[i].nonzeroBitCount >= 6 && votes[i] >= 24) { return nil }
+        }
+        let rows = hits.compactMap { $0.index == best ? $0.row : nil }.sorted()
+        guard let first = rows.first, let last = rows.last, last - first >= min(24, h / 6) else { return nil }
+        let shift = best - h
+        // 侧栏单独移动不足以证明正文也滚了。若中央没有命中，必须能确认空白已填入图片。
+        let mask = bands[best]
+        let span = Int.bitWidth - mask.leadingZeroBitCount - mask.trailingZeroBitCount
+        let acrossBody = span >= Frame.bands / 3 && (mask >> 3) & 0b111111 != 0
+        guard acrossBody || fillsPlaceholder(frame, shift: shift, rows: (first - 1)..<(last + 1)) else { return nil }
+        // 取最靠近重叠区外沿的已核对行，避免在接缝前留下半张占位图。
+        return (shift, shift > 0 ? first - 1 : last + 1)
+    }
+
     private func match(_ frame: Frame) -> (shift: Int, seam: Int)? {
         if let result = documentMatch(frame) { return result }
         let points = anchors(in: frame)
@@ -440,12 +494,98 @@ struct ScrollStitcher {
         }
     }
 
+    /// 新增细节要来自原先的平坦区域，已有纹理大量消失时不能当作加载完成。
+    private func fillsPlaceholder(_ frame: Frame, shift: Int, rows: Range<Int>) -> Bool {
+        let step = Frame.stride, offset = shift * step
+        var changed = 0, oldEdges = 0, newEdges = 0
+        for y in rows.dropFirst() {
+            let start = y * step
+            for i in start..<(start + step) where abs(Int(frame.rows[i]) - Int(previous.rows[i + offset])) > 12 {
+                changed += 1
+                if abs(Int(previous.rows[i + offset]) - Int(previous.rows[i + offset - step])) > 10 { oldEdges += 1 }
+                if abs(Int(frame.rows[i]) - Int(frame.rows[i - step])) > 10 { newEdges += 1 }
+            }
+            if oldEdges > 2 * step && oldEdges * 8 > changed { return false }
+        }
+        return changed >= 96 && newEdges >= 24 && newEdges > oldEdges * 5 && oldEdges * 16 <= changed
+    }
+
+    /// 不移动视口，直接用加载好的图片补齐空白。用曾随正文移动的纹理确认位置，
+    /// 首屏尚无滚动历史时只信任中部。跨过旧接缝的区域不回写。
+    private mutating func stationaryUpdate(_ frame: Frame) -> Progress? {
+        let h = frame.height, step = Frame.stride
+        var first = h, last = 0, stable = 0, centerDetail = 0
+        var centerChanged = false
+        let center = (h / 5)..<(h - h / 5)
+        for y in 0..<h {
+            let start = y * step
+            let row = start..<(start + step)
+            if previous.rows[row].elementsEqual(frame.rows[row]) {
+                let anchor = priorRows.isEmpty ? (h / 4..<(h * 3 / 4)).contains(y) : !frame.rows[row].elementsEqual(priorRows[row])
+                if y > 0, anchor, row.contains(where: { abs(Int(frame.rows[$0]) - Int(frame.rows[$0 - step])) > 24 }) {
+                    stable += 1
+                    if center.contains(y) { centerDetail += 1 }
+                }
+            } else {
+                first = min(first, y)
+                last = y
+                if center.contains(y) { centerChanged = true }
+            }
+            if y == h / 2 && stable == 0 && first == 0 && last == y { return nil }
+        }
+        // 页顶促销条、页底浮动按钮变化，不能让静止的正文重复增长。
+        if !priorRows.isEmpty, !centerChanged, centerDetail >= max(24, h / 16) { return .unchanged }
+        guard stable >= max(16, h / 40), last - first >= 12,
+              fillsPlaceholder(frame, shift: 0, rows: first..<(last + 1)) else { return nil }
+        let stride = width * 4
+        let src = (first * stride)..<((last + 1) * stride)
+        let offset = (headroom + position) * stride
+        let dst = (offset + src.lowerBound)..<(offset + src.upperBound)
+        guard canvas[dst] == previous.pixels[src] else { return nil }
+        canvas.replaceSubrange(dst, with: frame.pixels[src])
+        previous = frame
+        return .refreshed
+    }
+
+    /// 仅在收尾时检查大块纯色区域，避免每帧都做一次占位图检测。
+    var mayBeLoading: Bool {
+        let step = Frame.stride
+        for x in [step / 4, step / 2, step * 3 / 4] {
+            var run = 0
+            for y in 1..<previous.height {
+                let i = y * step + x
+                let value = Int(previous.rows[i - step])
+                if (i - 8..<(i + 8)).allSatisfy({ abs(Int(previous.rows[$0]) - value) <= 2 }) {
+                    run += 1
+                    if run >= max(32, previous.height / 5) { return true }
+                } else { run = 0 }
+            }
+        }
+        return false
+    }
+
     mutating func append(_ image: CGImage) -> Progress {
         guard image.width == width, image.height == previous.height, let frame = Frame(image) else { return .noOverlap }
-        if frame.rows == previous.rows || hasOnlyLocalMotion(frame) { return .unchanged }
-        guard height > 0, let match = match(frame) else {
-            return hasOnlyNarrowChanges(frame) || stationaryAroundAnimation(frame) ? .unchanged : .noOverlap
+        guard height > 0 else { return .noOverlap }
+        if frame.rows == previous.rows {
+            misses = 0
+            return .unchanged
         }
+        if let update = stationaryUpdate(frame) {
+            misses = 0
+            return update
+        }
+        if hasOnlyLocalMotion(frame) { return .unchanged }
+        let ordinary = match(frame)
+        // 连续丢失重叠后，重复商品卡片可能与很早的画面对齐。再次核对不同区域的位移，
+        // 不能只凭同一套占位图清除提示。
+        let recovery = ordinary == nil || misses >= 2 ? stableMatch(frame) : nil
+        guard let match = ordinary ?? recovery, misses < 2 || recovery?.shift == match.shift else {
+            if hasOnlyNarrowChanges(frame) || stationaryAroundAnimation(frame) { return .unchanged }
+            misses = min(misses + 1, 2)
+            return .noOverlap
+        }
+        misses = 0
         let next = position + match.shift
         let above = max(0, -next), below = max(0, next + frame.height - height)
         let growth = above + below
