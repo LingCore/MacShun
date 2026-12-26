@@ -144,7 +144,10 @@ struct CaptureImage: @unchecked Sendable {
     static func pngData(_ image: CGImage) -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(destination, image, nil)
+        // 大图只从横向、纵向差分中选取无损 PNG 过滤器，减少逐行试算。
+        let filters = IMAGEIO_PNG_FILTER_SUB | IMAGEIO_PNG_FILTER_UP
+        let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: filters]]
+        CGImageDestinationAddImage(destination, image, image.height > 2_000_000 / max(1, image.width) ? options as CFDictionary : nil)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
     }

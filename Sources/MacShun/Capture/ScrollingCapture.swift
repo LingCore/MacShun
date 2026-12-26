@@ -77,6 +77,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private var output: (image: CGImage, png: Data)?
     private var previewNotice: String?
     private weak var viewport: CaptureImageViewport?
+    var onAutomaticSave: ((CGImage, Data) -> Void)?
     var onExport: (() -> Void)?
     private var sampling: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
@@ -291,6 +292,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         guard !isSaving, let data = output?.png else { return }
         if clipboard.copy(data) {
             if shutterSound { FeedbackSound.shared.playShutter() }
+            if let output = self.output { onAutomaticSave?(output.image, output.png) }
             onExport?()
             onClose()
         } else {
@@ -301,6 +303,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
     private func pinOutput() {
         guard !isSaving, let output, let picture = PinPicture(cgImage: output.image, png: output.png) else { return }
         if ScreenPins.shared.show(picture, pasteboard: clipboard.pasteboard) != nil {
+            if let output = self.output { onAutomaticSave?(output.image, output.png) }
             onExport?()
             onClose()
         }

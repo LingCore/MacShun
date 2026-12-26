@@ -191,6 +191,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     var onPolygonMarkPlacementChanged: ((Bool) -> Void)?
     var onSizePresetsChanged: (([CaptureSizePreset]) -> Void)?
     var onKeyHintsHiddenChanged: ((Bool) -> Void)?
+    var onHistoryMenu: (() -> Void)?
     var onStepCaptureHistory: ((_ older: Bool) -> Void)?
 
     init(photo: CaptureImage, mode: CaptureMode, windowRects: [CGRect], windowTargets: [CaptureWindowTarget] = [],
@@ -783,6 +784,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
                 rows.append(.init(keys: ["R"], label: L("恢复最近选区")))
             }
             if hasCaptureHistory {
+                rows.append(.init(keys: ["G"], label: L("截图历史缩略图")))
                 rows.append(.init(keys: [",", "."], label: L("翻看截图历史")))
             }
             rows.append(.init(keys: ["C"], label: L("复制色值")))
@@ -2693,6 +2695,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         case (KeyCode.f, []) where !isDocument && mode == .image && drag == nil:
             guard !event.isARepeat else { break }
             openSizePopover()
+        case (KeyCode.g, []) where !isDocument && mode == .image && drag == nil:
+            if !event.isARepeat { onHistoryMenu?() }
         case (KeyCode.comma, []) where !isDocument && mode == .image && drag == nil,
              (KeyCode.comma, .shift) where !isDocument && mode == .image && drag == nil:
             guard !event.isARepeat else { break }

@@ -140,6 +140,10 @@ enum ConfigTransfer {
                 : ""
         }
 
+        // 导入的路径可能指向共享目录，不能借配置导入自动开启截图落盘。
+        result.capture.autoSave = current.capture.autoSave && !result.capture.saveDirectory.isEmpty
+            && result.capture.saveDirectory == current.capture.saveDirectory && imported.capture.autoSave
+
         // 文件搜索：保留本机是否已首次激活，展开排除目录并按规则去重过滤非绝对路径、`/` 与 `$HOME`
         result.fileSearch.activated = current.fileSearch.activated
         let normalizedHome = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path

@@ -237,6 +237,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ContentIndex.shared.prepareForQuit()
         ContentExtractor.terminateAllHelpers()
         clipboard.stopSync()
+        // 退出前兑现本进程仍持有的截图，避免下个应用粘贴时数据提供者已不存在。
+        PreparedPNG.finishPendingCopy()
+        CaptureAutoSave.finishPending()
         ClipboardFileExport.cleanDragCache()
         if !SelfTest.isRequested { clipboard.store.saveNow() }
     }

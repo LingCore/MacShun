@@ -531,16 +531,16 @@ final class ClipboardController {
                 return
             }
             if !model.isWindowPinned { hide() }
-            ScreenPins.shared.show(picture)
+            let pin = ScreenPins.shared.show(picture)
+            if !item.isMasked && ext == "png" { pin?.useRecognizedText(item.imageText) }
             return
         }
         if item.isImageFilesOnly, let urls = item.fileURLs {
             var shown = 0
             for url in urls.prefix(6) {
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
-                      let png = CaptureImage.pngData(cg),
-                      let picture = PinPicture(cgImage: cg, png: png) else { continue }
+                      let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+                let picture = PinPicture(cgImage: cg)
                 if shown == 0 && !model.isWindowPinned { hide() }
                 ScreenPins.shared.show(picture)
                 shown += 1
@@ -1183,6 +1183,7 @@ final class ClipboardController {
         panel.onResignKey = { [weak self] in
             guard let self else { return }
             FrontAppTracker.shared.clipboardPanelActive.set(false)
+            if self.modelLoaded { self.model.cancelPendingPaste() }
             if self.modelLoaded && self.model.isWindowPinned {
                 self.hoverPreview.cancel()
                 return

@@ -20,14 +20,16 @@ struct FileNameSearch {
     var network: [NetworkSearchSnapshot] = []
     /// 用户排除的文件夹（标准路径）。仅在全局搜索时跳过，主动进入或输入具体路径时仍可访问。
     var excludedFolders: [String] = []
+    /// 多取一页时，缓存已有足够显示的行就不重新排名。
+    var visibleLimit: Int? = nil
 
-    func run(in folders: IndexedFolders, isCancelled: () -> Bool) -> Page? {
+    func run(in folders: IndexedFolders, cache: FileNameCache? = nil, isCancelled: () -> Bool) -> Page? {
         let resolvedQuery = query.resolvingScopedDirectory(in: folders)
         let active = resolvedQuery.scopedDirectory == query.scopedDirectory
             ? self
             : Self(query: resolvedQuery, limit: limit, boosts: boosts, preferredFolder: preferredFolder,
                    within: within, options: options, network: network, excludedFolders: excludedFolders)
-        guard let exact = active.matchingPage(in: folders, isCancelled: isCancelled) else { return nil }
+        guard let exact = active.matchingPage(in: folders, cache: cache, isCancelled: isCancelled) else { return nil }
         guard exact.results.isEmpty, !isCancelled(), let spoken = resolvedQuery.withHomophones() else { return exact }
         let fallback = Self(query: spoken, limit: limit, boosts: boosts, preferredFolder: preferredFolder,
                             within: within, options: options, network: network, excludedFolders: excludedFolders)
@@ -44,7 +46,7 @@ struct FileNameSearch {
         return excludedFolders.contains { SearchVolume.contains(path, under: $0) }
     }
 
-    private func matchingPage(in folders: IndexedFolders, isCancelled: () -> Bool) -> Page? {
+    private func matchingPage(in folders: IndexedFolders, cache: FileNameCache? = nil, isCancelled: () -> Bool) -> Page? {
         guard !isCancelled() else { return nil }
         let effectiveWithin: FileSearchFolder?
         if let scoped = query.scopedDirectory {
@@ -150,40 +152,68 @@ struct FileNameSearch {
             }
             return Page(results: finish(&best, preferPath: false, since: since), directory: partial ? .partial : nil)
         }
+        let key = cache.flatMap { _ in FileNameCache.Key(self) }
+        let prior = key.flatMap { cache?.lookup($0, limit: visibleLimit ?? limit, in: folders) }
+        if var rows = prior?.rows {
+            if options.showsMetadata {
+                for i in rows.indices {
+                    if i.isMultiple(of: 32), isCancelled() { return nil }
+                    rows[i].metadata = metadata(for: rows[i].path)
+                }
+            }
+            return Page(results: rows)
+        }
+        let allowed = prior?.directories
+        let collect = key?.prefix != nil
         let sources = [folders] + network.map(\.folders)
         // 对大索引分区取各自的前 limit 项，再按同一排序合并，精确匹配、历史加分和分页顺序一致。
         let workers = sources.contains { $0.fileCount >= 16_384 }
             ? min(8, ProcessInfo.processInfo.activeProcessorCount) : 1
         let partials = Locked([[FileSearchResult]]())
+        let directoryHits = Locked<Set<String>?>(collect ? [] : nil)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
             let matcher = Self(query: workers > 1 ? query.workerCopy() : query, limit: limit, boosts: boosts,
                                preferredFolder: preferredFolder, within: within, options: options, network: network,
                                excludedFolders: excludedFolders)
             var local = BestFileResults(limit: limit, byName: query.terms.isEmpty, order: options.order)
+            var matches = Set<String>()
             for source in sources {
                 for part in stride(from: worker, to: source.partitions.count, by: workers) {
                     for (offset, pair) in source.partitions[part].enumerated() {
                         if offset.isMultiple(of: 64), isCancelled() { return }
+                        if let allowed, !allowed.contains(pair.key) { continue }
                         if matcher.isExcluded(pair.key) { continue }
-                        matcher.match(pair.value, in: pair.key, using: &local, direct: false, since: since,
+                        let matched = matcher.match(pair.value, in: pair.key, using: &local, direct: false, since: since,
                                       folderMaxBoost: boostedFolders[pair.key] ?? 0, isCancelled: isCancelled)
+                        if collect, matched, matches.count <= 8192 { matches.insert(pair.key) }
                     }
                 }
             }
             let rows = local.sorted()
             partials.update { $0.append(rows) }
+            if collect {
+                directoryHits.update { all in
+                    guard let count = all?.count, count + matches.count <= 8192 else { all = nil; return }
+                    all?.formUnion(matches)
+                }
+            }
         }
         guard !isCancelled() else { return nil }
-        for rows in partials.get() {
-            for hit in rows { best.add(hit) }
+        best.mergeSorted(partials.get())
+        let page = Page(results: finish(&best, preferPath: true, since: since))
+        guard !isCancelled() else { return nil }
+        if let key {
+            cache?.save(.init(key: key, limit: limit, rows: page.results, directories: directoryHits.get()))
         }
-        return Page(results: finish(&best, preferPath: true, since: since))
+        return page
     }
 
+    @discardableResult
     private func match(_ entries: FolderEntries, in folder: String, using best: inout BestFileResults, direct: Bool,
-                       since: Double?, folderMaxBoost: Double, isCancelled: () -> Bool) {
+                       since: Double?, folderMaxBoost: Double, isCancelled: () -> Bool) -> Bool {
+        var matched = false
         let mixed = query.isPlainName && !query.terms.isEmpty && (query.terms.count > 1 || !query.filters.suffixes.isEmpty)
-        if !mixed, query.nameTerms == nil, !query.terms.isEmpty, !query.terms.allSatisfy(entries.mightMatch) { return }
+        if !mixed, query.nameTerms == nil, !query.terms.isEmpty, !query.terms.allSatisfy(entries.mightMatch) { return false }
         // 搜索范围以上的祖先目录不参与混合词匹配或相对路径加分。
         let activeScopePath = query.scopedDirectory ?? within?.path
         lazy var folderWords = activeScopePath.map { ($0 as NSString).lastPathComponent + folder.dropFirst($0.count) } ?? folder
@@ -196,6 +226,7 @@ struct FileNameSearch {
         let cancelStep = (options.needsMetadata || query.filters.needsMetadata) ? 32 : 512
 
         func add(_ i: Int, score: Double) {
+            matched = true
             let exact = (query.isPlainName || direct) && entries.hasFullName(query.fullName, at: i)
             if !exact && !best.couldAcceptPartial(maxScore: score + folderMaxBoost) { return }
             let name = entries.name(at: i)
@@ -216,6 +247,7 @@ struct FileNameSearch {
         if let alternate = query.nameTerms {
             entries.forEachMatch(alternate, depth: depth, cancelCheckInterval: cancelStep, isCancelled: isCancelled) { add($0, score: $1) }
         }
+        return matched
     }
 
     private func wordsInFolder(_ folder: String) -> [Bool] {
@@ -297,12 +329,77 @@ struct BestFileResults {
     mutating func add(_ hit: FileSearchResult) {
         guard limit > 0 else { return }
         if let cutoff, !precedes(hit, cutoff) { return }
+        merged = false
         rows.append(hit)
-        if rows.count - limit >= limit { trim() }
+        if rows.count - limit >= limit {
+            if byName && order == .relevance { selectTopNames() }
+            else { trim() }
+        }
     }
 
-    mutating func sorted() -> [FileSearchResult] {
+    // 自然排序比较代价很高。中途只选出前 limit 个，最后再排好序。
+    // 单个目录可能同时来自多个来源，遇到重复路径时回到按排名去重的通用逻辑。
+    private mutating func selectTopNames() {
+        var seen = Set<String>()
+        for row in rows where !seen.insert(row.path).inserted { trim(); return }
+        var lo = 0, hi = rows.count - 1
+        let target = limit - 1
+        for _ in 0..<16 {
+            let pivot = rows[(lo + hi) / 2]
+            var left = lo, right = hi
+            while left <= right {
+                while Self.byRelevance(rows[left], pivot, byName: true) { left += 1 }
+                while Self.byRelevance(pivot, rows[right], byName: true) { right -= 1 }
+                if left <= right {
+                    rows.swapAt(left, right)
+                    left += 1
+                    right -= 1
+                }
+            }
+            if target <= right { hi = right }
+            else if target >= left { lo = left }
+            else {
+                rows.removeLast(rows.count - limit)
+                cutoff = rows[target]
+                return
+            }
+        }
         trim()
+    }
+
+    // 每个分区已经排好序。逐对归并只比较前 limit 项，避免在最后一个线程重复排序。
+    mutating func mergeSorted(_ parts: [[FileSearchResult]]) {
+        var runs = parts.filter { !$0.isEmpty }
+        while runs.count > 1 {
+            var next: [[FileSearchResult]] = []
+            for i in stride(from: 0, to: runs.count, by: 2) {
+                guard i + 1 < runs.count else { next.append(runs[i]); break }
+                let a = runs[i], b = runs[i + 1]
+                var x = 0, y = 0
+                var paths = Set<String>()
+                var combined: [FileSearchResult] = []
+                combined.reserveCapacity(min(limit, a.count + b.count))
+                while combined.count < limit && (x < a.count || y < b.count) {
+                    let row: FileSearchResult
+                    if y == b.count || (x < a.count && precedes(a[x], b[y])) {
+                        row = a[x]; x += 1
+                    } else {
+                        row = b[y]; y += 1
+                    }
+                    if paths.insert(row.path).inserted { combined.append(row) }
+                }
+                next.append(combined)
+            }
+            runs = next
+        }
+        rows = runs.first ?? []
+        merged = true
+    }
+
+    private var merged = false
+
+    mutating func sorted() -> [FileSearchResult] {
+        if !merged { trim() }
         return rows
     }
 

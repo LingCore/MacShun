@@ -1361,3 +1361,17 @@
 "快速开始" = "Quick Start";
 "将已安装的终端设为 %@" = "Set installed terminals to %@";
 "仅在切换前台应用时生效，不影响在应用内手动临时切换中英文；密码输入框受系统安全输入保护时会自动跳过。" = "Only switches when changing the active app, so you can freely toggle input sources while typing; automatically skipped when Secure Input protects a password field.";
+
+"在当前分组内按类型筛选" = "Filter by type within this group";
+"文件夹关键词" = "Folder keyword";
+"设置文件夹关键词" = "Set Folder Keyword";
+"设置文件夹关键词…" = "Set Folder Keyword…";
+"输入关键词和空格，即可在“%@”内搜索。留空可移除。" = "Type the keyword and a space to search in “%@”. Leave it blank to remove the keyword.";
+"请使用未占用的关键词，最多 24 个字，只能包含文字、数字、短横线和下划线。" = "Choose a unique keyword of up to 24 letters, numbers, hyphens or underscores.";
+"截图历史缩略图" = "Screenshot history thumbnails";
+"返回当前画面" = "Return to current screen";
+"打开网址" = "Open Link";
+"无法自动保存截图，请检查默认保存目录" = "Couldn’t save the screenshot automatically. Check your default folder.";
+"复制或贴图时自动保存" = "Save automatically when copying or pinning";
+"请先选择默认保存目录" = "Choose a default folder first.";
+"将最终图片存到默认目录，包括长截图。" = "Save the final image, including scrolling screenshots, to the default folder.";

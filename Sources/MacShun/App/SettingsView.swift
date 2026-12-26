@@ -1156,6 +1156,12 @@ private struct CaptureSettings: View {
 
             Section {
                 captureSaveDirectoryRow
+                Toggle(isOn: $capture.autoSave) {
+                    Text(L("复制或贴图时自动保存"))
+                    Text(capture.saveDirectory.isEmpty ? L("请先选择默认保存目录") : L("将最终图片存到默认目录，包括长截图。"))
+                }
+                .settingsAnchor(.captureAutoSave)
+                .disabled(capture.saveDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 captureFilenameTemplateRow
             } header: {
                 Text(L("保存与命名"))
@@ -1192,6 +1198,7 @@ private struct CaptureSettings: View {
                 captureKeyHint("Space", L("拖动平移选区"))
                 captureKeyHint("Shift", L("正方选区，或合并多块区域"))
                 captureKeyHint("M", L("本次截图临时开关鼠标指针"))
+                captureKeyHint("G", L("截图历史缩略图"))
                 captureKeyHint(",  /  .", L("翻看最近历史截图并重新标注"))
                 captureKeyHint("?", L("显示或隐藏完整快捷键提示"))
             }
@@ -1237,7 +1244,7 @@ private struct CaptureSettings: View {
                 .buttonStyle(.chip())
                 .fixedSize()
                 if !path.isEmpty {
-                    Button { capture.saveDirectory = "" } label: {
+                    Button { capture.autoSave = false; capture.saveDirectory = "" } label: {
                         Image(systemName: "xmark").font(.caption.weight(.medium)).frame(width: 24, height: 24)
                     }
                     .buttonStyle(.chip())

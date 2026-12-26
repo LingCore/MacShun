@@ -59,8 +59,9 @@ private struct RowDescriptor {
     let logicalIndex: Int
     let item: ClipboardItem
     let groupTitle: String?
-    let previewText: String
-    let matchedImageLine: String?
+    var previewText: String
+    var matchedImageLine: String?
+    var needsSnippet = false
 }
 
 private struct RowHeightKey: Hashable {
@@ -359,6 +360,7 @@ extension ClipboardHistoryList {
         private var pastePlainByDefault = false
         private var hoveredID: UUID?
 
+        private var resultVersion: UInt64?
         private var descriptors: [RowDescriptor] = []
         private var heights: [CGFloat] = []
         private var yOrigins: [CGFloat] = []
@@ -489,7 +491,8 @@ extension ClipboardHistoryList {
             let previousKeepPlace = self.keepPlaceOnPaste
             let previousPastePlain = self.pastePlainByDefault
             let previousDisabled = self.isDisabled
-            let previousResults = descriptors.map(\.item)
+            let previousVersion = resultVersion
+            resultVersion = model.resultVersion
 
             self.environment = environment
             self.isDisabled = isDisabled
@@ -497,7 +500,7 @@ extension ClipboardHistoryList {
             self.filter = model.filter
             self.activeGroupID = model.activeGroupID
             self.sourceApp = model.sourceApp
-            self.query = model.query
+            if !model.searchPending { self.query = model.query }
             self.showToken = model.showToken
             self.selection = model.selection
             self.selectedItemID = model.selectedItem?.id
@@ -520,7 +523,7 @@ extension ClipboardHistoryList {
                 || (previousSourceApp != sourceApp)
                 || (previousQuery != query)
                 || (previousPinnedFirst != pinnedFirst)
-            let resultsChanged = previousResults != model.results
+            let resultsChanged = previousVersion != resultVersion
                 || previousFilter != filter
                 || previousGroupID != activeGroupID
                 || previousQuery != query
@@ -732,16 +735,12 @@ extension ClipboardHistoryList {
 
                 let previewText: String
                 switch item.kind {
+                case _ where item.isMasked:
+                    previewText = ""
+                    previewCache[item.id] = nil
                 case .text:
                     if !contentSearchTerms.isEmpty {
-                        let centered = TextHighlight.centeredSnippet(
-                            item.text ?? "",
-                            terms: contentSearchTerms,
-                            maxLength: 260,
-                            leadIn: 24,
-                            includePinyin: true
-                        )
-                        previewText = centered.isEmpty && item.hasFormattedExtras ? L("空白表格") : centered
+                        previewText = ""
                     } else if let cached = previewCache[item.id], cached.fingerprint == item.fingerprint {
                         previewText = cached.text
                     } else {
@@ -765,22 +764,13 @@ extension ClipboardHistoryList {
                     previewText = ""
                 }
 
-                let matchedLine: String?
-                if item.kind == .image, !contentSearchTerms.isEmpty, let text = item.imageText {
-                    let lines = text.split(whereSeparator: \.isNewline).map(String.init)
-                    matchedLine = lines.first(where: {
-                        !TextHighlight.ranges(in: $0, terms: contentSearchTerms, includePinyin: true).isEmpty
-                    }) ?? lines.first
-                } else {
-                    matchedLine = nil
-                }
-
                 newDescriptors.append(RowDescriptor(
                     logicalIndex: index,
                     item: item,
                     groupTitle: title,
                     previewText: previewText,
-                    matchedImageLine: matchedLine
+                    matchedImageLine: nil,
+                    needsSnippet: !item.isMasked && !contentSearchTerms.isEmpty && item.kind != .files
                 ))
             }
 
@@ -789,11 +779,31 @@ extension ClipboardHistoryList {
             }
             let cacheLimit = max(400, model.store.items.count * 2 + 64)
             if measuredHeights.count > cacheLimit || estimatedHeights.count > cacheLimit {
-                let liveIDs = Set(model.store.items.map(\.id)).union(activeIDs)
-                measuredHeights = measuredHeights.filter { liveIDs.contains($0.key.id) }
-                estimatedHeights = estimatedHeights.filter { liveIDs.contains($0.key.id) }
+                measuredHeights.removeAll(keepingCapacity: true)
+                estimatedHeights.removeAll(keepingCapacity: true)
             }
             descriptors = newDescriptors
+        }
+
+        // 搜索时仅在可见区域和预取区拆分正文与 OCR 行，离屏行沿用估高和原有锚点校正。
+        private func prepareSnippet(atDisplay d: Int) {
+            let i = logicalIndex(forDisplay: d)
+            guard descriptors[i].needsSnippet else { return }
+            descriptors[i].needsSnippet = false
+            let item = descriptors[i].item
+            if item.kind == .text {
+                let text = TextHighlight.centeredSnippet(item.text ?? "", terms: contentSearchTerms,
+                                                        maxLength: 260, leadIn: 24, includePinyin: true)
+                descriptors[i].previewText = text.isEmpty && item.hasFormattedExtras ? L("空白表格") : text
+            } else if let text = item.imageText {
+                let lines = text.split(whereSeparator: \.isNewline)
+                let line = lines.first {
+                    !TextHighlight.ranges(in: String($0), terms: contentSearchTerms, includePinyin: true).isEmpty
+                } ?? lines.first
+                descriptors[i].matchedImageLine = line.map {
+                    TextHighlight.centeredSnippet(String($0), terms: contentSearchTerms, maxLength: 260, includePinyin: true)
+                }
+            }
         }
 
         private func displayIndex(forLogical logicalIndex: Int) -> Int {
@@ -843,7 +853,10 @@ extension ClipboardHistoryList {
             for d in 0..<count {
                 let desc = descriptor(atDisplay: d)
                 let key = heightKey(for: desc, rowWidth: rWidth)
-                if let exact = measuredHeights[key] {
+                if desc.needsSnippet {
+                    let lines: CGFloat = desc.item.kind == .text && (desc.item.text?.utf8.count ?? 0) > 64 ? 2 : 1
+                    newHeights[d] = desc.item.kind == .image ? ClipboardRow.thumbnailSize(for: desc.item).height + 64 : 44 + lines * 17
+                } else if let exact = measuredHeights[key] {
                     newHeights[d] = exact
                 } else if let est = estimatedHeights[key] {
                     newHeights[d] = est
@@ -1041,15 +1054,13 @@ extension ClipboardHistoryList {
             var measuredAdjustments: [(displayIndex: Int, oldOriginY: CGFloat, oldHeight: CGFloat, delta: CGFloat)] = []
 
             for d in activeRange {
+                prepareSnippet(atDisplay: d)
                 let desc = descriptor(atDisplay: d)
                 let key = heightKey(for: desc, rowWidth: rWidth)
                 if let slot = activeCells[d] {
                     if forceRefreshPayloads || slot.payload.item != desc.item || slot.heightKey != key {
                         let needsMeasure = slot.heightKey != key && measuredHeights[key] == nil
                         refreshCell(slot, atDisplay: d, measureHeight: needsMeasure)
-                        if needsMeasure, let exact = measuredHeights[key], abs(exact - heights[d]) > 0.5 {
-                            measuredAdjustments.append((d, yOrigins[d], heights[d], exact - heights[d]))
-                        }
                     }
                 } else {
                     let payload = makePayload(for: desc, rowWidth: rWidth)
@@ -1064,11 +1075,11 @@ extension ClipboardHistoryList {
                         let measured = ceil(view.fittingSize.height)
                         if measured > 0, measured.isFinite {
                             measuredHeights[key] = measured
-                            if abs(measured - heights[d]) > 0.5 {
-                                measuredAdjustments.append((d, yOrigins[d], heights[d], measured - heights[d]))
-                            }
                         }
                     }
+                }
+                if let exact = measuredHeights[key], abs(exact - heights[d]) > 0.5 {
+                    measuredAdjustments.append((d, yOrigins[d], heights[d], exact - heights[d]))
                 }
             }
 

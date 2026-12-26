@@ -18,6 +18,7 @@ enum DialogFolderSource {
 struct PinnedFolderRow: View {
     let name: String
     let path: String?
+    var keyword: String? = nil
     var source: DialogFolderSource? = nil
     var finderAccessDenied = false
     let selected: Bool
@@ -45,7 +46,13 @@ struct PinnedFolderRow: View {
                         }
                     }
                     .lineLimit(1)
+                    .layoutPriority(1)
                     Spacer(minLength: 8)
+                    if let keyword {
+                        Text(keyword).font(.system(.caption, design: .monospaced))
+                            .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                            .frame(maxWidth: 108, alignment: .trailing)
+                    }
                     if let source {
                         Text(source.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     } else {

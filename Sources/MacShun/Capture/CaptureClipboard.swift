@@ -15,10 +15,11 @@ struct CaptureClipboard {
     }
 
     func copy(_ png: Data) -> Bool {
-        let item = NSPasteboardItem()
-        guard item.setData(png, forType: .png) else { return false }
-        let changeCount = pasteboard.clearContents()
-        guard pasteboard.writeObjects([item]) else { return false }
+        copy(PreparedPNG(data: png))
+    }
+
+    func copy(_ png: PreparedPNG) -> Bool {
+        guard let changeCount = png.write(to: pasteboard) else { return false }
         tracker.markCopied(changeCount)
         return true
     }

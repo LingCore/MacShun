@@ -100,20 +100,38 @@ private final class CaptureHistorySnapshot {
     let selection: CGRect
     let polygon: CapturePolygon?
     let marks: [CaptureMark]
+    private(set) var thumbnail: CGImage?
+    let outputSize: CGSize
     private var pngData: Data?
     private var fallbackImage: CGImage?
 
-    init(displayID: CGDirectDisplayID, photo: CaptureImage, selection: CGRect, polygon: CapturePolygon?, marks: [CaptureMark]) {
+    init(displayID: CGDirectDisplayID, photo: CaptureImage, selection: CGRect, polygon: CapturePolygon?,
+         marks: [CaptureMark], output: CGImage, shared: PreparedPNG?) {
+        outputSize = CGSize(width: output.width, height: output.height)
         self.displayID = displayID
         self.screenSize = photo.size
         self.selection = selection
         self.polygon = polygon
         self.marks = marks
         self.fallbackImage = photo.image
+        // 缩略图只来自最终输出，不从原图裁切，避免显示已打码或选区以外的内容。
+        Task { [weak self] in
+            let thumb = await Task.detached(priority: .utility) { () -> CGImage? in
+                let factor = min(1, 192 / Double(output.width), 112 / Double(output.height))
+                let w = max(1, Int(Double(output.width) * factor)), h = max(1, Int(Double(output.height) * factor))
+                guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                ctx.interpolationQuality = .medium
+                ctx.draw(output, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return ctx.makeImage()
+            }.value
+            self?.thumbnail = thumb
+        }
         let rawImage = photo.image
         Task { [weak self] in
             let encoded = await Task.detached(priority: .utility) {
-                CaptureImage.pngData(rawImage)
+                shared?.data() ?? CaptureImage.pngData(rawImage)
             }.value
             guard let self, let encoded else { return }
             self.pngData = encoded
@@ -156,6 +174,7 @@ final class ScreenCaptureController: NSObject {
     private var ocrCancelled: Locked<Bool>?
     private var previousApp: NSRunningApplication?
     private var notice: NSPanel?
+    private var noticeLink: URL?
     private var scrolling: ScrollingCapture?
     private weak var keyboardPointerCanvas: CaptureCanvas?
     private let colorDefaults: UserDefaults
@@ -238,6 +257,7 @@ final class ScreenCaptureController: NSObject {
         guard session == nil else { return }
         notice?.orderOut(nil)
         notice = nil
+        noticeLink = nil
         let token = UUID()
         session = token
         pointerEvents = 0
@@ -309,6 +329,9 @@ final class ScreenCaptureController: NSObject {
         canvas.setSizePresets(sizePresets)
         canvas.setKeyHintsPermanentlyHidden(hideKeyHints)
         canvas.setHasCaptureHistory(captureHistory.contains { $0.displayID == screen.displayID && $0.screenSize == screen.photo.size })
+        canvas.onHistoryMenu = { [weak self, weak panel] in
+            if let panel { self?.showHistory(on: panel) }
+        }
         canvas.onStepCaptureHistory = { [weak self, weak panel] older in
             guard let self, let panel else { return }
             self.stepCaptureHistory(older: older, from: panel)
@@ -380,12 +403,15 @@ final class ScreenCaptureController: NSObject {
         }
         canvas.onPin = { [weak self, weak canvas] in
             guard let self, let canvas, let selection = canvas.selection, let window = canvas.window,
-                  let image = output(canvas), let data = png(image), let picture = PinPicture(cgImage: image, png: data) else { return }
+                  let image = output(canvas) else { return }
+            let picture = PinPicture(cgImage: image)
             let frame = window.convertToScreen(canvas.convert(selection, to: nil))
             let region = regionMemory(canvas)
-            let snapshot = historySnapshot(canvas)
+            let snapshot = historySnapshot(canvas, output: image, encoded: picture.encoded)
+            let save = automaticSave(for: image)
             cancel()
             if ScreenPins.shared.show(picture, at: frame, pasteboard: pasteboard) != nil {
+                save?.save(picture.encoded) { [weak self] in self?.autoSaveFailed() }
                 rememberRegion(region)
                 rememberCaptureHistory(snapshot)
             }
@@ -409,6 +435,9 @@ final class ScreenCaptureController: NSObject {
                 shutterSound: cfg.shutterSound
             ) { [weak self] in
                 if self?.session == token { self?.cancel() }
+            }
+            capture.onAutomaticSave = { [weak self] image, data in
+                self?.automaticSave(for: image)?.save(PreparedPNG(data: data)) { [weak self] in self?.autoSaveFailed() }
             }
             capture.onExport = { [weak self] in self?.rememberRegion(remembered) }
             scrolling = capture
@@ -508,16 +537,19 @@ final class ScreenCaptureController: NSObject {
         visualAnalyzedWindows.removeAll()
     }
 
-    private func historySnapshot(_ canvas: CaptureCanvas) -> CaptureHistorySnapshot? {
+    private func historySnapshot(_ canvas: CaptureCanvas, output: CGImage, encoded: PreparedPNG? = nil) -> CaptureHistorySnapshot? {
         guard browsingHistoryIndex == nil,
               let panel = canvas.window as? CapturePanel,
               let selection = canvas.selection else { return nil }
+        // 原图仍用于重新编辑，仅无标注、无鼠标、完整矩形原尺寸输出才能复用其 PNG。
+        let identical = canvas.marks.isEmpty && canvas.polygon == nil && canvas.cornerRadius == 0
+            && canvas.effectiveCapturedCursor == nil && selection == canvas.photo.bounds
         return CaptureHistorySnapshot(
             displayID: panel.displayID,
             photo: canvas.photo,
             selection: selection,
             polygon: canvas.polygon,
-            marks: canvas.marks
+            marks: canvas.marks, output: output, shared: identical ? encoded : nil
         )
     }
 
@@ -529,7 +561,34 @@ final class ScreenCaptureController: NSObject {
         }
     }
 
-    private func stepCaptureHistory(older: Bool, from sourcePanel: CapturePanel) {
+    private func showHistory(on panel: CapturePanel) {
+        let menu = NSMenu()
+        let entries = captureHistory.filter { entry in
+            panels.contains { $0.displayID == entry.displayID && $0.canvas.bounds.size == entry.screenSize }
+        }
+        guard !entries.isEmpty else { panel.canvas.showNotice(L("暂无历史截图")); return }
+        for (i, entry) in entries.enumerated() {
+            let item = ActionMenuItem("\(i + 1)    \(Int(entry.outputSize.width)) × \(Int(entry.outputSize.height))") { [weak self, weak panel] in
+                guard let self, let panel, self.panels.contains(where: { $0 === panel }) else { return }
+                self.stepCaptureHistory(older: true, from: panel, jump: i)
+            }
+            if let thumb = entry.thumbnail {
+                item.image = NSImage(cgImage: thumb, size: CGSize(width: Double(thumb.width) / 2, height: Double(thumb.height) / 2))
+            }
+            item.state = i == browsingHistoryIndex ? .on : .off
+            menu.addItem(item)
+        }
+        if browsingHistoryIndex != nil {
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem(L("返回当前画面"), symbol: "arrow.uturn.backward") { [weak self, weak panel] in
+                guard let self, let panel else { return }
+                self.stepCaptureHistory(older: false, from: panel, jump: -1)
+            })
+        }
+        menu.popUp(positioning: nil, at: panel.mouseLocationOutsideOfEventStream, in: panel.canvas)
+    }
+
+    private func stepCaptureHistory(older: Bool, from sourcePanel: CapturePanel, jump: Int? = nil) {
         let matching: [(snapshot: CaptureHistorySnapshot, panel: CapturePanel)] = captureHistory.compactMap { entry in
             guard let target = panels.first(where: { $0.displayID == entry.displayID && $0.canvas.bounds.size == entry.screenSize }) else {
                 return nil
@@ -541,7 +600,10 @@ final class ScreenCaptureController: NSObject {
             return
         }
         let nextIndex: Int?
-        if let current = browsingHistoryIndex {
+        if let jump {
+            guard jump == -1 || matching.indices.contains(jump) else { return }
+            nextIndex = jump == -1 ? nil : jump
+        } else if let current = browsingHistoryIndex {
             if older {
                 if current + 1 >= matching.count {
                     sourcePanel.canvas.showNotice(L("已是最早的历史截图（%ld/%ld）", matching.count, matching.count))
@@ -720,6 +782,13 @@ final class ScreenCaptureController: NSObject {
         return image
     }
 
+    private func automaticSave(for image: CGImage) -> CaptureAutoSave? {
+        CaptureAutoSave(config: captureConfig(), directory: defaultSaveDirectory(),
+                        size: CGSize(width: image.width, height: image.height), appName: previousApp?.localizedName)
+    }
+
+    private func autoSaveFailed() { toast(L("无法自动保存截图，请检查默认保存目录")) }
+
     private func copy(_ canvas: CaptureCanvas) {
         if canvas.mode == .text {
             copyText(canvas)
@@ -727,13 +796,15 @@ final class ScreenCaptureController: NSObject {
         }
         guard let image = output(canvas), session != nil else { return }
         let remembered = regionMemory(canvas)
-        let snapshot = historySnapshot(canvas)
+        let encoded = PreparedPNG(image)
+        let snapshot = historySnapshot(canvas, output: image, encoded: encoded)
+        let save = automaticSave(for: image)
         let playsShutter = captureConfig().shutterSound
         hidePanels()
         panels.removeAll()
         cancel()
-        guard let data = png(image) else { toast(L("无法生成图片，请重新选择区域。")); return }
-        if captureClipboard.copy(data) {
+        if captureClipboard.copy(encoded) {
+            save?.save(encoded) { [weak self] in self?.autoSaveFailed() }
             if playsShutter { FeedbackSound.shared.playShutter() }
             rememberRegion(remembered)
             rememberCaptureHistory(snapshot)
@@ -764,7 +835,7 @@ final class ScreenCaptureController: NSObject {
             }
             let item = NSPasteboardItem()
             item.setString(text, forType: .string)
-            if write(item) { toast(L("已复制识别的文字")) }
+            if write(item) { toast(L("已复制识别的文字"), link: CaptureLink.parse(text)) }
         }
     }
 
@@ -856,21 +927,6 @@ final class ScreenCaptureController: NSObject {
         return ok
     }
 
-    private func png(_ image: CGImage) -> Data? {
-        CaptureImage.pngData(image)
-    }
-
-    private static func uniqueSaveURL(in directory: URL, baseName: String) -> URL {
-        let fm = FileManager.default
-        let initial = directory.appendingPathComponent("\(baseName).png")
-        if !fm.fileExists(atPath: initial.path) { return initial }
-        for index in 2 ... 999 {
-            let candidate = directory.appendingPathComponent("\(baseName) (\(index)).png")
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
-        }
-        return directory.appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(6)).png")
-    }
-
     private func save(_ canvas: CaptureCanvas, forcePrompt: Bool = false) {
         guard !isSaving, savePanel == nil, let token = session, let image = output(canvas) else { return }
         let cfg = captureConfig()
@@ -887,23 +943,22 @@ final class ScreenCaptureController: NSObject {
                 try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             }
             if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue {
-                let targetURL = Self.uniqueSaveURL(in: directory, baseName: baseName)
                 let remembered = regionMemory(canvas)
-                let snapshot = historySnapshot(canvas)
+                let snapshot = historySnapshot(canvas, output: image)
                 let playsShutter = cfg.shutterSound
                 hidePanels()
                 isSaving = true
                 Task {
-                    let error: Error? = await Task.detached(priority: .userInitiated) {
-                        do {
+                    let result = await Task.detached(priority: .userInitiated) {
+                        Result<URL, Error> {
                             guard let data = CaptureImage.pngData(image) else { throw CocoaError(.fileWriteUnknown) }
-                            try data.write(to: targetURL, options: .atomic)
-                            return nil
-                        } catch { return error }
+                            return try CaptureAutoSave.writeUnique(data, directory: directory, stem: baseName)
+                        }
                     }.value
                     guard self.session == token else { return }
                     self.isSaving = false
-                    if let error {
+                    let targetURL: URL
+                    do { targetURL = try result.get() } catch {
                         self.showMessage(L("无法保存截图"), detail: error.localizedDescription)
                         self.showPanels(focusing: canvas)
                         return
@@ -932,7 +987,7 @@ final class ScreenCaptureController: NSObject {
         panel.nameFieldStringValue = "\(baseName).png"
         activatedForSave = true
         NSApp.activate()
-        let snapshot = historySnapshot(canvas)
+        let snapshot = historySnapshot(canvas, output: image)
         let playsShutter = cfg.shutterSound
         panel.begin { [weak self, weak canvas] response in
             guard let self, session == token, let canvas else { return }
@@ -981,13 +1036,29 @@ final class ScreenCaptureController: NSObject {
         alert.runModal()
     }
 
-    private func toast(_ message: String) {
+    @objc private func openRecognizedLink(_ sender: NSButton) {
+        guard sender.window === notice, let link = noticeLink else { return }
+        notice?.orderOut(nil)
+        noticeLink = nil
+        NSWorkspace.shared.open(link)
+    }
+
+    private func toast(_ message: String, link: URL? = nil) {
+        noticeLink = link
         notice?.orderOut(nil)
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let label = NSTextField(labelWithString: message)
         label.font = .systemFont(ofSize: 14, weight: .medium)
         label.sizeToFit()
-        let size = CGSize(width: label.frame.width + 28, height: label.frame.height + 18)
+        let button = link.map { url in
+            let button = NSButton(title: L("打开网址"), target: self, action: #selector(openRecognizedLink(_:)))
+            button.bezelStyle = .rounded
+            button.toolTip = url.absoluteString
+            button.sizeToFit()
+            return button
+        }
+        let size = CGSize(width: label.frame.width + 28 + (button.map { $0.frame.width + 10 } ?? 0),
+                          height: max(label.frame.height + 18, (button?.frame.height ?? 0) + 12))
         let frame = CGRect(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.maxY - size.height - 20,
                            width: size.width, height: size.height).integral
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -995,7 +1066,7 @@ final class ScreenCaptureController: NSObject {
         panel.level = panels.isEmpty ? .popUpMenu : NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = true
+        panel.ignoresMouseEvents = button == nil
         panel.isOpaque = false
         panel.backgroundColor = .clear
         let card = NSVisualEffectView(frame: CGRect(origin: .zero, size: size))
@@ -1003,13 +1074,17 @@ final class ScreenCaptureController: NSObject {
         card.state = .active
         card.wantsLayer = true
         card.layer?.cornerRadius = 9
-        label.setFrameOrigin(CGPoint(x: 14, y: 9))
+        label.setFrameOrigin(CGPoint(x: 14, y: (size.height - label.frame.height) / 2))
+        if let button {
+            button.setFrameOrigin(CGPoint(x: label.frame.maxX + 10, y: (size.height - button.frame.height) / 2))
+            card.addSubview(button)
+        }
         card.addSubview(label)
         panel.contentView = card
         notice = panel
         panel.orderFrontRegardless()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak panel] in
-            if self?.notice === panel { panel?.orderOut(nil); self?.notice = nil }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (button == nil ? 2 : 6)) { [weak self, weak panel] in
+            if self?.notice === panel { panel?.orderOut(nil); self?.notice = nil; self?.noticeLink = nil }
         }
     }
 }

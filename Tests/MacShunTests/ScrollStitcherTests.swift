@@ -45,6 +45,15 @@ struct ScrollStitcherTests {
         #expect(result.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
     }
 
+    @Test func tallStickyFooterMustNotVoteAgainstMovingRows() throws {
+        let h = 360
+        func frame(_ y: Int) throws -> CGImage { try image(top: y, height: h, header: 62, footer: 98) }
+        var stitch = try #require(ScrollStitcher(try frame(0)))
+        for y in [73, 147, 229] { #expect(try stitch.append(frame(y)) == .appended) }
+        let expected = try image(top: 0, height: h + 229, header: 62, footer: 98)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+    }
+
     @Test func backingUpAndMissingOverlapKeepLastConfirmedImage() throws {
         var stitch = try #require(ScrollStitcher(try image(top: 0, height: 200)))
         #expect(try stitch.append(image(top: 50, height: 200)) == .appended)

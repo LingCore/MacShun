@@ -828,6 +828,7 @@ final class FileIndex: ObservableObject {
     /// 睡眠、息屏或锁屏时暂存本地目录变化，醒来后统一合并刷新。
     private let isBackgroundPaused = Locked(false)
     /// 搜索只读一次快照，避免匹配和后台索引更新互相占住队列。
+    private let nameCache = FileNameCache()
     private let searchQueue = DispatchQueue(label: "MacShun.FileIndex.search", qos: .userInitiated)
     /// 仅在 searchQueue 上缓存已读过的直系子项。事件发布新快照时也会重新核对。
     private var recentListings: [String: (stamp: DirectoryStamp, indexed: FolderEntries, listing: FolderEntries)] = [:]
@@ -1048,6 +1049,7 @@ final class FileIndex: ObservableObject {
             old = visible
             return true
         }
+        if !visible { searchQueue.async { self.nameCache.reset() } }
         guard changed, visible, started else { return }
         watchQueue.async {
             for stream in self.localStreams { FSEventStreamFlushAsync(stream) }
@@ -1997,11 +1999,16 @@ final class FileIndex: ObservableObject {
             }
             let preferred = finderPaths.count == 1 ? finderPaths.first : nil
             let excluded = self.excludedFoldersLock.get()
-            let search = FileNameSearch(query: query, limit: limit, boosts: boosts, preferredFolder: preferred,
+            // 连续滚动时多取一个批次，下一页直接切片。首屏、路径和元数据排序不增加工作量。
+            let lookAhead = limit > 61 && limit <= 1801 && limit % 60 == 1 && folder == nil
+                && query.isPlainName && query.scopedDirectory == nil && snapshot.network.isEmpty
+                && !options.needsMetadata && !query.filters.needsMetadata
+            let search = FileNameSearch(query: query, limit: lookAhead ? limit + 60 : limit, boosts: boosts, preferredFolder: preferred,
                                         within: folder, options: options, network: Array(snapshot.network.values),
-                                        excludedFolders: excluded)
-            guard let page = search.run(in: folders, isCancelled: isCancelled) else { return }
-            DispatchQueue.main.async { if !isCancelled() { completion(page) } }
+                                        excludedFolders: excluded, visibleLimit: lookAhead ? limit : nil)
+            guard let page = search.run(in: folders, cache: isTemporaryNetworkSearch ? nil : self.nameCache, isCancelled: isCancelled) else { return }
+            let visible = lookAhead ? FileNameSearch.Page(results: Array(page.results.prefix(limit)), directory: page.directory) : page
+            DispatchQueue.main.async { if !isCancelled() { completion(visible) } }
         }
     }
 

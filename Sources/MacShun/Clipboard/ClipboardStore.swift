@@ -219,16 +219,18 @@ final class ClipboardStore: ObservableObject {
     static let duplicateDebounceInterval: TimeInterval = 0.5
 
     @Published private(set) var items: [ClipboardItem] = [] {
-        didSet { cachedSortedItems = nil }
+        didSet { cachedSortedItems = nil; revision &+= 1 }
     }
-    @Published private(set) var groups: [ClipboardGroup] = []
+    @Published private(set) var groups: [ClipboardGroup] = [] {
+        didSet { revision &+= 1 }
+    }
+    private(set) var revision: UInt64 = 0
     @Published private(set) var canUndo = false
 
     let directory: URL
     var onRemoveFiles: (([URL]) -> Void)?
     private var cachedSortedItems: [ClipboardItem]?
     private var indexes: [UUID: [UInt8]] = [:]
-    private var sourceIndexes: [String: [UInt8]] = [:]
     private var undoStack: [UndoEntry] = []
     private var saveWork: DispatchWorkItem?
     private var saveCoalescer = AdaptiveSaveCoalescer()
@@ -267,7 +269,7 @@ final class ClipboardStore: ObservableObject {
 
     // MARK: - 读取
 
-    private static func comparePinned(_ a: ClipboardItem, _ b: ClipboardItem) -> Bool {
+    nonisolated private static func comparePinned(_ a: ClipboardItem, _ b: ClipboardItem) -> Bool {
         switch (a.manualOrder, b.manualOrder) {
         case let (oa?, ob?) where oa != ob: return oa < ob
         case (_?, nil): return true
@@ -343,11 +345,24 @@ final class ClipboardStore: ObservableObject {
         sourceApp: String? = nil,
         pinnedFirst: Bool = true
     ) -> SearchResult {
+        var work = searchWork(query, filter: filter, groupID: groupID, sourceApp: sourceApp, pinnedFirst: pinnedFirst)
+        let result = work.run()
+        indexes = work.indexes
+        return result
+    }
+
+    func accept(_ work: SearchWork) -> Bool {
+        guard work.revision == revision else { return false }
+        indexes = work.indexes
+        return true
+    }
+
+    func searchWork(_ query: String, filter: ClipboardFilter, groupID: UUID?, sourceApp: String?, pinnedFirst: Bool) -> SearchWork {
         let chronological = !pinnedFirst && groupID == nil && filter != .pinned
         let base: [ClipboardItem]
         if let groupID {
             base = items
-                .filter { $0.groupID == groupID && (sourceApp == nil || $0.sourceApp == sourceApp) }
+                .filter { $0.groupID == groupID && filter.includes($0) && (sourceApp == nil || $0.sourceApp == sourceApp) }
                 .sorted(by: Self.comparePinned)
         } else if chronological {
             base = sortedItems
@@ -360,158 +375,206 @@ final class ClipboardStore: ObservableObject {
             base = sortedItems.filter { filter.includes($0) && (sourceApp == nil || $0.sourceApp == sourceApp) }
         }
 
-        let normalized = query.replacingOccurrences(of: "\u{3000}", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else {
-            return SearchResult(items: base, promotedPinnedCount: 0, contentTerms: [])
-        }
-
-        // 拆词：支持 `@应用名` 行内来源过滤（如 `@wx 合同`）与多词 AND 匹配。
-        var contentTokens: [String] = []
-        var sourceTokens: [String] = []
-        for rawToken in normalized.split(whereSeparator: \.isWhitespace) {
-            let token = String(rawToken)
-            if token.hasPrefix("@"), token.count > 1 {
-                sourceTokens.append(String(token.dropFirst()))
-            } else {
-                contentTokens.append(token)
+        // AppInfo 可能访问 NSWorkspace，先在主线程按唯一来源解析。工作线程只接收值快照。
+        var names: [String: String] = [:]
+        if query.contains("@") {
+            for item in base {
+                if let app = item.sourceApp, names[app] == nil { names[app] = AppInfo.name(app) }
             }
         }
-        guard !contentTokens.isEmpty || !sourceTokens.isEmpty else {
-            return SearchResult(items: base, promotedPinnedCount: 0, contentTerms: [])
-        }
+        return SearchWork(base: base, chronological: chronological, query: query, revision: revision,
+                          groups: groups, names: names, indexes: indexes)
+    }
 
-        let contentQueries = contentTokens.map { ($0, PinyinIndex.Query($0)) }
-        let sourceQueries: [(normalizedExact: String, requireExact: Bool, query: PinyinIndex.Query)] = sourceTokens.map { token in
-            let norm = Self.normalizeSourceToken(token)
-            let hasExact = !norm.isEmpty && base.contains { Self.exactSourceNames(for: $0).contains(norm) }
-            return (norm, hasExact, PinyinIndex.Query(token))
-        }
+    struct SearchWork {
+        let base: [ClipboardItem]
+        let chronological: Bool
+        let query: String
+        let revision: UInt64
+        let groups: [ClipboardGroup]
+        let names: [String: String]
+        var indexes: [UUID: [UInt8]]
+        var sourceIndexes: [String: [UInt8]] = [:]
 
-        let matched = base.filter { item in
-            if !sourceQueries.isEmpty {
-                for spec in sourceQueries {
-                    if spec.requireExact {
-                        if !Self.exactSourceNames(for: item).contains(spec.normalizedExact) { return false }
-                    } else {
-                        let sourceText = sourceSearchText(for: item)
-                        guard !sourceText.isEmpty, matchesSource(sourceText, query: spec.query) else { return false }
+        mutating func run() -> SearchResult {
+            let normalized = query.replacingOccurrences(of: "\u{3000}", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty else {
+                return SearchResult(items: base, promotedPinnedCount: 0, contentTerms: [])
+            }
+
+            // 拆词：支持 `@应用名` 行内来源过滤（如 `@wx 合同`）与多词 AND 匹配。
+            var contentTokens: [String] = []
+            var sourceTokens: [String] = []
+            for rawToken in normalized.split(whereSeparator: \.isWhitespace) {
+                let token = String(rawToken)
+                if token.hasPrefix("@"), token.count > 1 {
+                    sourceTokens.append(String(token.dropFirst()))
+                } else {
+                    contentTokens.append(token)
+                }
+            }
+            guard !contentTokens.isEmpty || !sourceTokens.isEmpty else {
+                return SearchResult(items: base, promotedPinnedCount: 0, contentTerms: [])
+            }
+
+            let contentQueries = contentTokens.map { ($0, PinyinIndex.Query($0)) }
+            let sourceQueries: [(normalizedExact: String, requireExact: Bool, query: PinyinIndex.Query)] = sourceTokens.map { token in
+                let norm = Self.normalizeSourceToken(token)
+                let hasExact = !norm.isEmpty && base.contains { exactSourceNames(for: $0).contains(norm) }
+                return (norm, hasExact, PinyinIndex.Query(token))
+            }
+
+            var matched: [ClipboardItem] = []
+            for (offset, item) in base.enumerated() {
+                if offset.isMultiple(of: 16), Task.isCancelled { break }
+                if matches(item) { matched.append(item) }
+            }
+
+            func matches(_ item: ClipboardItem) -> Bool {
+                if !sourceQueries.isEmpty {
+                    for spec in sourceQueries {
+                        if spec.requireExact {
+                            if !exactSourceNames(for: item).contains(spec.normalizedExact) { return false }
+                        } else {
+                            let sourceText = sourceSearchText(for: item)
+                            guard !sourceText.isEmpty, matchesSource(sourceText, query: spec.query) else { return false }
+                        }
                     }
                 }
-            }
-            guard !contentQueries.isEmpty else { return true }
-            guard let text = searchableText(for: item), !text.isEmpty else { return false }
-            for (raw, term) in contentQueries {
-                if item.kind == .image && !item.isMasked && text.localizedCaseInsensitiveContains(raw) {
-                    continue
+                guard !contentQueries.isEmpty else { return true }
+                guard let text = searchableText(for: item), !text.isEmpty else { return false }
+                for (raw, term) in contentQueries {
+                    if item.kind == .image && !item.isMasked && text.localizedCaseInsensitiveContains(raw) {
+                        continue
+                    }
+                    if Self.contains(text, term) { continue }
+                    guard term.asciiBytes != nil else { return false }
+                    let encoded = encodedSyllables(for: item, text: text)
+                    if !PinyinIndex.matchesEncoded(term, encoded: encoded) {
+                        return false
+                    }
                 }
-                if term.matchesOriginal(text) { continue }
-                guard term.asciiBytes != nil else { return false }
-                let encoded = encodedSyllables(for: item, text: text)
-                if !PinyinIndex.matchesEncoded(term, encoded: encoded) {
-                    return false
+                return true
+            }
+
+            // 按时间浏览时，输入内容关键词会把最多 3 条命中的固定条目临时置顶（备注命中优先，再按固定顺序，#781）。
+            if chronological, !contentQueries.isEmpty {
+                let pinnedMatches = matched.filter(\.pinned).sorted { a, b in
+                    let aNote = Self.matchesAnyNoteQuery(a.note, queries: contentQueries)
+                    let bNote = Self.matchesAnyNoteQuery(b.note, queries: contentQueries)
+                    if aNote != bNote { return aNote }
+                    return ClipboardStore.comparePinned(a, b)
+                }
+                let promoted = Array(pinnedMatches.prefix(3))
+                if !promoted.isEmpty {
+                    let promotedIDs = Set(promoted.map(\.id))
+                    let rest = matched.filter { !promotedIDs.contains($0.id) }
+                    return SearchResult(items: promoted + rest, promotedPinnedCount: promoted.count, contentTerms: contentTokens)
                 }
             }
-            return true
+
+            return SearchResult(items: matched, promotedPinnedCount: 0, contentTerms: contentTokens)
         }
 
-        // 按时间浏览时，输入内容关键词会把最多 3 条命中的固定条目临时置顶（备注命中优先，再按固定顺序，#781）。
-        if chronological, !contentQueries.isEmpty {
-            let pinnedMatches = matched.filter(\.pinned).sorted { a, b in
-                let aNote = Self.matchesAnyNoteQuery(a.note, queries: contentQueries)
-                let bNote = Self.matchesAnyNoteQuery(b.note, queries: contentQueries)
-                if aNote != bNote { return aNote }
-                return Self.comparePinned(a, b)
+        // 常见中文、ASCII 剪贴板直接按 UTF-8 比较，其他脚本及组合字符保留 Foundation 的折叠语义。
+        private static func contains(_ text: String, _ term: PinyinIndex.Query) -> Bool {
+            guard text.utf8.count <= 8192,
+                  term.lower.unicodeScalars.allSatisfy({ $0.isASCII || (0x4E00...0x9FFF).contains($0.value) }),
+                  text.unicodeScalars.allSatisfy({ $0.isASCII || (0x4E00...0x9FFF).contains($0.value)
+                      || (0x3000...0x301F).contains($0.value) || (0xFF01...0xFF0F).contains($0.value) }) else {
+                return term.matchesOriginal(text)
             }
-            let promoted = Array(pinnedMatches.prefix(3))
-            if !promoted.isEmpty {
-                let promotedIDs = Set(promoted.map(\.id))
-                let rest = matched.filter { !promotedIDs.contains($0.id) }
-                return SearchResult(items: promoted + rest, promotedPinnedCount: promoted.count, contentTerms: contentTokens)
+            let folded = text.utf8.contains(where: { (65...90).contains($0) }) ? text.lowercased() : text
+            return folded.utf8.withContiguousStorageIfAvailable { haystack in
+                term.lower.utf8.withContiguousStorageIfAvailable { needle in
+                    guard let h = haystack.baseAddress, let n = needle.baseAddress else { return false }
+                    return memmem(h, haystack.count, n, needle.count) != nil
+                } ?? term.matchesOriginal(text)
+            } ?? term.matchesOriginal(text)
+        }
+
+        private static func normalizeSourceToken(_ raw: String) -> String {
+            raw.lowercased().filter { !$0.isWhitespace }
+        }
+
+        private func exactSourceNames(for item: ClipboardItem) -> [String] {
+            var names: [String] = []
+            if let app = item.sourceApp {
+                let display = Self.normalizeSourceToken(self.names[app] ?? "")
+                if !display.isEmpty { names.append(display) }
             }
-        }
-
-        return SearchResult(items: matched, promotedPinnedCount: 0, contentTerms: contentTokens)
-    }
-
-    private static func normalizeSourceToken(_ raw: String) -> String {
-        raw.lowercased().filter { !$0.isWhitespace }
-    }
-
-    private static func exactSourceNames(for item: ClipboardItem) -> [String] {
-        var names: [String] = []
-        if let app = item.sourceApp {
-            let display = normalizeSourceToken(AppInfo.name(app))
-            if !display.isEmpty { names.append(display) }
-        }
-        if let device = item.sourceDeviceName {
-            let norm = normalizeSourceToken(device)
-            if !norm.isEmpty { names.append(norm) }
-        }
-        return names
-    }
-
-    private static func matchesAnyNoteQuery(_ note: String?, queries: [(String, PinyinIndex.Query)]) -> Bool {
-        guard let note, !note.isEmpty else { return false }
-        var encoded: [UInt8]?
-        for (_, term) in queries {
-            if term.matchesOriginal(note) { return true }
-            if term.asciiBytes != nil {
-                let enc = encoded ?? PinyinIndex.encodeSyllables(note)
-                encoded = enc
-                if PinyinIndex.matchesEncoded(term, encoded: enc) { return true }
+            if let device = item.sourceDeviceName {
+                let norm = Self.normalizeSourceToken(device)
+                if !norm.isEmpty { names.append(norm) }
             }
+            return names
         }
-        return false
-    }
 
-    private func searchableText(for item: ClipboardItem) -> String? {
-        // 被遮住的条目仅允许按备注与来源查找，避免搜索泄露内容。
-        let content: String?
-        if item.isMasked {
-            content = nil
-        } else if item.kind == .files {
-            content = item.fileNames.joined(separator: "\n")
-        } else {
-            content = item.imageText ?? item.text
+        private static func matchesAnyNoteQuery(_ note: String?, queries: [(String, PinyinIndex.Query)]) -> Bool {
+            guard let note, !note.isEmpty else { return false }
+            var encoded: [UInt8]?
+            for (_, term) in queries {
+                if term.matchesOriginal(note) { return true }
+                if term.asciiBytes != nil {
+                    let enc = encoded ?? PinyinIndex.encodeSyllables(note)
+                    encoded = enc
+                    if PinyinIndex.matchesEncoded(term, encoded: enc) { return true }
+                }
+            }
+            return false
         }
-        let groupName = group(for: item.groupID)?.name
-        let parts = [item.note, groupName, item.sourceDeviceName, content].compactMap { $0 }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : parts.joined(separator: "\n")
-    }
 
-    private func sourceSearchText(for item: ClipboardItem) -> String {
-        var parts: [String] = []
-        if let app = item.sourceApp {
-            let display = AppInfo.name(app)
-            if !display.isEmpty { parts.append(display) }
-            parts.append(app)
+        private func searchableText(for item: ClipboardItem) -> String? {
+            // 被遮住的条目仅允许按备注与来源查找，避免搜索泄露内容。
+            let content: String?
+            if item.isMasked {
+                content = nil
+            } else if item.kind == .files {
+                content = item.fileNames.joined(separator: "\n")
+            } else {
+                content = item.imageText ?? item.text
+            }
+            let groupName = item.groupID.flatMap { id in groups.first { $0.id == id }?.name }
+            if item.note == nil, groupName == nil, item.sourceDeviceName == nil { return content }
+            let parts = [item.note, groupName, item.sourceDeviceName, content].compactMap { $0 }.filter { !$0.isEmpty }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
         }
-        if let device = item.sourceDeviceName, !device.isEmpty {
-            parts.append(device)
-        }
-        return parts.joined(separator: " ")
-    }
 
-    private func matchesSource(_ sourceText: String, query: PinyinIndex.Query) -> Bool {
-        if query.matchesOriginal(sourceText) { return true }
-        guard query.asciiBytes != nil else { return false }
-        let encoded: [UInt8]
-        if let cached = sourceIndexes[sourceText] {
-            encoded = cached
-        } else {
-            encoded = PinyinIndex.encodeSyllables(sourceText)
-            if sourceIndexes.count > 256 { sourceIndexes.removeAll(keepingCapacity: true) }
-            sourceIndexes[sourceText] = encoded
+        private func sourceSearchText(for item: ClipboardItem) -> String {
+            var parts: [String] = []
+            if let app = item.sourceApp {
+                let display = names[app] ?? ""
+                if !display.isEmpty { parts.append(display) }
+                parts.append(app)
+            }
+            if let device = item.sourceDeviceName, !device.isEmpty {
+                parts.append(device)
+            }
+            return parts.joined(separator: " ")
         }
-        return PinyinIndex.matchesEncoded(query, encoded: encoded)
-    }
 
-    private func encodedSyllables(for item: ClipboardItem, text: String) -> [UInt8] {
-        if let cached = indexes[item.id] { return cached }
-        let encoded = PinyinIndex.encodeSyllables(text)
-        indexes[item.id] = encoded
-        return encoded
+        private mutating func matchesSource(_ sourceText: String, query: PinyinIndex.Query) -> Bool {
+            if query.matchesOriginal(sourceText) { return true }
+            guard query.asciiBytes != nil else { return false }
+            let encoded: [UInt8]
+            if let cached = sourceIndexes[sourceText] {
+                encoded = cached
+            } else {
+                encoded = PinyinIndex.encodeSyllables(sourceText)
+                if sourceIndexes.count > 256 { sourceIndexes.removeAll(keepingCapacity: true) }
+                sourceIndexes[sourceText] = encoded
+            }
+            return PinyinIndex.matchesEncoded(query, encoded: encoded)
+        }
+
+        private mutating func encodedSyllables(for item: ClipboardItem, text: String) -> [UInt8] {
+            if let cached = indexes[item.id] { return cached }
+            let encoded = PinyinIndex.encodeSyllables(text)
+            indexes[item.id] = encoded
+            return encoded
+        }
+
     }
 
     func imageURL(for item: ClipboardItem) -> URL? {
@@ -1193,7 +1256,6 @@ final class ClipboardStore: ObservableObject {
         undoStack.removeAll()
         canUndo = false
         indexes.removeAll()
-        sourceIndexes.removeAll()
         failedArchives.removeAll()
         failedImages.removeAll()
         replacedFiles.removeAll()

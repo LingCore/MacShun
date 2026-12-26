@@ -596,6 +596,7 @@ struct CaptureConfig: Codable, Equatable {
     var filenameTemplate = ""
     /// 截图默认包含鼠标指针（截图期间可按 M 临时开关而不改动此设置）。
     var includeCursor = false
+    var autoSave = false
     /// 截图复制或保存成功时播放轻微快门音。
     var shutterSound = false
     /// 悬停自动识别框的平滑弹簧过渡动画。
@@ -608,6 +609,7 @@ struct CaptureConfig: Codable, Equatable {
         let d = CaptureConfig()
         saveDirectory = c.value(.saveDirectory, default: d.saveDirectory)
         filenameTemplate = c.value(.filenameTemplate, default: d.filenameTemplate)
+        autoSave = c.value(.autoSave, default: d.autoSave)
         includeCursor = c.value(.includeCursor, default: d.includeCursor)
         shutterSound = c.value(.shutterSound, default: d.shutterSound)
         hoverAnimation = c.value(.hoverAnimation, default: d.hoverAnimation)

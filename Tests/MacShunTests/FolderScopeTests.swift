@@ -34,6 +34,41 @@ struct FolderScopeTests {
         func cleanup() { try? FileManager.default.removeItem(at: base) }
     }
 
+    @Test @MainActor func keywordScopesNameAndContentInLauncherAndDialog() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var pins = PinnedSearchFolders(defaults: defaults)
+        pins.pin(.init(path: fixture.project.path, name: "Project"))
+        try #require((pins.setKeyword("proj", for: fixture.project.path)) == true)
+        let content = ContentIndex(directory: fixture.base.appendingPathComponent("db"))
+        content.start()
+        defer { content.stop(deleteData: true); content.waitUntilIdle() }
+        content.sync(files: [fixture.note.path, fixture.sibling.appendingPathComponent("报价.md").path],
+                     scopes: [.init(folder: fixture.base.path, recursive: true)])
+        content.waitUntilIdle()
+        let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content, pinDefaults: defaults)
+        model.searchesContent = true
+        model.isShown = true
+        for dialog in [false, true] {
+            model.prepareForShow(inFileDialog: dialog)
+            model.scope = .all
+            model.query = "proj"
+            try await waitFor { model.results.first?.path == fixture.project.path }
+            model.query = "proj "
+            try await waitFor { model.results.contains { $0.name == "Specs" } }
+            model.query = "proj 报价 !草稿"
+            try await waitFor { model.results.map(\.path) == [fixture.note.path] }
+            model.query = "proj quietneedle"
+            try await waitFor { model.results.map(\.path) == [fixture.note.path] }
+            model.query = "proj"
+            #expect(model.searchFolder == nil)
+        }
+        model.isShown = false
+    }
+
     @Test func temporaryTreeUsesTheSameBoundariesAsTheIndexAndPicksUpRenames() throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }

@@ -65,11 +65,6 @@ final class ClipboardPanelModel: ObservableObject {
     @Published var filter: ClipboardFilter = .all {
         didSet {
             if filter != oldValue && !suppressRefresh {
-                if activeGroupID != nil {
-                    suppressRefresh = true
-                    activeGroupID = nil
-                    suppressRefresh = false
-                }
                 resetResults()
             }
         }
@@ -105,7 +100,16 @@ final class ClipboardPanelModel: ObservableObject {
     @Published private(set) var syncRunning = false
     @Published private(set) var syncPaused = false
     @Published private(set) var onlinePeers: [ConnectedSyncPeer] = []
-    @Published private(set) var results: [ClipboardItem] = []
+    @Published private(set) var results: [ClipboardItem] = [] {
+        didSet { resultVersion &+= 1 }
+    }
+    private(set) var resultVersion: UInt64 = 0
+    private var searchTask: Task<Void, Never>?
+    private var sourceRevision: UInt64?
+    private var pendingPaste: (revision: UInt64, changeCount: Int, frontPID: pid_t?)?
+    private var pendingSelectionDelta = 0
+    func cancelPendingPaste() { pendingPaste = nil }
+    @Published private(set) var searchPending = false
     @Published private(set) var isPreviewOpen = false
     @Published private(set) var opensAbove = false
     /// 点了一次“全部清除”，等着再点一次确认（过几秒自动取消）
@@ -208,6 +212,7 @@ final class ClipboardPanelModel: ObservableObject {
         groups = store.groups
         canUndo = store.canUndo
         store.$items
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -222,7 +227,9 @@ final class ClipboardPanelModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] value in
                 guard let self else { return }
+                guard self.groups != value else { return }
                 self.groups = value
+                if self.isActive && !self.query.isEmpty { self.refresh(keepingSelection: true) }
                 if let active = self.activeGroupID, !value.contains(where: { $0.id == active }) {
                     self.activeGroupID = nil
                 }
@@ -253,6 +260,12 @@ final class ClipboardPanelModel: ObservableObject {
 
     func setActive(_ active: Bool) {
         isActive = active
+        if !active {
+            searchTask?.cancel()
+            searchTask = nil
+            cancelPendingPaste()
+            if searchPending { needsRefresh = true; searchPending = false }
+        }
         if active && needsRefresh {
             needsRefresh = false
             refresh(keepingSelection: true)
@@ -272,6 +285,8 @@ final class ClipboardPanelModel: ObservableObject {
         initialTabKey: String? = nil
     ) {
         cancelTextCopy()
+        cancelPendingPaste()
+        pendingSelectionDelta = 0
         cancelPendingClick()
         canRememberMovedPosition = false
         editingTextItemID = nil
@@ -321,6 +336,9 @@ final class ClipboardPanelModel: ObservableObject {
 
     private func resetResults() {
         cancelClear()
+        cancelPendingClick()
+        cancelPendingPaste()
+        pendingSelectionDelta = 0
         selection = 0
         hoveredID = nil
         batchAnchorIndex = nil
@@ -356,14 +374,37 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func refresh(keepingSelection: Bool = false) {
-        let previous = selectedItem
-        let search = store.searchResult(
-            query,
-            filter: filter,
-            groupID: activeGroupID,
-            sourceApp: sourceApp,
-            pinnedFirst: pinnedFirst
-        )
+        searchTask?.cancel()
+        searchTask = nil
+        let previous = results.indices.contains(selection) ? results[selection] : nil
+        let request = store.searchWork(query, filter: filter, groupID: activeGroupID,
+                                       sourceApp: sourceApp, pinnedFirst: pinnedFirst)
+        if !query.isEmpty && request.base.count >= 128 {
+            // 保留旧行避免闪白，但在新查询完成前冻结操作。数据变动时立即撤走可能已遮住的旧内容。
+            if sourceRevision != store.revision { results = [] }
+            if !searchPending { searchPending = true }
+            searchTask = Task.detached(priority: .userInitiated) { [weak self] in
+                var work = request
+                let result = work.run()
+                guard !Task.isCancelled else { return }
+                await self?.finishSearch(work, result, previous: previous, keepingSelection: keepingSelection)
+            }
+        } else {
+            var work = request
+            let result = work.run()
+            finishSearch(work, result, previous: previous, keepingSelection: keepingSelection)
+        }
+    }
+
+    private func finishSearch(_ work: ClipboardStore.SearchWork, _ search: ClipboardStore.SearchResult,
+                              previous: ClipboardItem?, keepingSelection: Bool) {
+        guard !Task.isCancelled else { return }
+        guard store.accept(work) else {
+            refresh(keepingSelection: keepingSelection)
+            return
+        }
+        searchTask = nil
+        if searchPending { searchPending = false }
         results = search.items
         if promotedPinnedCount != search.promotedPinnedCount {
             promotedPinnedCount = search.promotedPinnedCount
@@ -371,11 +412,14 @@ final class ClipboardPanelModel: ObservableObject {
         if contentSearchTerms != search.contentTerms {
             contentSearchTerms = search.contentTerms
         }
-        let sources = Set(store.items.compactMap(\.sourceApp)).sorted {
-            let order = AppInfo.name($0).localizedStandardCompare(AppInfo.name($1))
-            return order == .orderedSame ? $0 < $1 : order == .orderedAscending
+        if sourceRevision != store.revision {
+            sourceRevision = store.revision
+            let sources = Set(store.items.compactMap(\.sourceApp)).map { ($0, AppInfo.name($0)) }.sorted {
+                let order = $0.1.localizedStandardCompare($1.1)
+                return order == .orderedSame ? $0.0 < $1.0 : order == .orderedAscending
+            }.map(\.0)
+            if sourceApps != sources { sourceApps = sources }
         }
-        if sourceApps != sources { sourceApps = sources }
         if !batchIDs.isEmpty {
             let available = Set(store.items.map(\.id))
             let remaining = batchIDs.filter(available.contains)
@@ -393,13 +437,29 @@ final class ClipboardPanelModel: ObservableObject {
         }
         if let hoveredID, !results.contains(where: { $0.id == hoveredID }) { self.hoveredID = nil }
         if results.isEmpty { setPreviewOpen(false) }
+        if pendingSelectionDelta != 0 {
+            if !results.isEmpty { selection = min(max(0, selection + pendingSelectionDelta), results.count - 1) }
+            pendingSelectionDelta = 0
+        }
+        if let request = pendingPaste {
+            cancelPendingPaste()
+            guard isActive, !isModalInputActive, request.revision == store.revision,
+                  request.changeCount == pasteboard.changeCount,
+                  request.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+            pasteSelected()
+        }
     }
 
     var selectedItem: ClipboardItem? {
-        results.indices.contains(selection) ? results[selection] : nil
+        !searchPending && results.indices.contains(selection) ? results[selection] : nil
     }
 
     func move(_ delta: Int) {
+        if searchPending {
+            // 刷新索引时要先恢复选中条目，再按相对位移移动；新查询则从首条开始。
+            if pendingPaste == nil { pendingSelectionDelta = max(-selection, pendingSelectionDelta + (opensAbove ? -delta : delta)) }
+            return
+        }
         guard !results.isEmpty else { return }
         hoveredID = nil
         batchAnchorIndex = nil
@@ -407,7 +467,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func extendSelection(_ delta: Int) {
-        guard !results.isEmpty else { return }
+        guard !searchPending, !results.isEmpty else { return }
         let anchor = batchAnchorIndex ?? selection
         batchAnchorIndex = anchor
         let next = min(max(selection + (opensAbove ? -delta : delta), 0), results.count - 1)
@@ -507,6 +567,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func pasteVisibleRow(_ number: Int) {
+        guard !searchPending else { return }
         let rows = quickPasteRows
         guard number > 0, number <= rows.count else { return }
         pasteEffective(rows[number - 1])
@@ -557,6 +618,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func cancel() {
+        cancelPendingPaste()
         cancelPendingClick()
         if isEditingText {
             cancelEditText()
@@ -584,6 +646,10 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func pasteSelected() {
+        if searchPending {
+            pendingPaste = (store.revision, pasteboard.changeCount, NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            return
+        }
         if batchIDs.isEmpty {
             if let item = selectedItem { pasteEffective(item) }
         } else {
@@ -751,13 +817,11 @@ final class ClipboardPanelModel: ObservableObject {
     // MARK: - 分组与排序
 
     func selectGroup(_ id: UUID?) {
+        suppressRefresh = true
         activeGroupID = id
-        if id != nil {
-            suppressRefresh = true
-            filter = .all
-            suppressRefresh = false
-            resetResults()
-        }
+        if filter == .pinned { filter = .all }
+        suppressRefresh = false
+        resetResults()
     }
 
     func beginCreateGroup(for ids: [UUID]) {
@@ -834,7 +898,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func canReorderCurrentList() -> Bool {
-        query.isEmpty && sourceApp == nil && (activeGroupID != nil || filter == .pinned)
+        query.isEmpty && sourceApp == nil && (activeGroupID != nil ? filter == .all : filter == .pinned)
     }
 
     func moveItemInCurrentList(_ item: ClipboardItem, delta: Int) {
@@ -864,6 +928,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func deleteSelectedOrBatch() {
+        guard !searchPending else { return }
         if !batchIDs.isEmpty {
             let count = batchIDs.count
             store.deleteItems(batchIDs)
@@ -987,6 +1052,7 @@ struct ClipboardPanelView: View {
                 emptyState
             } else {
                 ClipboardHistoryList(model: model, isDisabled: model.isEditingNote || model.isEditingGroup)
+                    .allowsHitTesting(!model.searchPending)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider().opacity(0.6)
@@ -1195,6 +1261,16 @@ struct ClipboardPanelView: View {
                         .foregroundStyle(Color.accentColor)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    Picker(L("筛选"), selection: $model.filter) {
+                        ForEach(ClipboardFilter.allCases.filter { $0 != .pinned }, id: \.self) { type in
+                            Text(type.title).tag(type)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .accessibilityLabel(L("筛选"))
+                    .help(L("在当前分组内按类型筛选"))
                     groupMenu
                 }
                 .frame(maxWidth: .infinity)
@@ -1322,7 +1398,7 @@ struct ClipboardPanelView: View {
             Text(emptyHistory ? L("还没有记录") : L("没有找到"))
                 .font(.headline)
             Text(emptyHistory ? L("复制的文字、图片和文件会出现在这里")
-                : model.activeGroupID != nil && model.query.isEmpty ? L("这个分组还没有记录")
+                : model.activeGroupID != nil && model.filter == .all && model.query.isEmpty ? L("这个分组还没有记录")
                 : model.query.isEmpty ? L("这个分类还没有记录") : L("换个关键词，或者试试拼音首字母"))
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -1836,6 +1912,9 @@ struct ClipboardRow: View {
             }
             if item.kind == .image {
                 Button(L("复制图中文字")) { model.copyImageText(item) }
+                if !item.isMasked, let text = item.imageText, let url = CaptureLink.parse(text) {
+                    Button(L("打开网址")) { NSWorkspace.shared.open(url) }.help(url.absoluteString)
+                }
                 Button(L("编辑标注…")) { model.onEditImage(item) }
                 Button(L("贴到屏幕")) { model.onFloat(item) }
             } else if item.isImageFilesOnly {

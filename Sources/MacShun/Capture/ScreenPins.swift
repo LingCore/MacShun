@@ -6,13 +6,19 @@ import UniformTypeIdentifiers
 
 /// 保存和复制始终使用原始 PNG；缩放、窗口阴影和透明度只影响屏幕显示。
 struct PinPicture {
-    let png: Data
+    let encoded: PreparedPNG
     let cgImage: CGImage
     let pixels: CGSize
 
+    init(cgImage: CGImage) {
+        self.cgImage = cgImage
+        pixels = CGSize(width: cgImage.width, height: cgImage.height)
+        encoded = PreparedPNG(cgImage)
+    }
+
     init?(cgImage: CGImage, png: Data) {
         guard cgImage.width > 0, cgImage.height > 0, !png.isEmpty else { return nil }
-        self.png = png
+        encoded = PreparedPNG(data: png)
         self.cgImage = cgImage
         pixels = CGSize(width: cgImage.width, height: cgImage.height)
     }
@@ -22,7 +28,7 @@ struct PinPicture {
               CGImageSourceGetType(source) as String? == UTType.png.identifier,
               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
               cg.width > 0, cg.height > 0 else { return nil }
-        self.png = png
+        encoded = PreparedPNG(data: png)
         self.cgImage = cg
         pixels = CGSize(width: cg.width, height: cg.height)
     }
@@ -102,8 +108,8 @@ struct PinPicture {
             ctx.scaleBy(x: 1, y: -1)
         }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: oldW, height: oldH))
-        guard let output = ctx.makeImage(), let data = CaptureImage.pngData(output) else { return nil }
-        return PinPicture(cgImage: output, png: data)
+        guard let output = ctx.makeImage() else { return nil }
+        return PinPicture(cgImage: output)
     }
 }
 
@@ -211,6 +217,12 @@ final class ScreenPinPanel: NSPanel {
     private var editorWindow: NSPanel?
     private var editorCloseObserver: NSObjectProtocol?
     private var ocrCancelled: Locked<Bool>?
+    private(set) var recognizedText: String?
+    var recognizedLink: URL? { recognizedText.flatMap(CaptureLink.parse) }
+
+    func useRecognizedText(_ text: String?) {
+        if let text, !text.isEmpty { recognizedText = text }
+    }
     private let surface: PinSurface
     private(set) var zoom: CGFloat
     private(set) var clickThrough = false
@@ -269,10 +281,7 @@ final class ScreenPinPanel: NSPanel {
     }
 
     func copyPicture() {
-        let item = NSPasteboardItem()
-        guard item.setData(picture.png, forType: .png) else { return }
-        pasteboard.clearContents()
-        if pasteboard.writeObjects([item]) {
+        if picture.encoded.write(to: pasteboard) != nil {
             surface.showMessage(L("已复制图片"))
         } else {
             NSSound.beep()
@@ -280,6 +289,9 @@ final class ScreenPinPanel: NSPanel {
     }
 
     func replacePicture(_ updated: PinPicture, swapDimensions: Bool = false) {
+        ocrCancelled?.set(true)
+        ocrCancelled = nil
+        recognizedText = nil
         picture = updated
         if swapDimensions {
             naturalSize = CGSize(width: naturalSize.height, height: naturalSize.width)
@@ -317,7 +329,9 @@ final class ScreenPinPanel: NSPanel {
     }
 
     func recognizeText() {
-        ocrCancelled?.set(true)
+        guard ocrCancelled == nil else { return }
+        if let recognizedText { copyRecognizedText(recognizedText); return }
+        let count = pasteboard.changeCount
         let cancelled = Locked(false)
         ocrCancelled = cancelled
         let cg = picture.cgImage
@@ -332,14 +346,23 @@ final class ScreenPinPanel: NSPanel {
                 self.surface.showMessage(L("选区里没有识别到文字"), duration: 1.4)
                 return
             }
-            let item = NSPasteboardItem()
-            item.setString(text, forType: .string)
-            self.pasteboard.clearContents()
-            if self.pasteboard.writeObjects([item]) {
-                self.surface.showMessage(L("已复制识别的文字"), duration: 1.4)
-            } else {
-                NSSound.beep()
+            self.recognizedText = text
+            guard count == self.pasteboard.changeCount else {
+                self.surface.showMessage(L("剪贴板已更改，请重新取字"))
+                return
             }
+            self.copyRecognizedText(text)
+        }
+    }
+
+    private func copyRecognizedText(_ text: String) {
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        pasteboard.clearContents()
+        if pasteboard.writeObjects([item]) {
+            surface.showMessage(L("已复制识别的文字"), duration: 1.4)
+        } else {
+            NSSound.beep()
         }
     }
 
@@ -370,9 +393,8 @@ final class ScreenPinPanel: NSPanel {
             onDone: { [weak self, weak panel] annotations in
                 guard let self else { return }
                 if !annotations.marks.isEmpty,
-                   let rendered = photo.render(photo.bounds, marks: annotations.marks),
-                   let data = CaptureImage.pngData(rendered),
-                   let updated = PinPicture(cgImage: rendered, png: data) {
+                   let rendered = photo.render(photo.bounds, marks: annotations.marks) {
+                    let updated = PinPicture(cgImage: rendered)
                     self.replacePicture(updated)
                     self.surface.showMessage(L("已更新贴图标注"))
                 }
@@ -434,11 +456,15 @@ final class ScreenPinPanel: NSPanel {
         panel.begin { [weak self] result in
             guard let self else { return }
             savePanel = nil
-            let data = picture.png
+            let encoded = picture.encoded
             if result == .OK, let url = panel.url {
                 Task {
                     let error: Error? = await Task.detached(priority: .userInitiated) {
-                        do { try data.write(to: url, options: .atomic); return nil }
+                        do {
+                            guard let data = encoded.data() else { throw CocoaError(.fileWriteUnknown) }
+                            try data.write(to: url, options: .atomic)
+                            return nil
+                        }
                         catch { return error }
                     }.value
                     if let error {
@@ -702,6 +728,11 @@ private final class PinSurface: NSView {
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(L("复制图片"), symbol: "doc.on.doc") { panel.copyPicture() })
         menu.addItem(ActionMenuItem(L("识别文字"), symbol: "doc.text.viewfinder") { panel.recognizeText() })
+        if let url = panel.recognizedLink {
+            let entry = ActionMenuItem(L("打开网址"), symbol: "safari") { NSWorkspace.shared.open(url) }
+            entry.toolTip = url.absoluteString
+            menu.addItem(entry)
+        }
         menu.addItem(ActionMenuItem(L("编辑标注…"), symbol: "pencil.tip.crop.circle") { panel.editAnnotations() })
         menu.addItem(ActionMenuItem(L("保存 PNG…"), symbol: "square.and.arrow.down") { panel.savePicture() })
         menu.addItem(.separator())

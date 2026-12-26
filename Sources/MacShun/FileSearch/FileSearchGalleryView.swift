@@ -63,6 +63,7 @@ struct FileSearchGalleryView: View {
                             if case .file(let result) = row {
                                 galleryTile(result, position: position)
                                     .id(row.id)
+                                    .onAppear { model.approachPageEnd(position, id: row.id) }
                             }
                         }
                     }

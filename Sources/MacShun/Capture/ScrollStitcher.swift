@@ -104,13 +104,22 @@ struct ScrollStitcher {
     /// 在正反两个方向一起找位移。同样可信的多个周期（如重复表格）宁可等下一帧。
     private func alignment(_ frame: Frame, _ anchors: [Anchor]) -> (shift: Int, seam: Int)? {
         let h = frame.height, maxShift = h - max(16, h / 4)
+        // 同位置连续不变的上下边界往往是固定栏。旧帧落在这些区域的样本
+        // 不能作反证（内容被遮挡），也不能用作拼接点（容易把固定栏拼进正文）。
+        var top = 0, bottom = h
+        func stationary(_ row: Int) -> Bool {
+            let offset = row * Frame.stride
+            return frame.rows[offset..<(offset + Frame.stride)].elementsEqual(previous.rows[offset..<(offset + Frame.stride)])
+        }
+        while top < h / 3 && stationary(top) { top += 1 }
+        while bottom > h - h / 3 && stationary(bottom - 1) { bottom -= 1 }
         var candidates: [(shift: Int, quality: Double)] = []
         var sparseShifts: [Int] = []
         for shift in -maxShift...maxShift where shift != 0 {
             var total = 0, matches = 0, agreement = 0, first = h, last = 0
             for a in anchors {
                 let old = a.row + shift
-                guard old >= 0, old < h else { continue }
+                guard old >= top, old < bottom else { continue }
                 total += 1
                 let delta = distance(frame.rows, a.row * Frame.stride + a.column,
                                      previous.rows, old * Frame.stride + a.column)
@@ -148,7 +157,7 @@ struct ScrollStitcher {
 
         let matchingRows = anchors.compactMap { a -> Int? in
             let old = a.row + shift
-            guard old >= start, old < h,
+            guard old >= max(start, top), old < bottom,
                   distance(frame.rows, a.row * Frame.stride + a.column,
                            previous.rows, old * Frame.stride + a.column) <= 48 else { return nil }
             return a.row

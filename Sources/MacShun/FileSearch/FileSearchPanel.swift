@@ -453,6 +453,7 @@ final class FileSearchController {
             }
             self.configStore.config.fileSearch.addIndexedLocation(location)
         }
+        model.onEditKeyword = { [weak self] in self?.editKeyword($0) }
         model.onSaveFilters = { [weak self] in self?.saveFilters() }
         model.onEditBounds = { [weak self] kind in self?.editBounds(kind) }
         model.onExcludeFolder = { [weak self] path in
@@ -564,6 +565,28 @@ final class FileSearchController {
         if response == .OK, let url = picker.url { model.setFilterFolder(url.standardizedFileURL.path) }
         panel.makeKeyAndOrderFront(nil)
         model.focusSearch()
+    }
+
+    private func editKeyword(_ project: PinnedSearchFolder) {
+        guard !showingModal else { return }
+        let alert = NSAlert()
+        alert.messageText = L("设置文件夹关键词")
+        alert.informativeText = L("输入关键词和空格，即可在“%@”内搜索。留空可移除。", project.name)
+        let input = NSTextField(string: project.keyword ?? "")
+        input.setAccessibilityLabel(L("文件夹关键词"))
+        input.frame.size.width = 260
+        alert.accessoryView = input
+        alert.addButton(withTitle: L("保存"))
+        alert.addButton(withTitle: L("取消"))
+        alert.window.initialFirstResponder = input
+        alert.window.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
+        showingModal = true
+        while alert.runModal() == .alertFirstButtonReturn {
+            if model.setKeyword(input.stringValue, for: project.path) { break }
+            alert.informativeText = L("请使用未占用的关键词，最多 24 个字，只能包含文字、数字、短横线和下划线。")
+        }
+        showingModal = false
+        if panel.isVisible { refocus(); model.focusSearch() }
     }
 
     private func saveFilters() {
@@ -955,7 +978,7 @@ final class FileSearchModel: ObservableObject {
             pendingStaleClear?.cancel()
             pendingStaleClear = nil
             invalidateContentSearch()
-            parsedQuery = FileMatcher.Query(query)
+            parseKeyword()
             directoryStatus = nil
             restoreFolderSelection = nil
             updateFeatures()
@@ -1127,12 +1150,13 @@ final class FileSearchModel: ObservableObject {
         return options
     }
     var searchFolder: FileSearchFolder? {
+        let folder = folder ?? keywordFolder
         guard let folder, let filterFolder else { return folder ?? filterFolder }
         return SearchVolume.contains(index.resolvedLocationPath(filterFolder.path), under: index.resolvedLocationPath(folder.path))
             ? filterFolder : folder
     }
     private var hasConflictingFolders: Bool {
-        guard let folder, let filterFolder else { return false }
+        guard let folder = folder ?? keywordFolder, let filterFolder else { return false }
         let project = index.resolvedLocationPath(folder.path)
         let filter = index.resolvedLocationPath(filterFolder.path)
         return !SearchVolume.contains(filter, under: project) && !SearchVolume.contains(project, under: filter)
@@ -1229,12 +1253,13 @@ final class FileSearchModel: ObservableObject {
     }
 
     private func updateFeatures() {
-        featureResults = includesSystemFeatures && effectiveScope != .contents && parsedQuery.isPlainName && parsedQuery.filters.isEmpty
+        featureResults = keywordFolder == nil && keywordTarget == nil && includesSystemFeatures && effectiveScope != .contents && parsedQuery.isPlainName && parsedQuery.filters.isEmpty
             && (!hasPanelFilters || effectiveScope == .system)
             ? SystemFeature.search(query, browse: effectiveScope == .system) : []
     }
 
     private func refreshScope() {
+        parseKeyword()
         closeQuickLook(refocus: false)
         pendingStaleClear?.cancel()
         pendingStaleClear = nil
@@ -1310,6 +1335,7 @@ final class FileSearchModel: ObservableObject {
     var onShowResultMenu: () -> Void = {}
     var onChooseFolder: () -> Void = {}
     var onAddLocation: (String) -> Void = { _ in }
+    var onEditKeyword: (PinnedSearchFolder) -> Void = { _ in }
     var onSaveFilters: () -> Void = {}
     var onEditBounds: (FileSearchRangeKind) -> Void = { _ in }
     var onExcludeFolder: (String) -> Void = { _ in }
@@ -1319,6 +1345,28 @@ final class FileSearchModel: ObservableObject {
     var finderFolder: FinderSearchFolder?
     @Published private(set) var directoryStatus: FileNameSearch.DirectoryStatus?
     private var parsedQuery = FileMatcher.Query("")
+    private var keywordFolder: FileSearchFolder?
+    private var keywordTarget: PinnedSearchFolder?
+    private var searchText = ""
+
+    private func parseKeyword() {
+        let match = folder == nil && effectiveScope != .system ? pins.resolve(query) : nil
+        keywordTarget = match?.rest == nil && filterFolder == nil ? match?.project : nil
+        if let match, let rest = match.rest {
+            if keywordFolder?.path != match.project.path { keywordFolder = FileSearchFolder(path: match.project.path) }
+            searchText = rest
+        } else {
+            keywordFolder = nil
+            searchText = query
+        }
+        parsedQuery = FileMatcher.Query(searchText)
+    }
+
+    func setKeyword(_ text: String, for path: String) -> Bool {
+        guard pins.setKeyword(text, for: path) else { return false }
+        merge(resetSelection: false)
+        return true
+    }
     @Published private var activeNameSearch: Locked<Bool>?
     private var namesNeedRefresh = false
     private var deferredNameRefresh = false
@@ -2012,6 +2060,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     private func refreshPanelFilters() {
+        parseKeyword()
         pageLimit = Self.pageSize
         closeQuickLook(refocus: false)
         cancelDelete()
@@ -2033,10 +2082,20 @@ final class FileSearchModel: ObservableObject {
 
     func loadMoreResults(refocus: Bool = true) {
         guard hasMoreResults, !isLoadingResults else { return }
+        let needsNames = searchesNames && (nameResultsQuery != query || nameResults.count > pageLimit)
+        let needsContents = searchesTextForQuery && (contentResultsQuery != query || contentResults.count > pageLimit)
         pageLimit += Self.pageSize
-        searchNames(resetSelection: false)
-        scheduleContentSearch()
+        if needsNames { searchNames(resetSelection: false) }
+        if needsContents { scheduleContentSearch() }
+        if !isLoadingResults { merge(resetSelection: false) }
         if refocus { focusSearch() }
+    }
+
+    func approachPageEnd(_ position: Int, id: LauncherRow.ID) {
+        guard isShown, usesPanelResults, hasMoreResults, !isLoadingResults, !isPreviewing,
+              rows.indices.contains(position), rows[position].id == id,
+              position >= rows.count - min(12, max(4, visiblePageRows / 2)) else { return }
+        loadMoreResults(refocus: false)
     }
 
     func searchInside(_ result: FileSearchResult) {
@@ -2268,6 +2327,7 @@ final class FileSearchModel: ObservableObject {
     private func scheduleContentSearch() {
         invalidateContentSearch()
         let q = query
+        let words = searchText
         let folderPath = searchFolder?.path
         guard searchesTextForQuery, !hasConflictingFolders, !appliedPanelOptions.foldersOnly,
               ContentIndex.qualifies(parsedQuery.contentText) else {
@@ -2284,7 +2344,7 @@ final class FileSearchModel: ObservableObject {
         let limit = usesPanelResults ? pageLimit + 1 : 30
         let work = DispatchWorkItem { [weak self] in
             guard let self, !cancelled.get() else { return }
-            self.contentIndex.search(q, limit: limit, within: folderPath, options: options, cancelled: cancelled) { [weak self] hits in
+            self.contentIndex.search(words, limit: limit, within: folderPath, options: options, cancelled: cancelled) { [weak self] hits in
                 // 关键词、范围变了就不要了（只看关键词：文件名重搜不影响内容结果）
                 guard let self, self.isShown, self.contentCancelled === cancelled else { return }
                 // 打开过的文件往前放，其余按相关程度
@@ -2337,9 +2397,14 @@ final class FileSearchModel: ObservableObject {
             rows = pins.folders.map(LauncherRow.project)
             return
         }
-        let rawNamesFound = nameResultsQuery == query ? nameResults : []
+        var rawNamesFound = nameResultsQuery == query ? nameResults : []
+        if let target = keywordTarget, searchesNames, !hasPanelFilters {
+            rawNamesFound.removeAll { $0.path == target.path }
+            rawNamesFound.insert(FileSearchResult(path: target.path, name: target.name, isDirectory: true,
+                                                  score: 1000, canSearchInside: true), at: 0)
+        }
         let dialogAugmentedNames: [FileSearchResult] = {
-            guard inFileDialog && !showsHomeFolders && !nameHighlightTerms.isEmpty,
+            guard keywordFolder == nil && inFileDialog && !showsHomeFolders && !nameHighlightTerms.isEmpty,
                   folder == nil, filterFolder == nil, parsedQuery.filters.isEmpty,
                   panelOptions.kinds.isEmpty, panelOptions.modified == .any, panelOptions.size == .any else { return rawNamesFound }
             var existing = Set(rawNamesFound.map(\.path))
@@ -2783,13 +2848,17 @@ final class FileSearchModel: ObservableObject {
         selection = position
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(L("在此文件夹中搜索"), symbol: "magnifyingglass") { [weak self] in self?.openProject(project) })
+        menu.addItem(ActionMenuItem(L("设置文件夹关键词…"), symbol: "textformat") { [weak self] in self?.onEditKeyword(project) })
         menu.addItem(ActionMenuItem(L("取消固定"), symbol: "pin.slash") { [weak self] in self?.unpinProject(project.path) })
         return menu
     }
 
     func unpinProject(_ path: String) {
         pins.unpin(path)
-        merge(resetSelection: false)
+        if keywordFolder?.path == path || keywordTarget?.path == path {
+            let text = query
+            query = text
+        } else { merge(resetSelection: false) }
     }
 
     /// 结果右边的按钮。定位、复制做完关掉搜索框（和右键菜单一样）；删除要点两下
@@ -3407,7 +3476,7 @@ struct FileSearchView: View {
                                 }
                                 .id(row.id)
                             case .project(let project):
-                                PinnedFolderRow(name: project.name, path: project.path, selected: position == model.selection, expanded: expanded) {
+                                PinnedFolderRow(name: project.name, path: project.path, keyword: project.keyword, selected: position == model.selection, expanded: expanded) {
                                     model.openProject(project)
                                 }
                                 .id(row.id)
@@ -3428,6 +3497,7 @@ struct FileSearchView: View {
                             case .file(let result):
                                 fileRow(result, position: position, compact: compact, columns: fileColumns)
                                     .id(row.id)
+                                    .onAppear { if expanded { model.approachPageEnd(position, id: row.id) } }
                             }
                         }
                         if expanded && model.hasMoreResults {

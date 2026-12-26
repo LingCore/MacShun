@@ -3,7 +3,7 @@
 import Foundation
 
 /// 文件名和全文共用的过滤条件，只在当前查询中生效。
-struct FileSearchFilters {
+struct FileSearchFilters: Equatable {
     private(set) var suffixes: [[UInt8]] = []
     private(set) var excluded: [[UInt8]] = []
     private var sizes: [ClosedRange<Int64>] = []

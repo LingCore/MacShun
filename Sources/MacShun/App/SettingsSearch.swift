@@ -9,7 +9,7 @@ struct SettingsItem: Identifiable {
     enum ID: String {
         case keyboardEnabled, keyboardMode, ctrlAsCommand, textNavigation, systemShortcuts, finderShortcuts, shortcutOverview
         case inputSourceEnabled, inputSourceIndicator, inputSourceFallback, inputSourceRules
-        case captureShortcuts, captureSaveDirectory, captureFilenameTemplate, captureIncludeCursor, captureShutterSound, captureHoverAnimation
+        case captureShortcuts, captureSaveDirectory, captureAutoSave, captureFilenameTemplate, captureIncludeCursor, captureShutterSound, captureHoverAnimation
         case terminal, remoteDesktop, excludedApps
         case fileSearchEnabled, fileSearchOpenMode, fileSearchRepeatShortcut, fileSearchClearOnOpen
         case fileIndex, externalDrives, indexedLocations, fileSearchExcludedFolders, fileContents, imageText
@@ -110,6 +110,8 @@ extension SettingsItem {
               keywords: "截图 截屏 识别屏幕文字 取字 screenshot capture screen text ocr"),
         .init(id: .captureSaveDirectory, tab: .capture, title: "默认保存目录",
               keywords: "截图 保存 文件夹 路径 快速保存 自动保存 screenshot save folder directory"),
+        .init(id: .captureAutoSave, tab: .capture, title: "复制或贴图时自动保存",
+              keywords: "截图 自动存档 自动保存 长截图 自动保存截图 screenshot pin auto save"),
         .init(id: .captureFilenameTemplate, tab: .capture, title: "文件名格式",
               keywords: "截图 命名 模板 日期 时间 应用 尺寸 filename template format stem yyyyMMdd"),
         .init(id: .captureIncludeCursor, tab: .capture, title: "截图包含鼠标指针",
