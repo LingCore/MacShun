@@ -8,6 +8,8 @@ final class ScrollCaptureStatus: ObservableObject {
     @Published var message = L("正在准备长截图…")
     @Published var canFinish = false
     @Published var thumbnail: CGImage?
+    @Published var bodyColumns: Range<Int>?
+    @Published var trimSidebars = false
     @Published var canRetry = false
     @Published var needsBacktrack = false
     init(height: Int) { self.height = height }
@@ -49,6 +51,7 @@ struct CaptureActionButton: View {
 struct ScrollCaptureControls: View {
     @ObservedObject var status: ScrollCaptureStatus
     let finish: (ScrollingCapture.Output) -> Void
+    let setTrim: (Bool) -> Void
     let retry: () -> Void
     let cancel: () -> Void
 
@@ -70,6 +73,12 @@ struct ScrollCaptureControls: View {
                     .foregroundStyle(status.needsBacktrack ? .primary : .secondary)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
+                if status.bodyColumns != nil {
+                    Toggle(L("去除固定侧栏"), isOn: Binding(get: { status.trimSidebars }, set: setTrim))
+                        .toggleStyle(.checkbox)
+                        .font(.callout)
+                        .disabled(!status.canFinish)
+                }
             }
         }
         .padding(12)

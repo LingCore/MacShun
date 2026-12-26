@@ -103,6 +103,83 @@ struct ScrollStitcherTests {
         #expect(thumbnail.height == 128 && thumbnail.width <= 112)
     }
 
+    /// 两侧目录先随页面小幅移动，再吸附。中间正文和两侧各有独立的位移。
+    private func columns(body: Int, sidebar: Int, height: Int = 480) throws -> CGImage {
+        let center = try image(top: body, height: height)
+        let sides = try image(top: sidebar + 10000, height: height)
+        let context = try #require(CGContext(data: nil, width: center.width, height: height, bitsPerComponent: 8,
+                                             bytesPerRow: center.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let rect = CGRect(x: 0, y: 0, width: center.width, height: height)
+        context.draw(sides, in: rect)
+        context.clip(to: rect.insetBy(dx: 42, dy: 0))
+        context.draw(center, in: rect)
+        return try #require(context.makeImage())
+    }
+
+    @Test func stickyColumnsDoNotOverrideFastBodyOrCropWithoutConsent() throws {
+        var stitch = try #require(ScrollStitcher(try columns(body: 0, sidebar: 0)))
+        #expect(try stitch.append(columns(body: 382, sidebar: 8)) == .appended)
+        #expect(stitch.height == 862)
+        #expect(try stitch.append(columns(body: 625, sidebar: 8)) == .appended)
+        #expect(stitch.bodyColumns == nil)
+        #expect(try stitch.append(columns(body: 982, sidebar: 8)) == .appended)
+        let range = try #require(stitch.bodyColumns)
+        #expect(range.lowerBound > 0 && range.lowerBound <= 42)
+        #expect(range.upperBound < 220 && range.upperBound >= 178)
+        #expect(stitch.result()?.width == 220)
+        let cropped = stitch.takeResult(columns: range)
+        let trimmed = try #require(cropped)
+        #expect(trimmed.width == range.count && trimmed.height == 1462)
+        let expected = try image(top: 0, height: 1462)
+        func center(_ image: CGImage, left: Int) throws -> Data {
+            let crop = try #require(image.cropping(to: CGRect(x: left, y: 0, width: 136, height: image.height)))
+            return try #require(ScrollStitcher(crop)?.result()?.dataProvider?.data as Data?)
+        }
+        #expect(try center(trimmed, left: 42 - range.lowerBound) == center(expected, left: 42))
+    }
+
+    @Test func wideCarouselAtRestDoesNotReportLostOverlap() throws {
+        let first = try image(top: 50, height: 480)
+        let context = try #require(CGContext(data: nil, width: first.width, height: first.height, bitsPerComponent: 8,
+                                             bytesPerRow: first.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(first, in: CGRect(x: 0, y: 0, width: first.width, height: first.height))
+        context.setFillColor(CGColor(gray: 0.5, alpha: 1))
+        context.fill(CGRect(x: 0, y: 100, width: first.width, height: 250))
+        var stitch = try #require(ScrollStitcher(try image(top: 0, height: 480)))
+        #expect(stitch.append(first) == .appended)
+        let change = try #require(context.makeImage())
+        #expect(stitch.append(change) == .unchanged)
+        #expect(stitch.height == 530)
+        #expect(try stitch.append(image(top: 280, height: 480)) == .appended)
+        #expect(stitch.height == 760 && stitch.bodyColumns == nil)
+    }
+
+    @Test func fixedBarsAndOneRuleCannotHideAGap() throws {
+        func fixed(_ top: Int) throws -> CGImage { try image(top: top, height: 480, header: 100, footer: 100) }
+        var stitch = try #require(ScrollStitcher(try fixed(0)))
+        #expect(try stitch.append(fixed(500)) == .noOverlap)
+        #expect(try stitch.append(fixed(60)) == .appended)
+        #expect(try stitch.append(fixed(600)) == .noOverlap)
+        #expect(stitch.height == 540)
+
+        func ruled(_ top: Int, _ line: Int) throws -> CGImage {
+            let context = try #require(CGContext(data: nil, width: 220, height: 480, bitsPerComponent: 8,
+                                                 bytesPerRow: 880, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(try image(top: top, height: 480), in: CGRect(x: 0, y: 0, width: 220, height: 480))
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 50, y: 0, width: 170, height: 480))
+            context.setFillColor(CGColor(gray: 0, alpha: 1))
+            context.fill(CGRect(x: 50, y: line, width: 170, height: 1))
+            return try #require(context.makeImage())
+        }
+        var rule = try #require(ScrollStitcher(try ruled(0, 180)))
+        #expect(try rule.append(ruled(600, 220)) == .noOverlap)
+        #expect(rule.height == 480)
+    }
+
     @Test func repeatPatternsAndSizeLimitNeverInventRows() throws {
         var repeated = try #require(ScrollStitcher(try image(top: 0, height: 200, repeatEvery: 22)))
         #expect(try repeated.append(image(top: 7, height: 200, repeatEvery: 22)) == .noOverlap)

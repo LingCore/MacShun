@@ -54,7 +54,48 @@ struct ScrollStitcher {
         let row: Int, column: Int
     }
 
+    /// 只建议裁掉边缘的静止文字。要求多帧确认，正文一侧留一列采样余量。
+    private struct Sidebar {
+        private var confirmations = 0
+        private var inset = 0
+        var pixels: Int { confirmations >= 2 ? inset : 0 }
+
+        mutating func observe(_ frame: Frame, after previous: Frame, right: Bool) {
+            let count = Frame.stride
+            var stationary = 0
+            for column in 0..<(count / 3) {
+                let x = right ? count - 1 - column : column
+                var changed = 0, edges = 0, fixed = 0
+                for y in stride(from: frame.height / 5, to: frame.height * 4 / 5, by: max(1, frame.height / 480)) {
+                    let i = y * count + x
+                    let delta = abs(Int(previous.rows[i]) - Int(frame.rows[i]))
+                    if delta > 12 { changed += 1 }
+                    if abs(Int(previous.rows[i]) - Int(previous.rows[i - count])) > 14 {
+                        edges += 1
+                        if delta <= 10 { fixed += 1 }
+                    }
+                }
+                if edges >= 6 && fixed * 10 >= edges * 7 {
+                    stationary += 1
+                } else if changed >= 8 {
+                    guard stationary >= 4, column >= 7 else { return }
+                    let margin = min(frame.width / 4, (column - 1) * frame.width / count)
+                    inset = confirmations == 0 ? margin : min(inset, margin)
+                    confirmations += 1
+                    return
+                }
+            }
+        }
+    }
+
+    private var left = Sidebar(), right = Sidebar()
+    var bodyColumns: Range<Int>? {
+        guard left.pixels + right.pixels > 0 else { return nil }
+        return left.pixels..<(width - right.pixels)
+    }
+
     private var previous: Frame
+    private var priorRows: [UInt8] = []
     private var canvas: Data
     private var headroom = 0
     private var position = 0
@@ -189,7 +230,86 @@ struct ScrollStitcher {
         return (shift, sorted[sorted.count / 2])
     }
 
+    /// 网页顶栏和目录可能先随正文滚动几像素再吸附。单独核对中央半屏，
+    /// 用相邻两行的变化定位，在重叠区复核，避免把侧栏的位移当成正文位移。
+    private func documentMatch(_ frame: Frame) -> (shift: Int, seam: Int)? {
+        let h = frame.height
+        let span = Frame.stride / 2
+        func center(_ y: Int) -> Range<Int> {
+            let start = y * Frame.stride + span / 2
+            return start..<(start + span)
+        }
+        func signatures(_ frame: Frame) -> [Int] {
+            (0..<h).map { y in
+                frame.rows[center(y)].reduce(0) { $0 &* 31 &+ Int($1) }
+            }
+        }
+        let old = signatures(previous), new = signatures(frame)
+        var index = [Int: [Int]]()
+        for y in 1..<h where old[y] != old[y - 1] {
+            if (index[old[y]]?.count ?? 0) < 8 { index[old[y], default: []].append(y) }
+        }
+        var shifts = Set<Int>()
+        let maxShift = h - max(16, h / 10)
+        for y in 1..<h where new[y] != new[y - 1] {
+            // 跳过高频重复行，限制长表格的复核成本。
+            guard let positions = index[new[y]], positions.count < 8 else { continue }
+            for p in positions where p != y && abs(p - y) <= maxShift && old[p - 1] == new[y - 1] {
+                shifts.insert(p - y)
+                if shifts.count > 64 { return nil }
+            }
+        }
+        var header = 0, footer = 0
+        while header < h / 4 && old[header] == new[header] { header += 1 }
+        while footer < h / 4 && old[h - 1 - footer] == new[h - 1 - footer] { footer += 1 }
+        var result: (shift: Int, seam: Int)?
+        for shift in shifts {
+            let lo = max(0, -shift), hi = min(h, h - shift)
+            let overlap = hi - lo
+            var matched = 0, edges = [Int]()
+            for y in lo..<hi where new[y] == old[y + shift] {
+                matched += 1
+                if y > lo && new[y] != new[y - 1] && new[y - 1] == old[y + shift - 1] {
+                    edges.append(y)
+                }
+            }
+            guard matched >= max(16, (overlap - footer) / 3), overlap - matched <= max(h / 6, footer + h / 80),
+                  let first = edges.first, let last = edges.last,
+                  max(last, last + shift) >= h / 4, min(first, first + shift) < 3 * h / 4 else { continue }
+            let seam = edges[edges.count / 2]
+            if edges.count < 12 {
+                // 中央只有分隔线或等距代码时，同时核对两侧；固定栏保持原位也视为一致。
+                let radius = min(12, h / 30)
+                if edges.count < 3 {
+                    guard edges.count == 1, seam - radius >= lo, seam + radius <= hi,
+                          new[seam - radius] != new[seam + radius - 1] else { continue }
+                }
+                let start = lo + header, end = hi - footer
+                guard end - start >= 16 else { continue }
+                var mismatches = 0
+                for y in start..<end {
+                    let offset = y * Frame.stride
+                    for i in offset..<(offset + Frame.stride) {
+                        let value = Int(frame.rows[i])
+                        if abs(value - Int(previous.rows[i])) > 16 &&
+                            abs(value - Int(previous.rows[i + shift * Frame.stride])) > 16 {
+                            mismatches += 1
+                            break
+                        }
+                    }
+                }
+                guard mismatches * (edges.count == 1 ? 3 : 4) <= end - start else { continue }
+            }
+            guard frame.rows[center(seam)].elementsEqual(previous.rows[center(seam + shift)]) else { continue }
+            // 重复内容存在多个解时，留给原有的分区和像素匹配。
+            guard result == nil else { return nil }
+            result = (shift, seam)
+        }
+        return result
+    }
+
     private func match(_ frame: Frame) -> (shift: Int, seam: Int)? {
+        if let result = documentMatch(frame) { return result }
         let points = anchors(in: frame)
         guard points.count >= 2 else { return nil }
         if let result = alignment(frame, points) { return result }
@@ -270,6 +390,28 @@ struct ScrollStitcher {
         return active > 0 && (last - first) * 3 < frame.height * 2 && moving <= active * 5 && stationary >= active * 4
     }
 
+    /// 宽幅轮播切换时左右没有静止区。仅在未能定位时检查其上下是否仍是同一段正文。
+    private func stationaryAroundAnimation(_ frame: Frame) -> Bool {
+        // 上下两段必须在上次已确认的滚动中移动过，固定栏不能证明正文还在原位。
+        guard !priorRows.isEmpty else { return false }
+        let h = frame.height
+        var first = h, last = 0, above = 0, below = 0
+        for y in 1..<h {
+            let start = y * Frame.stride + Frame.stride / 4
+            let columns = start..<(start + Frame.stride / 2)
+            if !frame.rows[columns].elementsEqual(previous.rows[columns]) {
+                first = min(first, y)
+                last = y
+                below = 0
+                if (last - first) * 5 > h * 3 { return false }
+            } else if !frame.rows[columns].elementsEqual(priorRows[columns]),
+                      columns.contains(where: { abs(Int(frame.rows[$0]) - Int(frame.rows[$0 - Frame.stride])) > 24 }) {
+                if first == h { above += 1 } else { below += 1 }
+            }
+        }
+        return first < h && above >= 12 && below >= 12
+    }
+
     /// 光标和滚动条的闪动只改变少量像素列。找不到位移时，检查其余内容是否留在原位。
     private func hasOnlyNarrowChanges(_ frame: Frame) -> Bool {
         let columnLimit = min(24, max(4, width / 50))
@@ -302,12 +444,17 @@ struct ScrollStitcher {
         guard image.width == width, image.height == previous.height, let frame = Frame(image) else { return .noOverlap }
         if frame.rows == previous.rows || hasOnlyLocalMotion(frame) { return .unchanged }
         guard height > 0, let match = match(frame) else {
-            return hasOnlyNarrowChanges(frame) ? .unchanged : .noOverlap
+            return hasOnlyNarrowChanges(frame) || stationaryAroundAnimation(frame) ? .unchanged : .noOverlap
         }
         let next = position + match.shift
         let above = max(0, -next), below = max(0, next + frame.height - height)
         let growth = above + below
         guard height + growth <= maximumHeight else { return .limit }
+        if growth >= 4, width >= 192 {
+            left.observe(frame, after: previous, right: false)
+            right.observe(frame, after: previous, right: true)
+        }
+        priorRows = previous.rows
         previous = frame
         position = max(0, next)
         guard growth > 0 else { return .backtracked }
@@ -363,11 +510,13 @@ struct ScrollStitcher {
         return makeImage(from: canvas[(headroom * width * 4)...], width: width, height: height)
     }
 
-    mutating func takeResult() -> CGImage? {
+    mutating func takeResult(columns: Range<Int>? = nil) -> CGImage? {
         let image = result()
+        let rows = height
         canvas = Data()
         height = 0
-        return image
+        guard let columns else { return image }
+        return image?.cropping(to: CGRect(x: columns.lowerBound, y: 0, width: columns.count, height: rows))
     }
 
     private func makeImage(from data: Data, width: Int, height: Int) -> CGImage? {

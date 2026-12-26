@@ -13,15 +13,15 @@ private actor ScrollAssembly {
         self.stitcher = stitcher
     }
 
-    func accept(_ image: CGImage) -> (ScrollStitcher.Progress, Int, CGImage?) {
+    func accept(_ image: CGImage) -> (ScrollStitcher.Progress, Int, CGImage?, Range<Int>?) {
         let progress = stitcher.append(image)
-        return (progress, stitcher.height, progress == .appended ? stitcher.thumbnail() : nil)
+        return (progress, stitcher.height, progress == .appended ? stitcher.thumbnail() : nil, stitcher.bodyColumns)
     }
 
     func thumbnail() -> CGImage? { stitcher.thumbnail() }
 
-    func finish() -> (CGImage, Data)? {
-        guard let image = stitcher.takeResult() else { return nil }
+    func finish(columns: Range<Int>?) -> (CGImage, Data)? {
+        guard let image = stitcher.takeResult(columns: columns) else { return nil }
         guard let png = Self.encode(image) else { return nil }
         return (image, png)
     }
@@ -132,6 +132,7 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         let width = min(480, visible.width - 12)
         let host = NSHostingView(rootView: ScrollCaptureControls(status: status,
             finish: { [weak self] in self?.requestFinish($0) },
+            setTrim: { [weak self] in self?.setTrim($0) },
             retry: { [weak self] in self?.retry?() }, cancel: { [weak self] in self?.onClose() })
             .frame(width: width)
             .fixedSize(horizontal: false, vertical: true)
@@ -140,6 +141,17 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             })
         hud.contentView = host
         placeControls(size: host.fittingSize, in: visible)
+    }
+
+    private func setTrim(_ enabled: Bool) {
+        status.trimSidebars = enabled
+        var rect = region.area
+        if enabled, let columns = status.bodyColumns {
+            let scale = rect.width / CGFloat(region.width)
+            rect.origin.x += CGFloat(columns.lowerBound) * scale
+            rect.size.width = CGFloat(columns.count) * scale
+        }
+        outline.setFrame(rect.insetBy(dx: -2, dy: -2), display: true)
     }
 
     private func placeControls(size: CGSize, in visible: CGRect) {
@@ -173,6 +185,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         status.canRetry = false
         status.height = region.height
         status.thumbnail = nil
+        status.bodyColumns = nil
+        setTrim(false)
         status.needsBacktrack = false
         status.message = L("正在准备长截图…")
         FrontAppTracker.shared.scrollingCaptureActive.set(true)
@@ -201,11 +215,15 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
                         status.canFinish = true
                         continue
                     }
-                    let (progress, height, thumbnail) = await current.accept(frame)
+                    let (progress, height, thumbnail, columns) = await current.accept(frame)
                     try Task.checkCancellation()
                     overlap.recordFrame(progress)
                     if status.height != height { status.height = height }
                     if let thumbnail { status.thumbnail = thumbnail }
+                    // 勾选后冻结蓝框边界，最后到达的帧不能改变已确认的导出区域。
+                    if requested == nil, !status.trimSidebars, status.bodyColumns != columns {
+                        status.bodyColumns = columns
+                    }
                     if progress == .limit {
                         notice = L("已达到长图尺寸上限，可复制已截部分。")
                         break
@@ -230,7 +248,9 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
             guard let assembly else { fail(ScrollCaptureError.noImage); return }
             status.canFinish = false
             status.message = L("正在生成长图…")
-            let result = await assembly.finish()
+            let columns = status.trimSidebars ? status.bodyColumns : nil
+            status.bodyColumns = nil
+            let result = await assembly.finish(columns: columns)
             guard !Task.isCancelled else { return }
             guard let result else { fail(ScrollCaptureError.noImage); return }
             output = result
@@ -332,8 +352,8 @@ final class ScrollingCapture: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onPreviewKey = { [weak self] event in self?.handlePreviewKey(event) ?? false }
         preview = panel
-        let scale = region.source.width / CGFloat(image.width)
-        original = CaptureImage(image: image, size: CGSize(width: region.source.width, height: CGFloat(image.height) * scale))
+        let scale = region.source.width / CGFloat(region.width)
+        original = CaptureImage(image: image, size: CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale))
         showOutput()
         panel.setContentSize(size)
         panel.makeKeyAndOrderFront(nil)

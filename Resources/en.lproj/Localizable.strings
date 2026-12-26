@@ -616,6 +616,7 @@
 "长截图需要矩形选区" = "Scrolling capture requires a rectangular selection";
 "正在准备长截图…" = "Preparing scrolling capture…";
 "长截图 · %ld px" = "Scrolling capture · %ld px";
+"去除固定侧栏" = "Trim fixed sidebars";
 "长截图预览" = "Scrolling Screenshot Preview";
 "在蓝框内上下滚动，结束后点“复制”。" = "Scroll up or down inside the blue frame. Click Copy to finish.";
 "这里已截过，继续滚动可向两端扩展。" = "Already captured. Keep scrolling to extend either end.";
