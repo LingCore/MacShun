@@ -37,7 +37,16 @@ enum ScrollCaptureError: LocalizedError {
 }
 
 struct ScrollCaptureSource {
-    typealias Frames = AsyncThrowingStream<CGImage, Error>
+    struct Sample {
+        let image: CGImage
+        let reference: Int?
+
+        init(_ image: CGImage, reference: Int? = nil) {
+            self.image = image
+            self.reference = reference
+        }
+    }
+    typealias Frames = AsyncThrowingStream<Sample, Error>
     typealias Factory = @MainActor (ScrollCaptureRegion, Set<CGWindowID>) async throws -> ScrollCaptureSource
 
     let frames: Frames
@@ -51,6 +60,7 @@ struct ScrollCaptureSource {
 
     private struct Target: Equatable {
         let id: CGWindowID
+        let pid: pid_t
         let bounds: CGRect
     }
 
@@ -80,6 +90,12 @@ struct ScrollCaptureSource {
         let buffer = buffer(width: region.width, height: region.height)
         let receiver = ScrollFrameReceiver(width: region.width, height: region.height, frames: buffer.continuation) {
             Self.window(at: center) == target
+        }
+        if let target {
+            let area = CGRect(x: center.x - region.area.width / 2, y: center.y - region.area.height / 2,
+                              width: region.area.width, height: region.area.height)
+            let scale = CGFloat(region.height) / region.area.height
+            receiver.queue.async { receiver.prepareProbe(pid: target.pid, area: area, scale: scale) }
         }
         let stream = SCStream(filter: filter, configuration: config, delegate: receiver)
         try stream.addStreamOutput(receiver, type: .screen, sampleHandlerQueue: receiver.queue)
@@ -111,7 +127,7 @@ struct ScrollCaptureSource {
                   let id = row[kCGWindowNumber as String] as? CGWindowID,
                   let dict = row[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: dict), rect.contains(point) else { continue }
-            return Target(id: id, bounds: rect)
+            return Target(id: id, pid: row[kCGWindowOwnerPID as String] as? pid_t ?? 0, bounds: rect)
         }
         return nil
     }
@@ -126,6 +142,7 @@ private final class ScrollFrameReceiver: NSObject, SCStreamOutput, SCStreamDeleg
     private let targetIsUnchanged: @Sendable () -> Bool
     private let context = CIContext(options: [.cacheIntermediates: false])
     private(set) var hasFrame = false  // 只在 queue 上访问
+    private var probe: ScrollReferenceProbe?
     private var lastTargetCheck: Double = 0  // 只在 queue 上访问
 
     init(width: Int, height: Int, frames: ScrollCaptureSource.Frames.Continuation,
@@ -134,6 +151,10 @@ private final class ScrollFrameReceiver: NSObject, SCStreamOutput, SCStreamDeleg
         self.height = height
         self.frames = frames
         self.targetIsUnchanged = targetIsUnchanged
+    }
+
+    func prepareProbe(pid: pid_t, area: CGRect, scale: CGFloat) {
+        probe = ScrollReferenceProbe(pid: pid, area: area, scale: scale)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -154,13 +175,20 @@ private final class ScrollFrameReceiver: NSObject, SCStreamOutput, SCStreamDeleg
                 frames.finish(throwing: ScrollCaptureError.screenChanged)
                 return
             }
+            // 积压帧不匹配更晚的元素位置；读不到或权限未授予时沿用图像匹配。
+            var reference: Int?
+            if let probe, let stamp = attachments.first?[.displayTime] as? UInt64 {
+                let time = CMClockMakeHostTimeFromSystemUnits(stamp)
+                let elapsed = CMClockGetTime(CMClockGetHostTimeClock()) - time
+                if (0...0.016).contains(elapsed.seconds) { reference = probe.read() }
+            }
             let input = CIImage(cvPixelBuffer: pixels)
             guard let image = context.createCGImage(input, from: input.extent) else {
                 frames.finish(throwing: ScrollCaptureError.noImage)
                 return
             }
             hasFrame = true
-            frames.yield(image)
+            frames.yield(.init(image, reference: reference))
         }
     }
 

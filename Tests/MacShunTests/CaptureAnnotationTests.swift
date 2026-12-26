@@ -1536,11 +1536,11 @@ struct CaptureAnnotationTests {
         flow.start { region, _ in
             let buffer = ScrollCaptureSource.buffer(width: region.width, height: region.height)
             producer = buffer.continuation
-            buffer.continuation.yield(first)
+            buffer.continuation.yield(.init(first))
             return ScrollCaptureSource(frames: buffer.stream, stop: { buffer.continuation.finish() })
         }
         try await wait { producer != nil }
-        producer?.yield(second)
+        producer?.yield(.init(second))
         func resultWindow() -> NSWindow? {
             NSApp.windows.first { w in
                 w.isVisible && (w.contentView as? NSHostingView<ScrollCapturePreview>)?.rootView.image.width == 840

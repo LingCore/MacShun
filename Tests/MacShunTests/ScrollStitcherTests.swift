@@ -232,6 +232,77 @@ struct ScrollStitcherTests {
         #expect(stitch.height == 800)
     }
 
+    @Test func documentOffsetRequiresAgreementAndHandlesRetina() throws {
+        let area = CGRect(x: 0, y: 0, width: 640, height: 400)
+        let page = CGRect(x: 0, y: -200, width: 640, height: 3600)
+        let card = CGRect(x: 80, y: 180, width: 400, height: 80)
+        #expect(ScrollLandmarks(frames: [page], area: area, scale: 2) == nil)
+        let anchors = try #require(ScrollLandmarks(frames: [page, card], area: area, scale: 2))
+        let moved = page.offsetBy(dx: 0, dy: -108.5)
+        #expect(anchors.offset([moved, card.offsetBy(dx: 0, dy: -108.5)]) == 217)
+        #expect(anchors.offset([moved, card]) == nil)
+        #expect(anchors.offset([moved, nil]) == nil)
+        #expect(anchors.offset([moved, card.offsetBy(dx: 20, dy: -108.5)]) == nil)
+        #expect(anchors.offset([moved, card.offsetBy(dx: 0, dy: -90)]) == nil)
+    }
+
+    @Test func geometryDisambiguatesRepeatedCardsButCannotBridgeAnEntirePage() throws {
+        let first = try image(top: 0, height: 480, repeatEvery: 230)
+        let second = try image(top: 270, height: 480, repeatEvery: 230)
+        var stitch = try #require(ScrollStitcher(first, reference: 0))
+        #expect(stitch.append(second, reference: 270) == .appended)
+        let expected = try image(top: 0, height: 750, repeatEvery: 230)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+        #expect(try stitch.append(image(top: 1150, height: 480), reference: 1150) == .noOverlap)
+        #expect(stitch.height == 750)
+    }
+
+    @Test func staleReferenceCannotMoveAClearSeam() throws {
+        var stitch = try #require(ScrollStitcher(try image(top: 800, height: 480), reference: 0))
+        #expect(try stitch.append(image(top: 640, height: 480), reference: -180) == .appended)
+        #expect(stitch.height == 640)
+        let expected = try image(top: 640, height: 640)
+        #expect(stitch.result()?.dataProvider?.data as Data? == expected.dataProvider?.data as Data?)
+    }
+
+    @Test func landmarksCannotBridgeFixedBarsOrWholeScreenJumps() throws {
+        func bars(_ shade: CGFloat) throws -> CGImage {
+            let ctx = try #require(CGContext(data: nil, width: 220, height: 480, bitsPerComponent: 8,
+                                             bytesPerRow: 880, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 220, height: 480))
+            ctx.setFillColor(CGColor(gray: shade, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 100, width: 220, height: 280))
+            return try #require(ctx.makeImage())
+        }
+        var chrome = try #require(ScrollStitcher(try bars(0.45), reference: 0))
+        #expect(try chrome.append(bars(0.3), reference: 380) == .noOverlap)
+        #expect(chrome.height == 480)
+        var repeated = try #require(ScrollStitcher(try image(top: 0, height: 480, repeatEvery: 700), reference: 0))
+        #expect(try repeated.append(image(top: 740, height: 480, repeatEvery: 700), reference: 740) == .noOverlap)
+        #expect(repeated.height == 480)
+    }
+
+    @Test func stationaryCardsChangingBrightnessCannotGrowTheCanvas() throws {
+        func cards(_ bright: Bool) throws -> CGImage {
+            let ctx = try #require(CGContext(data: nil, width: 220, height: 480, bitsPerComponent: 8,
+                                             bytesPerRow: 880, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            func draw(_ y: Int, _ height: Int, _ shade: CGFloat) {
+                ctx.setFillColor(CGColor(gray: shade / 255, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: y, width: 220, height: height))
+            }
+            draw(0, 480, bright ? 249 : 240)
+            draw(330, 50, bright ? 129 : 120)
+            draw(130, 50, bright ? 80 : 120)
+            return try #require(ctx.makeImage())
+        }
+        var stitch = try #require(ScrollStitcher(try cards(false)))
+        _ = try stitch.append(cards(true))
+        #expect(stitch.height == 480)
+    }
+
     @Test func repeatPatternsAndSizeLimitNeverInventRows() throws {
         var repeated = try #require(ScrollStitcher(try image(top: 0, height: 200, repeatEvery: 22)))
         #expect(try repeated.append(image(top: 7, height: 200, repeatEvery: 22)) == .noOverlap)
@@ -402,10 +473,10 @@ struct ScrollStitcherTests {
         let controller = ScreenCaptureController(clipboard: clipboard, makeScrollSource: { region, _ in
             let buffer = ScrollCaptureSource.buffer(width: region.width, height: region.height)
             producer = buffer.continuation
-            buffer.continuation.yield(first)
+            buffer.continuation.yield(.init(first))
             return ScrollCaptureSource(frames: buffer.stream) {
                 stopped += 1
-                if (2...5).contains(stopped) { buffer.continuation.yield(last) }
+                if (2...5).contains(stopped) { buffer.continuation.yield(.init(last)) }
                 if stopped == 5 {
                     board.clearContents()
                     board.setString("newer", forType: .string)
@@ -449,7 +520,7 @@ struct ScrollStitcherTests {
         #expect(!FrontAppTracker.shared.scrollingCaptureActive.get() && board.changeCount == count)
         #expect(stopped == 1)
         try await start()
-        producer?.yield(middle)
+        producer?.yield(.init(middle))
         // 模拟点击完成后最后一张画面才抵达，缓冲区应先排空再打开预览。
         try await waitUntil("scroll finished") {
             controller.finishScrolling(.preview)
@@ -474,7 +545,7 @@ struct ScrollStitcherTests {
         // 默认完成直接复制，排空最后一帧后关闭控制条，不创建预览。
         let previousCount = board.changeCount
         try await start()
-        producer?.yield(middle)
+        producer?.yield(.init(middle))
         try await waitUntil("copied without preview") {
             controller.finishScrolling()
             return board.changeCount != previousCount
@@ -485,7 +556,7 @@ struct ScrollStitcherTests {
 
         // 结束时才发现最后一帧跨过了整屏，原图留在控制条供选择。
         try await start()
-        producer?.yield(last)
+        producer?.yield(.init(last))
         producer?.finish()
         try await waitUntil("stopped on partial capture") { stopped == 4 }
         #expect(preview() == nil && board.data(forType: .png) == direct)
@@ -498,7 +569,7 @@ struct ScrollStitcherTests {
 
         // 用户在编码前已另行复制。迟到的长图不能覆盖这次复制。
         try await start()
-        producer?.yield(middle)
+        producer?.yield(.init(middle))
         try await waitUntil("other copy while draining") {
             if stopped < 5 { controller.finishScrolling() }
             return stopped == 5
@@ -513,13 +584,13 @@ struct ScrollStitcherTests {
 
         // 等待末帧的图片加载。首个失配帧不应让完成操作过早丢弃稍后抵达的画面。
         try await start()
-        producer?.yield(last)
+        producer?.yield(.init(last))
         let beforeRetry = board.changeCount
         try await Task.sleep(for: .milliseconds(100))
         controller.finishScrolling()
         try await Task.sleep(for: .milliseconds(250))
-        producer?.yield(middle)
-        producer?.yield(last)
+        producer?.yield(.init(middle))
+        producer?.yield(.init(last))
         try await waitUntil("late repaint after finish") { board.changeCount != beforeRetry }
         let reconnected = try #require(board.data(forType: .png))
         #expect(NSBitmapImageRep(data: reconnected)?.pixelsHigh == 360)
@@ -541,12 +612,12 @@ struct ScrollStitcherTests {
         flow.start { _, _ in
             ScrollCaptureSource(frames: buffer.stream, stop: { buffer.continuation.finish() })
         }
-        buffer.continuation.yield(first)
-        buffer.continuation.yield(try placeholder(top: 250, rows: 270..<460))
+        buffer.continuation.yield(.init(first))
+        buffer.continuation.yield(.init(try placeholder(top: 250, rows: 270..<460)))
         try await Task.sleep(for: .milliseconds(140))
         flow.requestFinish()
         try await Task.sleep(for: .milliseconds(250))
-        buffer.continuation.yield(try image(top: 250, height: 480))
+        buffer.continuation.yield(.init(try image(top: 250, height: 480)))
         let deadline = ContinuousClock.now + .seconds(4)
         while !closed && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         try #require(closed)

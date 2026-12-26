@@ -94,8 +94,10 @@ struct ScrollStitcher {
         return left.pixels..<(width - right.pixels)
     }
 
+    private var reference: Int?
     private var previous: Frame
     private var priorRows: [UInt8] = []
+    private var lastShift = 0
     private var misses = 0
     private var canvas: Data
     private var headroom = 0
@@ -104,8 +106,9 @@ struct ScrollStitcher {
     let width: Int
     private(set) var height: Int
 
-    init?(_ image: CGImage, maximumHeight: Int = heightLimit) {
+    init?(_ image: CGImage, maximumHeight: Int = heightLimit, reference: Int? = nil) {
         guard let frame = Frame(image) else { return nil }
+        self.reference = reference
         previous = frame
         canvas = frame.pixels
         width = frame.width
@@ -362,6 +365,82 @@ struct ScrollStitcher {
         return (shift, shift > 0 ? first - 1 : last + 1)
     }
 
+    /// 渐显图片和视频中，整行颜色可能变了，但边缘的位置和明暗方向还在。
+    /// 每列只保留局部极值，跳过纹理过密的列，限制失配时的计算量。
+    private func edgeMatch(_ frame: Frame) -> (shift: Int, seam: Int)? {
+        let h = frame.height, step = Frame.stride
+        let limit = h - max(16, h / 10)
+        var votes = [Int](repeating: 0, count: 2 * h)
+        var first = [Int](repeating: h, count: 2 * h)
+        var last = [Int](repeating: 0, count: 2 * h)
+        var bands = [Int](repeating: 0, count: 2 * h)
+        func edges(_ rows: [UInt8], _ x: Int) -> [Int] {
+            var result = [Int]()
+            for y in 2..<(h - 2) {
+                let i = y * step + x
+                let diff = abs(Int(rows[i]) - Int(rows[i - step]))
+                if diff >= 5, diff > abs(Int(rows[i - step]) - Int(rows[i - 2 * step])),
+                   diff >= abs(Int(rows[i + step]) - Int(rows[i])) {
+                    result.append(y)
+                    if result.count > 96 { return [] }
+                }
+            }
+            return result
+        }
+        let old = previous.rows, new = frame.rows
+        for x in 1..<(step - 1) {
+            let candidates = edges(old, x)
+            guard !candidates.isEmpty else { continue }
+            for y in edges(new, x) {
+                let n = y * step + x
+                let delta = Int(new[n]) - Int(new[n - step])
+                let still = Int(old[n]) - Int(old[n - step])
+                if abs(delta - still) <= max(2, abs(still) / 6),
+                   abs(Int(old[n]) - Int(new[n])) <= 12 { continue }
+                for p in candidates where p != y && abs(p - y) <= limit {
+                    let o = p * step + x
+                    let prior = Int(old[o]) - Int(old[o - step])
+                    guard abs(delta - prior) <= max(2, abs(prior) / 6),
+                          abs(Int(old[o]) - Int(new[n])) <= 12,
+                          abs(Int(old[o + step]) - Int(new[n + step])) <= 12,
+                          abs(Int(old[o - 2 * step]) - Int(new[n - 2 * step])) <= 12 else { continue }
+                    let i = h + p - y
+                    votes[i] += 1
+                    first[i] = min(first[i], y)
+                    last[i] = max(last[i], y)
+                    bands[i] |= 1 << (x / Frame.samples)
+                }
+            }
+        }
+        guard let best = votes.indices.max(by: { votes[$0] < votes[$1] }), votes[best] >= 16,
+              bands[best].nonzeroBitCount >= 3, (bands[best] >> 3) & 0b111111 != 0,
+              last[best] - first[best] >= min(28, h / 5) else { return nil }
+        let overlap = h - abs(best - h)
+        for i in votes.indices where i != best && votes[i] >= 6 {
+            // 不同长度的重叠区都可能完整对齐重复表格，不能只选票数更多的那个。
+            if votes[i] * 3 >= votes[best] * 2 { return nil }
+            if last[i] - first[i] >= 24 && votes[i] * overlap * 4 >= votes[best] * (h - abs(i - h)) * 3 {
+                return nil
+            }
+        }
+        // 排除仅少量边缘巧合、其余内容明显不相干的候选。
+        let shift = best - h
+        var compared = 0, aligned = 0, sampled = 0, conflicts = 0
+        for y in stride(from: max(0, -shift), to: min(h, h - shift), by: max(1, h / 128)) {
+            for x in (step / 6)..<(step * 5 / 6) {
+                let i = y * step + x
+                let j = i + shift * step
+                sampled += 1
+                if abs(Int(new[i]) - Int(old[j])) > 44 { conflicts += 1 }
+                guard abs(Int(new[i]) - Int(old[i])) > 12 else { continue }
+                compared += 1
+                if abs(Int(new[i]) - Int(old[j])) <= 8 { aligned += 1 }
+            }
+        }
+        guard compared > 0, aligned * 5 >= compared, conflicts * 20 < sampled * 7 else { return nil }
+        return (shift, (first[best] + last[best]) / 2)
+    }
+
     private func match(_ frame: Frame) -> (shift: Int, seam: Int)? {
         if let result = documentMatch(frame) { return result }
         let points = anchors(in: frame)
@@ -564,23 +643,101 @@ struct ScrollStitcher {
         return false
     }
 
-    mutating func append(_ image: CGImage) -> Progress {
+    private func supportsVisualShift(_ frame: Frame, shift: Int) -> Bool {
+        var matched = 0, moving = 0
+        let h = frame.height
+        for y in stride(from: max(0, -shift), to: min(h, h - shift), by: max(1, h / 128)) {
+            let start = y * Frame.stride
+            for i in (start + Frame.stride / 4)..<(start + 3 * Frame.stride / 4) {
+                let value = Int(frame.rows[i])
+                guard abs(value - Int(previous.rows[i])) > 20 else { continue }
+                moving += 1
+                if abs(value - Int(previous.rows[i + shift * Frame.stride])) <= 5 { matched += 1 }
+            }
+        }
+        return matched >= 32 && matched * 5 >= moving * 4
+    }
+
+    /// 两个独立的页面元素确认了移动距离时，在真实重叠区找接缝。避开固定栏，
+    /// 用局部相似度选择画面变化小的行，不合成或拉伸任何像素。
+    private func guidedMatch(_ frame: Frame, shift: Int) -> (shift: Int, seam: Int)? {
+        let h = frame.height, step = Frame.stride
+        guard shift != 0, abs(shift) <= h - max(16, h / 10) else { return nil }
+        let lo = max(0, -shift), hi = min(h, h - shift)
+        var top = 0, bottom = 0
+        func stationary(_ y: Int) -> Bool {
+            let row = (y * step)..<((y + 1) * step)
+            return frame.rows[row].elementsEqual(previous.rows[row])
+        }
+        while top < h / 4 && stationary(top) { top += 1 }
+        while bottom < h / 4 && stationary(h - 1 - bottom) { bottom += 1 }
+        let start = lo + top, end = hi - bottom
+        guard end - start >= 16 else { return nil }
+        var best = Int.max, seam = 0, agreeing = 0, active = 0
+        let pad = max(2, (end - start) / 10)
+        for y in (start + pad)..<(end - pad) {
+            let offset = shift * step
+            let mid = y * step
+            var error = 0, movement = 0
+            for i in (mid - step)..<(mid + step) {
+                let value = Int(frame.rows[i])
+                error += min(40, abs(value - Int(previous.rows[i + offset])))
+                if abs(value - Int(previous.rows[i])) > 12 { movement += 1 }
+                if abs(Int(frame.rows[i + offset]) - Int(previous.rows[i + offset])) > 12 { movement += 1 }
+            }
+            if error <= 28 * step { agreeing += 1 }
+            if movement >= 8 { active += 1 }
+            guard movement >= 4 else { continue }
+            let score = error + abs(2 * y - start - end) * step / (end - start)
+            if score < best { best = score; seam = y }
+        }
+        guard best != Int.max, active >= 6, agreeing >= max(4, (end - start) / 12) else { return nil }
+        return (shift, seam)
+    }
+
+    mutating func append(_ image: CGImage, reference current: Int? = nil) -> Progress {
         guard image.width == width, image.height == previous.height, let frame = Frame(image) else { return .noOverlap }
         guard height > 0 else { return .noOverlap }
+        let movement = reference.flatMap { previous in current.map { $0 - previous } }
+        // 两个位置参照均表明已经跨屏时，重复卡片不能证明中间内容被截到。
+        if let movement, abs(movement) >= frame.height {
+            misses = min(2, misses + 1)
+            return .noOverlap
+        }
         if frame.rows == previous.rows {
             misses = 0
+            if movement == nil { reference = current }
             return .unchanged
         }
-        if let update = stationaryUpdate(frame) {
+        // 元素可能先于屏幕更新，画面能独立确定位置时优先采用图像证据。
+        let guided = movement.flatMap { guidedMatch(frame, shift: $0) }
+        if guided == nil, let update = stationaryUpdate(frame) {
             misses = 0
+            if movement == nil { reference = current }
             return update
         }
-        if hasOnlyLocalMotion(frame) { return .unchanged }
+        if guided == nil, hasOnlyLocalMotion(frame) { return .unchanged }
         let ordinary = match(frame)
-        // 连续丢失重叠后，重复商品卡片可能与很早的画面对齐。再次核对不同区域的位移，
-        // 不能只凭同一套占位图清除提示。
-        let recovery = ordinary == nil || misses >= 2 ? stableMatch(frame) : nil
-        guard let match = ordinary ?? recovery, misses < 2 || recovery?.shift == match.shift else {
+        let fallback = ordinary == nil || misses >= 2 ? stableMatch(frame) ?? edgeMatch(frame) : nil
+        var match = ordinary ?? fallback
+        // 连续丢失重叠后，重复卡片可能与很早的画面对齐。再次核对不同区域的位移。
+        if misses >= 2, fallback?.shift != match?.shift { match = nil }
+        // 布局重排时两张相似的卡片可能造成一次反向跳动。只在边缘和像素都支持
+        // 另一种位移时纠正，不能仅凭上次滚动方向推测下一帧。
+        if let visual = match, visual.shift * lastShift < 0, !supportsVisualShift(frame, shift: visual.shift),
+           let edge = edgeMatch(frame), edge.shift != visual.shift, supportsVisualShift(frame, shift: edge.shift) {
+            match = edge
+        }
+        if let guided, match?.shift != guided.shift {
+            if let visual = match {
+                // 明显重排和重复骨架屏都可能给出错误的图像位移。两者冲突时，
+                // 用分散在重叠区内的实际像素决定是否保留图像解。
+                if !supportsVisualShift(frame, shift: visual.shift) { match = guided }
+            } else {
+                match = guided
+            }
+        }
+        guard let match else {
             if hasOnlyNarrowChanges(frame) || stationaryAroundAnimation(frame) { return .unchanged }
             misses = min(misses + 1, 2)
             return .noOverlap
@@ -594,6 +751,9 @@ struct ScrollStitcher {
             left.observe(frame, after: previous, right: false)
             right.observe(frame, after: previous, right: true)
         }
+        // 已被画面否定的位置不能成为下一次计算的基准。
+        lastShift = match.shift
+        reference = movement == nil || movement == match.shift ? current : nil
         priorRows = previous.rows
         previous = frame
         position = max(0, next)

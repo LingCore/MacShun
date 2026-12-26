@@ -13,13 +13,13 @@ private actor ScrollAssembly {
         ContinuousClock.now - lastGrowth < .milliseconds(600) && stitcher.mayBeLoading
     }
 
-    init?(_ image: CGImage) {
-        guard let stitcher = ScrollStitcher(image) else { return nil }
+    init?(_ sample: ScrollCaptureSource.Sample) {
+        guard let stitcher = ScrollStitcher(sample.image, reference: sample.reference) else { return nil }
         self.stitcher = stitcher
     }
 
-    func accept(_ image: CGImage) -> (ScrollStitcher.Progress, Int, CGImage?, Range<Int>?) {
-        let progress = stitcher.append(image)
+    func accept(_ sample: ScrollCaptureSource.Sample) -> (ScrollStitcher.Progress, Int, CGImage?, Range<Int>?) {
+        let progress = stitcher.append(sample.image, reference: sample.reference)
         if progress == .appended { lastGrowth = .now }
         let update = progress == .refreshed || progress == .appended
         return (progress, stitcher.height, update ? stitcher.thumbnail() : nil, stitcher.bodyColumns)
