@@ -38,6 +38,7 @@ final class FileSearchController {
     private var subscriptions: Set<AnyCancellable> = []
     /// 接住 Ctrl+Enter 的事件监听（见 makePanel）
     private var keyMonitor: Any?
+    private let quickOpen = FileSearchQuickOpen()
     /// 剪贴板面板正叠在搜索框上（见 clipboardHost）
     private var hostingClipboard = false
     private var showingModal = false
@@ -285,6 +286,7 @@ final class FileSearchController {
     }
 
     func hide() {
+        quickOpen.hide()
         finderLookup?.cancel()
         FrontAppTracker.shared.fileSearchPanelActive.set(false)
         cancelFileTypesFade()
@@ -506,16 +508,25 @@ final class FileSearchController {
         }
         // 在搜索框里按 Win+V 打开的剪贴板面板叠在上面时不关
         panel.onResignKey = { [weak self] in
+            self?.quickOpen.hide()
             guard let self, !self.hostingClipboard, !self.showingModal else { return }
             self.hide()
         }
         // Ctrl+Enter 是系统“显示快捷菜单”的快捷键：系统在把按键交给窗口之前就处理了，输入框上会弹出右键菜单。
         // 本程序的事件监听在那之前，在这里接住。⌘+Enter 输入框不处理，也在这里接。
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
-            guard let self, let panel, event.window === panel, !self.showingModal else { return event }
-            if self.model.isRenaming { return event }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self, weak panel] event in
+            guard let self, let panel, panel.isKeyWindow, !self.showingModal else { return event }
             let composing = (panel.firstResponder as? NSTextView)?.hasMarkedText() == true
+            if event.type == .flagsChanged {
+                let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                if flags == .option, !composing, let host = panel.contentView {
+                    self.quickOpen.show(in: host, model: self.model)
+                } else { self.quickOpen.hide() }
+                return event
+            }
+            guard event.window === panel, !self.model.isRenaming else { return event }
             if !composing {
+                if let host = panel.contentView, self.quickOpen.handle(event, in: host, model: self.model) { return nil }
                 if self.model.handleQuickLookKey(event) { return nil }
                 if self.model.handlePanelKey(event) { return nil }
                 if self.model.handleFolderKey(event) { return nil }
@@ -533,6 +544,7 @@ final class FileSearchController {
     }
 
     private func showPanelMenu(syntax: Bool) {
+        quickOpen.hide()
         guard !showingModal, panel.isKeyWindow, let view = panel.contentView,
               (panel.firstResponder as? NSTextView)?.hasMarkedText() != true,
               let menu = syntax ? model.syntaxMenu() : model.contextMenuForSelection() else { return }
@@ -2806,6 +2818,17 @@ final class FileSearchModel: ObservableObject {
         }
     }
 
+    var canNumberFiles: Bool {
+        isShown && !isRenaming && !isPreviewing && !isGalleryViewActive && effectiveScope != .system
+    }
+
+    func numberedResult(_ row: FileSearchQuickOpen.Row) -> FileSearchResult? {
+        guard canNumberFiles, rows.indices.contains(row.position), let file = rows[row.position].file,
+              file.path == row.path else { return nil }
+        if file.snippet != nil { return contentResultsQuery == query ? file : nil }
+        return waitingForNames ? nil : file
+    }
+
     var canShowResultMenu: Bool {
         switch selectedRow {
         case .file(let result):
@@ -3703,7 +3726,9 @@ struct FileSearchView: View {
             }
         }
         .onDrag { NSItemProvider(object: result.fileURL as NSURL) }
-        .overlay(ContextMenuArea { isRenamingRow ? nil : model.contextMenu(for: result) })
+        .overlay(ContextMenuArea(quickRow: .init(position: position, path: result.path)) {
+            isRenamingRow ? nil : model.contextMenu(for: result)
+        })
     }
 
     private func columnHeaders(_ columns: FileResultColumns) -> some View {
@@ -4513,13 +4538,18 @@ final class ActionMenuItem: NSMenuItem {
 
 /// 盖在一条结果上：右键（和按着 Ctrl 点）弹出菜单，左键、滚轮照常交给下面的 SwiftUI。
 struct ContextMenuArea: NSViewRepresentable {
+    var quickRow: FileSearchQuickOpen.Row? = nil
     let menu: () -> NSMenu?
 
     func makeNSView(context: Context) -> MenuView { MenuView() }
 
-    func updateNSView(_ view: MenuView, context: Context) { view.makeMenu = menu }
+    func updateNSView(_ view: MenuView, context: Context) {
+        view.quickRow = quickRow
+        view.makeMenu = menu
+    }
 
     final class MenuView: NSView {
+        var quickRow: FileSearchQuickOpen.Row?
         var makeMenu: (() -> NSMenu?)?
 
         override func hitTest(_ point: NSPoint) -> NSView? {

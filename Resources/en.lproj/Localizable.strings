@@ -325,6 +325,7 @@
 
 /* 文件搜索 */
 "搜索语法" = "Search Syntax";
+"列表中按住 ⌥ 查看编号，按 ⌥1–9 打开" = "Hold ⌥ for list numbers. Press ⌥1–9 to open.";
 "点选后追加到搜索词" = "Choose to append to your search";
 "点选示例，试试搜索" = "Choose an example to try it";
 "“年度 报告”" = "“annual report”";

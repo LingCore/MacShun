@@ -234,4 +234,88 @@ struct FileSearchLayoutTests {
         #expect(button.maxY < host.bounds.height - 36)
 
     }
+
+    @Test(arguments: [true, false])
+    func numberShortcutsFollowTheVisibleFilesAfterScrolling(_ expanded: Bool) async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = FileIndex(mainRoots: [])
+        let content = ContentIndex(directory: root)
+        let model = FileSearchModel(index: index, contentIndex: content)
+        let shortcuts = FileSearchQuickOpen()
+        model.prepareForShow(openExpanded: expanded)
+        model.isShown = true
+        model.showsPanelFilters = false
+        let results = (0..<36).map {
+            FileSearchResult(path: "/example/sample-\($0).txt", name: "sample-\($0).txt", isDirectory: false, score: 1)
+        }
+        model.showPreview(query: "sample", results: results)
+        var opened: [String] = []
+        model.onAction = { file, action in
+            if case .open = action { opened.append(file.path) }
+        }
+        let host = NSHostingView(rootView: FileSearchView(model: model, index: index, contentIndex: content))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 640, height: 500),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { shortcuts.hide(); model.isShown = false; window.orderOut(nil) }
+        window.orderFrontRegardless()
+        try await Task.sleep(for: .milliseconds(180))
+        host.layoutSubtreeIfNeeded()
+
+        func press(_ flags: NSEvent.ModifierFlags, repeated: Bool = false) throws -> Bool {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                                      windowNumber: window.windowNumber, context: nil, characters: "2",
+                                                      charactersIgnoringModifiers: "2", isARepeat: repeated, keyCode: KeyCode.two))
+            return shortcuts.handle(event, in: host, model: model)
+        }
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, (scroll.documentView?.bounds.height ?? 0) > 950 { return scroll }
+            for child in view.subviews {
+                if let scroll = scrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+
+        shortcuts.show(in: host, model: model)
+        #expect(shortcuts.targets.first?.position == 0)
+        #expect((3...9).contains(shortcuts.targets.count))
+        #expect(try !press(.command))
+        #expect(try !press([.option, .shift]))
+        #expect(try press(.option, repeated: true))
+        #expect(opened.isEmpty)
+        let scroll = try #require(scrollView(in: host))
+        let height = expanded ? FileSearchView.expandedRowHeight : FileSearchView.rowHeight
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 3 * height + 14))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(shortcuts.targets.first?.position == 4)
+        #expect(try press(.option))
+        #expect(opened == [results[5].path])
+        #expect(model.selection == 5)
+        #expect(shortcuts.targets.isEmpty)
+
+        // 菜单期间可能错过松键事件。未显示编号的第一次按键只恢复提示。
+        shortcuts.show(in: host, model: model)
+        NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: NSMenu())
+        #expect(shortcuts.targets.isEmpty)
+        #expect(try press(.option))
+        #expect(opened.count == 1)
+        #expect(!shortcuts.targets.isEmpty)
+
+        let replacements = (0..<36).map {
+            FileSearchResult(path: "/example/fresh-\($0).txt", name: "fresh-\($0).txt", isDirectory: false, score: 1)
+        }
+        model.showPreview(query: "fresh", results: replacements)
+        try await Task.sleep(for: .milliseconds(180))
+        let first = try #require(shortcuts.targets.first)
+        #expect(first.path == replacements[first.position].path)
+        model.query = "changed query"
+        _ = try press(.option)
+        #expect(opened.count == 1)
+        model.isShown = false
+        #expect(try !press(.option))
+    }
 }

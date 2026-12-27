@@ -48,6 +48,7 @@ extension FileSearchModel {
         example("dm:2026-01..2026-03", L("指定月份范围"))
         example("size:>10mb", L("大于 10 MB"))
         example("size:1mb..5mb", L("指定大小范围"))
+        if !inFileDialog { section(L("列表中按住 ⌥ 查看编号，按 ⌥1–9 打开")) }
         return menu
     }
 }

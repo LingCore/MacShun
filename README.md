@@ -98,7 +98,7 @@
 - **点选搜索语法**。按 **⌘/** 或点展开面板的问号，选例子添加到搜索框。用 `报告 | 总结 2026` 找含“报告”的项目，或同时含“总结”和“2026”的项目。竖线两边要留空格，每组可带自己的筛选条件，最多 32 组。放在开头的目录范围对各组都生效。
 - **按文件名和类型查找**。`^IMG` 限定开头，`.md$` 限定结尾，`^README.md$` 匹配整个名称。`报告?.*` 中的问号匹配一个字符，星号可匹配任意长度。加 `!` 可排除该模式。试试 `:folder`、`:apps`、`:文档`、`:图片,视频`。引号内的特殊字符按原文查找，正文里的带引号词组按短语匹配。
 - **按修改时间和大小查找**。`dm:yesterday`、`dm:thisweek`、`dm:7d`、`dm:2026-01..2026-03` 分别表示昨天、本周、最近 7 天、一月至三月。`size:empty` 查找空文件，`size:>10mb` 和 `size:1mb..5mb` 可限定大小。范围包括两端。
-- Enter 打开，Ctrl+Enter 在访达中显示。按 **⌘Y** 或点“快速查看”预览选中项，按 ↑↓ 依次查看，Esc 返回原来的搜索结果。
+- 在文件列表中按住 **⌥ Option** 显示编号，按 **⌥1–9** 打开对应文件。滚动后从第一条完整可见的文件结果重新编号。Enter 打开，Ctrl+Enter 在访达中显示。按 **⌘Y** 或点“快速查看”预览选中项，按 ↑↓ 依次查看，Esc 返回原来的搜索结果。
 - 按 **Ctrl+O / ⌘O** 或点「更多操作」，打开选中结果的操作菜单。用方向键选择操作，按 **Enter** 执行，按 **Esc** 回到搜索框。
 - **拖出搜索结果**。把结果中的文件或文件夹直接拖到访达，或拖进支持接收文件的应用。按文件名和按内容搜到的结果都可以拖出。
 - **展开和移动搜索面板**。点击右侧展开按钮或按 **Ctrl+E**，可多选文件类型，并叠加时间、大小和目录条件。筛选可以放在左侧或顶部。点列标题排序，滚到底自动加载更多。拖动顶部短横条或左侧放大镜移动窗口，拖动展开面板的右下角调整大小。胶囊和展开面板各自记住拖放位置，并在同一块屏幕上恢复。再次按 **Ctrl+E** 收回胶囊时会保留当前搜索，按 **⌘Y** 快速查看。
@@ -341,7 +341,7 @@ When you open Settings, Software Update, or File Search, the window opens on the
 - **Try search examples** with **⌘/** or the question mark in the expanded panel. Choose an example to append it to your query. `report | summary 2026` finds items matching “report” or both “summary” and “2026”. Leave spaces around the vertical bar. Each of up to 32 alternatives can have its own filters. A leading folder scope applies to them all.
 - **Match names and types** with `^IMG` for a prefix, `.md$` for a suffix or `^README.md$` for the entire name. In `report?.*`, a question mark matches one character and an asterisk matches zero or more. Prefix a pattern with `!` to exclude it. Try `:folder`, `:apps`, `:documents` or `:pictures,videos`. Quoted text keeps special characters literal in names and matches phrases in document text.
 - **Filter by modification date and size** with `dm:yesterday`, `dm:thisweek`, `dm:7d` or `dm:2026-01..2026-03`. Try `size:empty` for empty files, `size:>10mb` or `size:1mb..5mb`. Ranges include both endpoints.
-- Enter opens the selection and Ctrl+Enter reveals it in Finder. Press **⌘Y** or click Quick Look to preview it, use ↑↓ to browse matches, and press Esc to return to the selected result.
+- In list view, hold **⌥ Option** to show numbers and press **⌥1–9** to open a result. Numbers follow the first fully visible file rows as you scroll. Enter opens the selection and Ctrl+Enter reveals it in Finder. Press **⌘Y** or click Quick Look to preview it, use ↑↓ to browse matches, and press Esc to return to the selected result.
 - Press **Ctrl+O / ⌘O** or click **More Actions** to open the selected result’s actions. Use the arrow keys to choose an action, press **Enter** to run it, or **Esc** to return to search.
 - **Drag out search results.** Drag a file or folder from the results to Finder or another app that accepts file drops. This works for both file name and content matches.
 - **Expand or move the search panel**. Use **Ctrl+E** or the right-hand button to expand. Select more than one file kind and combine the selection with date, size, or folder filters. Put filters at the left or above the results. Click a column to sort and scroll to the bottom to load more. Drag the top grip to move the window or the lower-right corner to resize the expanded panel. The compact and expanded views remember their positions separately and restore them on the same display. Press **Ctrl+E** again to collapse with your current search, or **⌘Y** for Quick Look.
