@@ -1428,7 +1428,8 @@ final class FileSearchModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.isShown else { return }
-                self.pendingIndexRefresh?.cancel()
+                // 从首个通知起固定合并窗口，连续的扫描批次不能无限推迟同一查询。
+                guard self.pendingIndexRefresh == nil else { return }
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.isShown else { return }
                     self.pendingIndexRefresh = nil

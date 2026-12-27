@@ -792,7 +792,8 @@ final class FileIndex: ObservableObject {
     private var plannedRoots: [String] = []
 
     private let queue: DispatchQueue
-    private let scanQueue = DispatchQueue(label: "MacShun.FileIndex.scan", qos: .utility)
+    private let scanQueue: DispatchQueue
+    private let previewQueue = DispatchQueue(label: "MacShun.FileIndex.preview", qos: .userInitiated)
     private let watchQueue = DispatchQueue(label: "MacShun.FileIndex.watches", qos: .utility)
     private let driveQueue = DispatchQueue(label: "MacShun.FileIndex.drives", qos: .background)
     private let driveCacheQueue = DispatchQueue(label: "MacShun.FileIndex.driveCache", qos: .background)
@@ -809,6 +810,8 @@ final class FileIndex: ObservableObject {
     /// 正在扫描、还没并进索引的位置。这期间这些位置下的变化先记下来，扫完再处理，免得漏掉或被扫描结果盖掉
     private var pendingRoots: [String] = []
     private var deferredChanges: [String: Bool] = [:]
+    private var scanningLocalRoots: [String] = []
+    private var localPreview: LocalScanPreview?
     private var pendingLocalChanges: [String: Bool] = [:]
     private var pendingLocalFlushWork: DispatchWorkItem?
     private var scheduledLocalDebounce: TimeInterval = 0
@@ -886,9 +889,11 @@ final class FileIndex: ObservableObject {
          externalRoots: @escaping () -> [String] = FileIndex.driveRoots,
          recentFolders: [String] = FileIndex.defaultRecentFolders,
          indexQueue: DispatchQueue = DispatchQueue(label: "MacShun.FileIndex", qos: .utility),
+         scanQueue: DispatchQueue = DispatchQueue(label: "MacShun.FileIndex.scan", qos: .utility),
          driveCache: DriveIndexCache? = DriveIndexCache(),
          driveIdentity: @escaping (String) -> DriveIdentity? = DriveIdentity.current(for:)) {
         queue = indexQueue
+        self.scanQueue = scanQueue
         self.externalRoots = externalRoots
         self.mainRoots = mainRoots
         self.recentFolders = recentFolders
@@ -1087,6 +1092,7 @@ final class FileIndex: ObservableObject {
         let gen = generation
         queue.async {
             guard self.activeGeneration == gen else { return }
+            self.previewLocalChanges(self.deferredChanges)
             self.applyPendingLocalChanges()
             self.applyPendingDriveChanges()
             if !self.dirtyDriveRoots.isEmpty && self.driveCacheFlushWork == nil {
@@ -1129,6 +1135,8 @@ final class FileIndex: ObservableObject {
             self.folders = IndexedFolders()
             self.scannedRoots = []
             self.pendingRoots = []
+            self.scanningLocalRoots = []
+            self.localPreview = nil
             self.deferredChanges = [:]
             self.pendingLocalFlushWork?.cancel()
             self.pendingLocalFlushWork = nil
@@ -1325,6 +1333,8 @@ final class FileIndex: ObservableObject {
             let retired = self.plannedRoots.filter { old in !roots.contains { SearchVolume.contains(old, under: $0) } }
             self.plannedRoots = roots
             self.pendingRoots = roots
+            self.scanningLocalRoots = mainRoots
+            self.localPreview = nil
             self.deferredChanges = [:]
             self.pendingLocalFlushWork?.cancel()
             self.pendingLocalFlushWork = nil
@@ -1358,6 +1368,7 @@ final class FileIndex: ObservableObject {
                     self.queue.sync {
                         guard self.isCurrentScan(gen) else { return }
                         self.folders.merge(batch)
+                        self.localPreview?.merge(batch)
                         self.publishCount()
                     }
                 }
@@ -1378,6 +1389,10 @@ final class FileIndex: ObservableObject {
                     if !isFirstScan { self.folders.merge(result) }
                 }
                 self.scannedRoots = mainRoots
+                self.scanningLocalRoots = []
+                self.localPreview = nil
+                self.sendContent(result, scopes: mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
+                self.finishedScanning(mainRoots)
                 let available = Set(mainLocations.lazy.map(\.path).filter { result[$0] != nil })
                 self.publishCount { _ in
                     self.isIndexing = false
@@ -1385,8 +1400,6 @@ final class FileIndex: ObservableObject {
                     self.deniedFolders = denied
                     self.updateLocalStatuses(mainLocations, available: available)
                 }
-                self.sendContent(result, scopes: mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
-                self.finishedScanning(mainRoots)
                 malloc_zone_pressure_relief(nil, 0)
                 guard !drives.isEmpty else { return }
                 self.driveQueue.async {
@@ -1785,8 +1798,9 @@ final class FileIndex: ObservableObject {
     }
 
     private func publishSearchSnapshot() {
+        let visible = localPreview?.folders ?? folders
         searchable.update { state in
-            if state.generation == activeGeneration { state.folders = folders }
+            if state.generation == activeGeneration { state.folders = visible }
         }
     }
 
@@ -1796,7 +1810,7 @@ final class FileIndex: ObservableObject {
         let networkCount = searchable.get().network.values.reduce(0) { total, snapshot in
             total + snapshot.folders.reduce(0) { $0 + (networkFolders.insert($1.key).inserted ? $1.value.count : 0) }
         }
-        let count = folders.fileCount + networkCount
+        let count = (localPreview?.folders ?? folders).fileCount + networkCount
         publishSearchSnapshot()
         syncHealthMetrics()
         let gen = activeGeneration
@@ -1928,12 +1942,23 @@ final class FileIndex: ObservableObject {
                 }
             }
             // 在记录待核对目录的同时确认它仍然是刚读过的状态，避免错过并行发布的文件事件。
-            if listing != indexed, pendingRecentFolders.update({ pending in
-                guard DirectoryStamp(path: path) == stamp else { return false }
-                pending.insert(path)
-                return true
-            }) {
+            if listing != indexed {
+                let fresh = pendingRecentFolders.update { pending -> Bool? in
+                    guard DirectoryStamp(path: path) == stamp else { return nil }
+                    return pending.insert(path).inserted
+                }
+                guard let fresh else { continue }
                 current[path] = listing
+                // 查询可能先于文件事件发现新分支。只触发一次，后续由目录事件及初扫收尾核对。
+                if fresh, isPanelActive.get() {
+                    let gen = snapshot.generation
+                    queue.async {
+                        guard self.activeGeneration == gen,
+                              self.scanningLocalRoots.contains(where: { SearchVolume.contains(path, under: $0) })
+                        else { return }
+                        self.apply([path: false])
+                    }
+                }
             }
         }
         return current
@@ -2379,7 +2404,47 @@ final class FileIndex: ObservableObject {
         if !changes.isEmpty { apply(changes) }
     }
 
+    private func previewLocalChanges(_ changes: [String: Bool]) {
+        guard !changes.isEmpty, !scanningLocalRoots.isEmpty, isPanelActive.get(), !isBackgroundPaused.get() else { return }
+        let preview = localPreview ?? LocalScanPreview(roots: scanningLocalRoots, folders: folders)
+        for (path, recursive) in changes { preview.enqueue(path, recursive: recursive) }
+        localPreview = preview
+        advancePreview(preview, generation: activeGeneration)
+    }
+
+    /// 每次只发出一个目录读取，巨大目录或慢盘不会占住索引写队列，也不和输入共用查询队列。
+    private func advancePreview(_ preview: LocalScanPreview, generation gen: Int) {
+        guard !preview.reading, isPanelActive.get(), !isBackgroundPaused.get(), let request = preview.next() else { return }
+        preview.reading = true
+        previewQueue.async {
+            var interrupted = false
+            let listing = autoreleasepool {
+                request.read {
+                    interrupted = interrupted || !self.isCurrentScan(gen) || !self.isPanelActive.get() || self.isBackgroundPaused.get()
+                    return interrupted
+                }
+            }
+            let wasInterrupted = interrupted
+            self.queue.async {
+                guard self.localPreview === preview, self.isCurrentScan(gen) else { return }
+                preview.reading = false
+                if wasInterrupted {
+                    preview.enqueue(request.path, recursive: request.recursive)
+                } else if preview.accept(request, listing: listing), !preview.publicationPending {
+                    preview.publicationPending = true
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(80)) {
+                        guard self.localPreview === preview, self.isCurrentScan(gen) else { return }
+                        preview.publicationPending = false
+                        self.publishCount()
+                    }
+                }
+                self.advancePreview(preview, generation: gen)
+            }
+        }
+    }
+
     private func apply(_ changes: [String: Bool]) {
+        previewLocalChanges(changes)
         let gen = activeGeneration
         let cancelled = { !self.isCurrentScan(gen) }
         var touched = false

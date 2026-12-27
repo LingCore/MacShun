@@ -118,6 +118,148 @@ struct HiddenFileSearchTests {
         #expect(index.fileCount == 5)
     }
 
+    @Test func previewKeepsNewerListingsAndRespectsTraversalBoundaries() throws {
+        let fm = FileManager.default
+        let root = try makeRoot()
+        defer { try? fm.removeItem(at: root) }
+        let original = try #require(FileSearchDirectory.read(root.path))
+        let preview = LocalScanPreview(roots: [root.path], folders: IndexedFolders([root.path: original.entries]))
+        let work = root.appendingPathComponent("work")
+        let hidden = work.appendingPathComponent(".notes")
+        let blocked = [".git", "Package.app", "alias"].map { work.appendingPathComponent($0) }
+        for path in [hidden, blocked[0], blocked[1]] {
+            try fm.createDirectory(at: path, withIntermediateDirectories: true)
+            try Data().write(to: path.appendingPathComponent("note.txt"))
+        }
+        try fm.createSymbolicLink(at: blocked[2], withDestinationURL: hidden)
+        // 子层通知先到、上层通知后到，之后还有迟到的初扫批次。
+        preview.enqueue(work.path)
+        preview.enqueue(root.path)
+        for path in blocked { preview.enqueue(path.path) }
+        while let request = preview.next() {
+            _ = preview.accept(request, listing: request.read { false })
+        }
+        preview.merge([root.path: original.entries])
+        #expect(preview.folders[root.path]?.containsFolder(named: "work") == true)
+        #expect(preview.folders[hidden.path]?.index(ofName: "note.txt") != nil)
+        for path in blocked { #expect(preview.folders[path.path] == nil) }
+        #expect(!FileIndex.indexesContents(in: hidden.path))
+    }
+
+    @Test func coalescedChangesCoverUnseenDescendantsAndIgnoreLateDeletedBatches() throws {
+        let fm = FileManager.default
+        let root = try makeRoot()
+        defer { try? fm.removeItem(at: root) }
+        let preview = LocalScanPreview(roots: [root.path], folders: IndexedFolders())
+        func drain() {
+            while let request = preview.next() {
+                _ = preview.accept(request, listing: request.read { false })
+            }
+        }
+        let parent = root.appendingPathComponent("project")
+        let child = parent.appendingPathComponent(".config")
+        try fm.createDirectory(at: child, withIntermediateDirectories: true)
+        let stale = try #require(FileSearchDirectory.read(child.path))
+        preview.enqueue(root.path)
+        drain()
+        #expect(preview.folders[child.path] != nil)
+        try Data().write(to: child.appendingPathComponent("new.txt"))
+        preview.enqueue(root.path, recursive: true)
+        preview.enqueue(root.path)
+        drain()
+        #expect(preview.folders[child.path]?.index(ofName: "new.txt") != nil)
+        let oldRoot = try #require(FileSearchDirectory.read(root.path))
+        let late = LocalScanPreview(roots: [root.path], folders: IndexedFolders([root.path: oldRoot.entries]))
+        try fm.removeItem(at: parent)
+        late.enqueue(root.path)
+        let request = try #require(late.next())
+        _ = late.accept(request, listing: request.read { false })
+        late.merge([child.path: stale.entries])
+        #expect(late.folders[child.path] == nil)
+        for changed in [root, parent] {
+            let cold = LocalScanPreview(roots: [root.path], folders: IndexedFolders())
+            cold.enqueue(changed.path)
+            let read = try #require(cold.next())
+            _ = cold.accept(read, listing: read.read { false })
+            cold.merge([child.path: stale.entries])
+            #expect(cold.folders[child.path] == nil)
+        }
+    }
+
+    @Test @MainActor func coldStartCanFindChangesBeforeAnyScanBatchAndAfterReopening() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = DispatchQueue(label: "FileSearchTests.coldStart")
+        scanner.suspend()
+        defer { scanner.resume() }
+        let index = FileIndex(mainRoots: [root.path], recentFolders: [], scanQueue: scanner)
+        index.includeExternalDrives = false
+        index.start()
+        defer { index.stop() }
+        let model = FileSearchModel(index: index, contentIndex: ContentIndex(directory: root.appendingPathComponent("unused")))
+        let parent = root.appendingPathComponent("new/ordinary")
+        let item = parent.appendingPathComponent(".profile-data")
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        index.refresh(folder: parent.path)
+        model.isShown = true
+        defer { model.isShown = false }
+        model.query = item.lastPathComponent
+        try await waitFor { model.results.first?.path == item.path }
+        #expect(index.isIndexing)
+        model.isShown = false
+        try FileManager.default.removeItem(at: item)
+        index.refresh(folder: parent.path)
+        model.isShown = true
+        try await waitFor { model.results.isEmpty && !model.isLoadingResults }
+        #expect(index.isIndexing)
+    }
+
+    @Test @MainActor func changedBranchesRemainSearchableWhileTheScanIsBlocked() async throws {
+        let fm = FileManager.default
+        let root = try makeRoot()
+        defer { try? fm.removeItem(at: root) }
+        let watched = root.appendingPathComponent("workspace/archive")
+        try fm.createDirectory(at: watched, withIntermediateDirectories: true)
+        let scanner = DispatchQueue(label: "FileSearchTests.blockedScan")
+        let index = FileIndex(mainRoots: [root.path], recentFolders: [], scanQueue: scanner)
+        index.includeExternalDrives = false
+        index.start()
+        defer { index.stop() }
+        try await waitFor { !index.isIndexing }
+        let model = FileSearchModel(index: index, contentIndex: ContentIndex(directory: root.appendingPathComponent("unused")))
+        model.isShown = true
+        defer { model.isShown = false }
+        scanner.suspend()
+        var blocked = true
+        defer { if blocked { scanner.resume() } }
+        index.rebuild()
+        model.query = ".new-folder"
+        try await waitFor { !model.isLoadingResults && model.results.isEmpty }
+        // 只报告上层目录，模拟合并后的文件事件。整个分支都在扫描经过父目录后才出现。
+        let project = watched.appendingPathComponent("project")
+        let hidden = project.appendingPathComponent(".new-folder")
+        let file = hidden.appendingPathComponent("draft.txt")
+        try fm.createDirectory(at: hidden, withIntermediateDirectories: true)
+        try Data().write(to: file)
+        index.refresh(folder: watched.path)
+        try await waitFor { model.results.first?.path == hidden.path }
+        #expect(index.isIndexing && model.results.first?.isDirectory == true)
+        model.query = "draft.txt"
+        try await waitFor { model.results.first?.path == file.path }
+        let moved = watched.appendingPathComponent("renamed")
+        try fm.moveItem(at: project, to: moved)
+        index.refresh(folder: watched.path)
+        let current = moved.appendingPathComponent(".new-folder/draft.txt")
+        try await waitFor { model.results.map(\.path) == [current.path] }
+        try fm.removeItem(at: moved)
+        index.refresh(folder: watched.path)
+        try await waitFor { model.results.isEmpty }
+        scanner.resume()
+        blocked = false
+        try await waitFor { !index.isIndexing }
+        #expect(index.fileCount == 2)
+    }
+
     @Test @MainActor func newlyCreatedAndRenamedDesktopItemsAppearBeforeTheIndexQueueRuns() async throws {
         let fm = FileManager.default
         let root = try makeRoot()

@@ -37,6 +37,7 @@ Mac顺（MacShun）是基于 SwiftPM 的 macOS 14+ 菜单栏应用，界面由 A
 
 ### 2. 文件索引与全文检索
 - 个人目录和应用程序使用 `FileIndex` 扫盘加 FSEvents 增量维护（排除 `~/Library` 与 `~/.Trash`），外接硬盘（含 NTFS，排除挂载的 `.dmg` 虚拟映像）改用 `readdir` 与多线程后台增量对账，跳过缓存、依赖包（`node_modules`、`Pods`、`DerivedData` 等）、构建产物与日志文件。
+- 主盘扫描期间打开搜索，`LocalScanPreview` 会根据文件事件和查询发现的变化提前更新名称。独立队列每次读取一个目录，索引队列按扫描代次核对结果，交替处理直接通知和下层目录。较早的扫描批次不能覆盖新名称或重新加入已删除的分支。普通名称和点号名称共用此流程，正文仍按原有范围在主盘扫描结束后核对。
 - `ContentIndex` 在 `~/Library/Application Support/MacShun/ContentIndex/` 维护 contentless SQLite FTS5 索引（WAL 模式读写分离 + 增量 `auto_vacuum`），中文按单字加标点分隔符（`U+E000`）切分，原文经 zlib 压缩另存用于截取匹配行；PDF、图片 OCR（含剪贴板与截图取字）以及截图辅助打码均通过可复用短命隔离子进程（`--extract-worker`，空闲 15 秒或处理 64 次自动退出并带 90 秒超时）执行，避免单文件崩溃与 Vision/PDFKit 模型内存常驻主进程。
 - `OpenHistory`（UserDefaults 最多 300 条）与 `PinnedSearchFolders` 分别保存打开加权和固定项目夹。
 
