@@ -3715,7 +3715,8 @@ struct FileSearchView: View {
                     .fixedSize(horizontal: !iconOnly, vertical: false)
             }
             if model.hasMoreResults && !model.isPreviewing {
-                if model.isLoadingResults { ProgressView().controlSize(.mini) }
+                // 输入时仍保留上一页，暂时禁用按钮，不反复插入加载指示改变页脚宽度。
+                if model.isLoadingResults && !model.waitingForNames { ProgressView().controlSize(.mini) }
                 searchButton(L("继续加载"), key: nil, symbol: "plus", showTitle: !iconOnly) { model.loadMoreResults() }
                     .disabled(model.isLoadingResults)
             }
@@ -3818,10 +3819,11 @@ struct FileSearchView: View {
         let iconOnly = density == .icons
         return HStack(spacing: iconOnly ? 6 : 8) {
             if model.isExpanded { pageControls(iconOnly: iconOnly) }
-            if model.canShowResultMenu {
+            if model.selectedResult != nil || model.canShowResultMenu {
                 searchButton(L("更多操作"), key: "Ctrl+O / ⌘O", symbol: "ellipsis", showKey: false, showTitle: detailed) {
                     model.onShowResultMenu()
                 }
+                .disabled(!model.canShowResultMenu)
             }
             if let result = model.selectedResult {
                 if result.canSearchInside {
