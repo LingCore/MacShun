@@ -52,4 +52,57 @@ struct ContentStartupTests {
         index.waitUntilIdle()
         #expect(index.documentCountNow == 4)
     }
+
+    @Test func coalescedDirectoryChecksRespectNewerDeletesAndNestedScopes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let documents = root.appendingPathComponent("files")
+        let nested = documents.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = documents.appendingPathComponent("early.txt")
+        let last = documents.appendingPathComponent("last.txt")
+        let child = nested.appendingPathComponent("child.txt")
+        for note in [first, last, child] { try Data("indexmarker".utf8).write(to: note) }
+        let index = ContentIndex(directory: root.appendingPathComponent("index"))
+        index.start()
+        defer { index.stop(deleteData: false); index.waitUntilIdle() }
+        index.sync(files: [first.path, child.path], scopes: [])
+        index.waitUntilIdle()
+        #expect(index.documentCountNow == 2)
+        let initial = FolderEntries([.init(name: first.lastPathComponent, isDirectory: false, isPackage: false)])
+        let final = FolderEntries([.init(name: last.lastPathComponent, isDirectory: false, isPackage: false)])
+        for _ in 0..<50 { index.syncChangedDirectory(documents.path, entries: initial) }
+        index.removeMissing(present: [], scopes: [.init(folder: documents.path, recursive: false)])
+        index.syncChangedDirectory(documents.path, entries: final)
+        index.waitUntilIdle()
+        #expect(Set(index.searchNow("indexmarker").map(\.path)) == [last.path, child.path])
+        index.syncChangedDirectory(documents.path, entries: final)
+        index.removeMissing(present: [], scopes: [.init(folder: documents.path, recursive: true)])
+        index.waitUntilIdle()
+        #expect(index.documentCountNow == 0)
+    }
+
+    @Test @MainActor func repeatedDirectoryEventsCountAPendingEditOnlyOnce() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = root.appendingPathComponent("files")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = files.appendingPathComponent("note.txt")
+        try Data("initial marker".utf8).write(to: file)
+        let index = ContentIndex(directory: root.appendingPathComponent("index"))
+        index.start()
+        defer { index.stop(deleteData: false); index.waitUntilIdle() }
+        index.sync(files: [file.path], scopes: [])
+        index.waitUntilIdle()
+        try Data("edited once".utf8).write(to: file)
+        for i in 0..<20 { try Data("other".utf8).write(to: files.appendingPathComponent("other-\(i).txt")) }
+        let listing = try #require(FileSearchDirectory.read(files.path))
+        // 面板显示期间暂缓批量读取，反复核对同一份已排队的修改。
+        index.setPanelVisible(true)
+        for _ in 0..<5 {
+            index.syncChangedDirectory(files.path, entries: listing.entries)
+            #expect(index.documentCountNow == 1)
+        }
+        #expect(index.healthSnapshot().churnCooldownedCount == 0)
+    }
 }

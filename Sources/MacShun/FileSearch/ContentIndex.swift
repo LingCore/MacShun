@@ -103,6 +103,13 @@ final class ContentIndex: ObservableObject {
         }
     }
 
+    // 大目录只保留最新的待核对快照。队列中的旧任务弱引用快照，不积压重复的完整路径数组。
+    private final class DirectoryCheck {
+        let entries: FolderEntries
+        init(_ entries: FolderEntries) { self.entries = entries }
+    }
+    private let pendingDirectoryChecks = Locked<[String: DirectoryCheck]>([:])
+
     /// 以下只在 workQueue 上读写
     private var database: SQLiteDatabase?
     private var documentQuery: SQLiteStatement?
@@ -553,26 +560,60 @@ final class ContentIndex: ObservableObject {
         }
     }
 
+    /// 大目录发生多次改写时，仍按最后一次通知所在的位置执行，不能越过两次通知之间的删除。
+    func syncChangedDirectory(_ folder: String, entries: FolderEntries) {
+        let check = DirectoryCheck(entries)
+        pendingDirectoryChecks.update { $0[folder] = check }
+        workQueue.async { [weak check] in
+            guard let check, self.pendingDirectoryChecks.update({ pending in
+                guard pending[folder] === check else { return false }
+                pending[folder] = nil
+                return true
+            }), self.database != nil else { return }
+            var names = Set<String>()
+            do {
+                try self.checkFolders([(key: folder, value: check.entries)]) { names.insert($0) }
+            } catch {
+                Log.app.error("内容索引：无法核对文件属性")
+                self.scheduleWork()
+                return
+            }
+            let removed = self.removeMissingNow(scopes: [.init(folder: folder, recursive: false)], pending: self.todo.keys) { path in
+                guard let slash = path.utf8.lastIndex(of: 0x2F) else { return false }
+                return names.contains(String(decoding: path.utf8[path.utf8.index(after: slash)...], as: UTF8.self))
+            }
+            self.publish(force: removed)
+            self.backoffWork?.cancel()
+            self.backoffWork = nil
+            self.scheduleWork()
+        }
+    }
+
     /// 扫描队列传来紧凑的目录数据；到写队列实际处理时，才展开本批的完整路径。
     func sync<S: Sequence>(folders: S) where S.Element == (key: String, value: FolderEntries) {
         workQueue.async {
             guard self.database != nil else { return }
-            var batch: [(String, ContentExtractor.Kind)] = []
-            do {
-                for (folder, entries) in folders {
-                    try FileIndex.forEachContentName(in: folder, entries: entries) { name, kind in
-                        batch.append((folder == "/" ? "/" + name : folder + "/" + name, kind))
-                        if batch.count == 512 {
-                            try autoreleasepool { try self.checkDocuments(batch) }
-                            batch.removeAll(keepingCapacity: true)
-                        }
-                    }
-                }
-                if !batch.isEmpty { try self.checkDocuments(batch) }
-            } catch { Log.app.error("内容索引：无法核对文件属性") }
+            do { try self.checkFolders(folders) }
+            catch { Log.app.error("内容索引：无法核对文件属性") }
             self.publish(force: false)
             self.scheduleWork()
         }
+    }
+
+    private func checkFolders<S: Sequence>(_ folders: S, onName: ((String) -> Void)? = nil) throws
+        where S.Element == (key: String, value: FolderEntries) {
+        var batch: [(String, ContentExtractor.Kind)] = []
+        for (folder, entries) in folders {
+            try FileIndex.forEachContentName(in: folder, entries: entries) { name, kind in
+                onName?(name)
+                batch.append((folder == "/" ? "/" + name : folder + "/" + name, kind))
+                if batch.count == 512 {
+                    try autoreleasepool { try self.checkDocuments(batch) }
+                    batch.removeAll(keepingCapacity: true)
+                }
+            }
+        }
+        if !batch.isEmpty { try checkDocuments(batch) }
     }
 
     private func checkDocuments(_ candidates: [(String, ContentExtractor.Kind)]) throws {
@@ -598,8 +639,9 @@ final class ContentIndex: ObservableObject {
             } else if let doc = docs[path], doc.mtime == info.mtime, doc.size == info.size {
                 self.todo[path] = nil
             } else {
-                // 已收录文件短时间内频繁反复改写时进入冷却期，避免写放大循环；首次收录或常规修改立即入队。
-                if docs[path] != nil {
+                // 同目录的其他文件变化也会触发核对。已在排队的内容只算一次改写，
+                // 避免同一版本被重复计数，导致下次真正的改写误入冷却。
+                if docs[path] != nil, todo[path] == nil {
                     if let record = fileChurn[path] {
                         if now < record.cooldownUntil { continue }
                         if now - record.windowStart <= Self.churnWindow {

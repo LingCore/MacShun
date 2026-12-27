@@ -2141,7 +2141,7 @@ final class FileSearchModel: ObservableObject {
     var visiblePageRows = 10
 
     func loadMoreResults(refocus: Bool = true) {
-        guard hasMoreResults, !isLoadingResults else { return }
+        guard hasMoreResults, !isLoadingResults, refocus || (isShown && isExpanded && !isPreviewing) else { return }
         let needsNames = searchesNames && (nameResultsQuery != query || nameResults.count > pageLimit)
         let needsContents = canSearchCurrentContent && (contentResultsQuery != query || contentResults.count > pageLimit)
         // 自动滚动时逐步增大批次，减少长列表重排。手动、正文和临时目录仍只取一页。
@@ -2155,11 +2155,27 @@ final class FileSearchModel: ObservableObject {
         if refocus { focusSearch() }
     }
 
+    func approachLastRow() {
+        guard let last = rows.last else { return }
+        approachPageEnd(rows.count - 1, id: last.id)
+    }
+
+    private var pageLoadScheduled = false
+
     func approachPageEnd(_ position: Int, id: LauncherRow.ID) {
-        guard isShown, usesPanelResults, hasMoreResults, !isLoadingResults, !isPreviewing,
-              rows.indices.contains(position), rows[position].id == id,
-              position >= rows.count - min(12, max(4, visiblePageRows / 2)) else { return }
-        loadMoreResults(refocus: false)
+        let lead = min(20, max(12, visiblePageRows + 6))
+        guard !pageLoadScheduled, isShown, isExpanded, usesPanelResults, hasMoreResults, !isLoadingResults, !isPreviewing,
+              position >= rows.count - lead, rows.indices.contains(position), rows[position].id == id else { return }
+        // onAppear 正在布置新行。下一轮主循环再发布加载状态，避免在同一次布局中重排整张列表。
+        let count = rows.count, text = query
+        pageLoadScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pageLoadScheduled = false
+            guard self.isShown, self.isExpanded, self.usesPanelResults, !self.isPreviewing, self.query == text,
+                  self.rows.count == count, self.rows[position].id == id else { return }
+            self.loadMoreResults(refocus: false)
+        }
     }
 
     func searchInside(_ result: FileSearchResult) {
@@ -3634,7 +3650,7 @@ struct FileSearchView: View {
                     // macOS 15 的 LazyVStack 滚到末行时可能把下方 1pt 哨兵留在视口外，选中到达页尾时主动续页。
                     if expanded && selectionChanged && model.hasMoreResults && !model.rows.isEmpty
                         && model.selection >= model.rows.count - 1 {
-                        model.loadMoreResults(refocus: false)
+                        model.approachLastRow()
                     }
                 }
             }
@@ -4163,14 +4179,14 @@ struct FileSearchLoadMoreSentinel: View {
             .accessibilityHidden(true)
             .onAppear {
                 state.visible = true
-                model.loadMoreResults(refocus: false)
+                model.approachLastRow()
             }
             .onDisappear {
                 state.visible = false
             }
             .onChange(of: model.isLoadingResults) { wasLoading, loading in
                 if wasLoading && !loading && state.visible {
-                    model.loadMoreResults(refocus: false)
+                    model.approachLastRow()
                 }
             }
     }
@@ -4249,7 +4265,6 @@ private struct FileResultRow: View {
         return parent
     }
 
-    private var folder: String { distinctFolder ?? fullFolder }
     private var folderTruncation: Text.TruncationMode { distinctFolder == nil ? .head : .tail }
 
     private var modified: String? {
@@ -4268,8 +4283,8 @@ private struct FileResultRow: View {
 
     var body: some View {
         let iconSize = FileSearchRowStyle.iconSize(expanded: expanded)
-        let folderText = folder
         let fullFolderText = fullFolder
+        let folderText = distinctFolder ?? fullFolderText
         let folderTerms = unmatchedFolderTerms
         let isEmptyFile = !result.isDirectory && result.metadata?.size == 0
         return HoverReader { hovering in

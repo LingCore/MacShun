@@ -318,4 +318,52 @@ struct FileSearchLayoutTests {
         model.isShown = false
         #expect(try !press(.option))
     }
+
+    @Test func galleryOnlyLoadsMoreWhenNearTheEnd() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<215 { try Data().write(to: root.appendingPathComponent("album-\(i).txt")) }
+        let index = FileIndex(mainRoots: [], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let content = ContentIndex(directory: root.appendingPathComponent("content"))
+        let model = FileSearchModel(index: index, contentIndex: content)
+        model.isShown = true
+        model.prepareForShow(openExpanded: true)
+        model.showsPanelFilters = false
+        model.setFilterFolder(root.path)
+        model.query = "album"
+        model.expandedViewMode = .gallery
+        let host = NSHostingView(rootView: FileSearchView(model: model, index: index, contentIndex: content))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 880, height: 560),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { model.isShown = false; window.orderOut(nil) }
+        window.orderFrontRegardless()
+        let start = ContinuousClock.now + .seconds(4)
+        while model.rows.isEmpty, ContinuousClock.now < start { try await Task.sleep(for: .milliseconds(15)) }
+        try await Task.sleep(for: .milliseconds(350))
+        host.layoutSubtreeIfNeeded()
+        try #require(model.rows.count == 60 && model.hasMoreResults && !model.isLoadingResults)
+        func grid(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, (scroll.documentView?.bounds.height ?? 0) > 950 { return scroll }
+            for child in view.subviews {
+                if let scroll = grid(in: child) { return scroll }
+            }
+            return nil
+        }
+        let scroll = try #require(grid(in: host))
+        let doc = try #require(scroll.documentView)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: doc.bounds.height - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let end = ContinuousClock.now + .seconds(3)
+        while model.rows.count == 60, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(model.rows.count == 120)
+        model.approachLastRow()
+        model.isShown = false
+        try await Task.sleep(for: .milliseconds(90))
+        #expect(model.rows.count == 120 && !model.isLoadingResults)
+    }
 }

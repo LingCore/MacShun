@@ -399,6 +399,41 @@ struct DriveIndexCacheTests {
             let repaired = try #require(cache.load(root: sub.path, identity: subIdentity))
             #expect(repaired.header.eventID > 0)
             #expect(repaired.folders[sub.path]?.index(ofName: added.lastPathComponent) != nil)
+
+            // 6. APFS 目录通知要覆盖不改变目录时间的原地写入，以及跨目录移动和删除。
+            let volume = try #require(SearchVolume.mounted().first { $0.path == mountPath })
+            #expect(volume.isLocal && volume.isAPFS)
+            let content = ContentIndex(directory: workDir.appendingPathComponent("Content"))
+            content.start()
+            quiet.setContentIndex(content)
+            defer { quiet.setContentIndex(nil); content.stop(deleteData: true); content.waitUntilIdle() }
+            func waitForText(_ term: String, in expected: URL?) async throws {
+                let deadline = ContinuousClock.now + .seconds(8)
+                let paths = expected.map { [$0.path] } ?? []
+                while ContinuousClock.now < deadline {
+                    if content.documentCountNow == paths.count && content.searchNow(term).map(\.path) == paths { return }
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                #expect(content.documentCountNow == paths.count)
+                #expect(content.searchNow(term).map(\.path) == paths)
+            }
+            let note = sub.appendingPathComponent("event-note.txt")
+            try Data("initialmarker".utf8).write(to: note)
+            try await waitForText("initialmarker", in: note)
+            try Data("secondmarker in place".utf8).write(to: note)
+            try await waitForText("secondmarker", in: note)
+            try Data("finalmarker atomic".utf8).write(to: note, options: .atomic)
+            try await waitForText("finalmarker", in: note)
+            let nested = sub.appendingPathComponent("nested")
+            try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            let moved = nested.appendingPathComponent("moved-note.txt")
+            try fm.moveItem(at: note, to: moved)
+            try await waitForText("finalmarker", in: moved)
+            #expect(await searchPaths(quiet, "moved-note") == [moved.path])
+            #expect(await searchPaths(quiet, "event-note").isEmpty)
+            try fm.removeItem(at: moved)
+            try await waitForText("finalmarker", in: nil)
+            #expect(await searchPaths(quiet, "moved-note").isEmpty)
         } catch {
             await cleanup()
             throw error

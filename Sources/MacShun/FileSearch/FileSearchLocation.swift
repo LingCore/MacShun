@@ -68,12 +68,14 @@ enum FileSearchLocationStatus: Equatable {
 struct SearchVolume {
     let path: String
     let isLocal: Bool
+    let isAPFS: Bool
     let server: String?
     let share: String?
 
-    init(path: String, isLocal: Bool, smbSource: String? = nil) {
+    init(path: String, isLocal: Bool, smbSource: String? = nil, isAPFS: Bool = false) {
         self.path = path
         self.isLocal = isLocal
+        self.isAPFS = isAPFS
         let url = smbSource.flatMap { URLComponents(string: "smb:" + $0) }
         server = url?.host?.lowercased()
         share = url?.path.split(separator: "/").first?.lowercased()
@@ -85,6 +87,12 @@ struct SearchVolume {
         file == root || file.hasPrefix(root == "/" ? "/" : root + "/")
     }
 
+    static func coalescesDirectoryEvents(at path: String, mounts: [Self]) -> Bool {
+        let volume = mounts.filter { $0.path.hasPrefix("/Volumes/") && $0.contains(path) }
+            .max { $0.path.count < $1.path.count }
+        return volume?.isLocal == true && volume?.isAPFS == true
+    }
+
     static func mounted() -> [Self] {
         let count = getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0 else { return [] }
@@ -94,8 +102,9 @@ struct SearchVolume {
         }
         guard read > 0 else { return [] }
         return buffer.prefix(Int(read)).map { mount in
-            Self(path: decode(mount.f_mntonname), isLocal: mount.f_flags & UInt32(MNT_LOCAL) != 0,
-                 smbSource: decode(mount.f_fstypename) == "smbfs" ? decode(mount.f_mntfromname) : nil)
+            let type = decode(mount.f_fstypename)
+            return Self(path: decode(mount.f_mntonname), isLocal: mount.f_flags & UInt32(MNT_LOCAL) != 0,
+                        smbSource: type == "smbfs" ? decode(mount.f_mntfromname) : nil, isAPFS: type == "apfs")
         }
     }
 

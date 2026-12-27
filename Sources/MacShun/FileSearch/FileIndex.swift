@@ -1151,6 +1151,7 @@ final class FileIndex: ObservableObject {
         guard changed, visible, started else { return }
         watchQueue.async {
             for stream in self.localStreams { FSEventStreamFlushAsync(stream) }
+            for stream in self.externalStreamsByRoot.values { FSEventStreamFlushAsync(stream) }
         }
         flushPendingLocalChanges()
     }
@@ -2409,8 +2410,11 @@ final class FileIndex: ObservableObject {
         if let existing = externalStreamsByRoot.removeValue(forKey: root) {
             stopStream(existing)
         }
-        if let stream = startWatching([root], fileEvents: true, latency: 1, sinceWhen: sinceWhen)
-            ?? startWatching([root], fileEvents: false, latency: 1, sinceWhen: sinceWhen) {
+        // APFS 的大量原子保存或改名会挤满逐文件事件队列，丢失一次就需要核对整卷。
+        // 按目录合并时只重读受影响目录。NTFS 等列目录昂贵的卷仍优先接收单文件变化。
+        let fileEvents = !SearchVolume.coalescesDirectoryEvents(at: root, mounts: mountedVolumes())
+        if let stream = startWatching([root], fileEvents: fileEvents, latency: fileEvents ? 1 : 0.6, sinceWhen: sinceWhen)
+            ?? startWatching([root], fileEvents: !fileEvents, latency: 1, sinceWhen: sinceWhen) {
             externalStreamsByRoot[root] = stream
         } else {
             Log.app.error("文件索引：无法跟踪外接盘变化：\(root, privacy: .public)")
@@ -2468,6 +2472,10 @@ final class FileIndex: ObservableObject {
         }
         var flags = UInt32(kFSEventStreamCreateFlagWatchRoot)
         if fileEvents { flags |= UInt32(kFSEventStreamCreateFlagFileEvents) }
+        else if roots.first?.hasPrefix("/Volumes/") == true {
+            // 空闲后的第一批变化立即交付，持续写入仍由系统合并。
+            flags |= UInt32(kFSEventStreamCreateFlagNoDefer)
+        }
         guard let stream = FSEventStreamCreate(
             nil, callback, &context, roots as CFArray,
             sinceWhen, latency, FSEventStreamCreateFlags(flags)
@@ -2566,7 +2574,8 @@ final class FileIndex: ObservableObject {
         if isBackgroundPaused.get() { return }
         guard schedule, !pendingDriveChanges.isEmpty else { return }
         let gen = activeGeneration
-        queue.asyncAfter(deadline: .now() + .milliseconds(100)) {
+        let delay = batch.files.isEmpty && !isPanelActive.get() ? 180 : 100
+        queue.asyncAfter(deadline: .now() + .milliseconds(delay)) {
             guard self.activeGeneration == gen, !self.isBackgroundPaused.get() else { return }
             self.applyPendingDriveChanges()
         }
@@ -2662,6 +2671,7 @@ final class FileIndex: ObservableObject {
         var touched = false
         var contentFiles: [String] = []
         var contentScopes: [ContentIndex.Scope] = []
+        var mounts: [SearchVolume]?
         for (folder, recursive) in changes {
             guard !cancelled() else { return }
             if pendingRoots.contains(where: { folder == $0 || folder.hasPrefix($0 + "/") }) {
@@ -2696,7 +2706,18 @@ final class FileIndex: ObservableObject {
                 removeSubtree(folder)
                 for nested in nestedRoots { removeSubtree(nested) }
             }
-            guard let listed = autoreleasepool(invoking: { FileSearchDirectory.read(folder, recordStamp: true, isCancelled: cancelled) }) else {
+            let coalesced: Bool
+            if folder.hasPrefix("/Volumes/") {
+                if mounts == nil { mounts = mountedVolumes() }
+                coalesced = SearchVolume.coalescesDirectoryEvents(at: folder, mounts: mounts ?? [])
+            } else { coalesced = false }
+            let listing = autoreleasepool {
+                if coalesced {
+                    return FileSearchDirectory.readDrive(folder, reusing: folders[folder], recordStamp: true, isCancelled: cancelled)
+                }
+                return FileSearchDirectory.read(folder, recordStamp: true, isCancelled: cancelled)
+            }
+            guard let listed = listing else {
                 if cancelled() { return }
                 if folders[folder] != nil {
                     touched = true
@@ -2727,8 +2748,12 @@ final class FileIndex: ObservableObject {
                 folders[folder] = listed.entries
                 markDriveDirty(for: folder)
             }
-            if contentIndex != nil { Self.collectContentFiles(folder, listed.entries, into: &contentFiles) }
-            contentScopes.append(ContentIndex.Scope(folder: folder, recursive: recursive))
+            if coalesced, !recursive, listed.entries.count >= 128, Self.indexesContents(in: folder) {
+                contentIndex?.syncChangedDirectory(folder, entries: listed.entries)
+            } else {
+                if contentIndex != nil { Self.collectContentFiles(folder, listed.entries, into: &contentFiles) }
+                contentScopes.append(ContentIndex.Scope(folder: folder, recursive: recursive))
+            }
             var denied: [String] = []
             for sub in listed.subfolders + nestedRoots where folders[sub] == nil {
                 var scanned: [String: FolderEntries] = [:]
