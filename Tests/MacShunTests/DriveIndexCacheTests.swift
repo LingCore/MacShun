@@ -65,6 +65,55 @@ struct DriveIndexCacheTests {
         #expect(matched == ["旅行计划.pdf"])
     }
 
+    @Test func compactItemsKeepAliasesAndOnlySaveTheRequestedRoot() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = DriveIndexCache(directory: dir)
+        let id = DriveIdentity(volumeID: "example", fseventsUUID: nil, bootUUID: nil)
+        let entries = FolderEntries([
+            FileEntry(name: "Notes.app", isDirectory: true, isPackage: true, displayName: "备忘录"),
+            FileEntry(name: "工具包-V2.TAR.GZ", isDirectory: false, isPackage: false),
+            FileEntry(name: "A\u{0308}.txt", isDirectory: false, isPackage: false),
+            FileEntry(name: String(repeating: "中", count: 192), isDirectory: false, isPackage: false)
+        ])
+        let snapshot = IndexedFolders(["/disk": entries, "/disk/sub": FolderEntries(), "/disk-2": entries])
+        #expect(MemoryLayout<FolderEntries.Item>.stride == 12)
+        #expect(cache.save(root: "/disk", identity: id, eventID: 2, index: snapshot))
+        #expect(!cache.save(root: "/disk", identity: id, eventID: 3, index: snapshot, fileLimit: 3))
+        let restored = try #require(cache.load(root: "/other", identity: id))
+        #expect(restored.header.eventID == 2)
+        #expect(restored.header.folderCount == 2 && restored.header.fileCount == 4)
+        #expect(restored.folders["/other"] == entries)
+        #expect(restored.folders["/other/sub"] != nil)
+        #expect(restored.folders["/disk-2"] == nil)
+    }
+
+    @Test func adoptingLargeOrSmallSnapshotsPreservesBothScopesAndOldReaders() {
+        for smallFirst in [false, true] {
+            let old = FolderEntries([FileEntry(name: "old", isDirectory: false, isPackage: false)])
+            let new = FolderEntries([FileEntry(name: "new", isDirectory: false, isPackage: false)])
+            var original = IndexedFolders(["/shared": old, "/local": old])
+            var incoming = IndexedFolders(["/shared": new, "/added": new])
+            if smallFirst { incoming["/more"] = new }
+            else { original["/more"] = old }
+            let reader = original
+            original.adopt(&incoming)
+            #expect(original.fileCount == 4 && original.folderCount == 4)
+            #expect(original["/local"] == old && original["/shared"] == new && original["/added"] == new)
+            #expect(reader["/shared"] == old && reader["/added"] == nil)
+            #expect(reader.version !== original.version)
+        }
+    }
+
+    @Test func unsafeCheckpointDoesNotResetDirtyCountsOrAdvanceTheSaveTime() {
+        var gate = DriveCacheSaveGate()
+        gate.noteSaved(root: "/disk", now: 100)
+        gate.recordDirty(root: "/disk", mutations: DriveCacheSaveGate.mutationThreshold)
+        let blocked = gate.evaluateFlush(now: 110) { _ in false }
+        #expect(blocked.readyRoots.isEmpty && gate.flushedSaves == 1 && gate.dirtyRootCount == 1)
+        #expect(gate.evaluateFlush(now: 111).readyRoots == ["/disk"])
+    }
+
     @Test func corruptedCacheFileIsRemovedAndReturnsNil() throws {
         let fm = FileManager.default
         let cacheDir = fm.temporaryDirectory.appendingPathComponent("DriveIndexCacheCorrupt-\(UUID().uuidString)")
@@ -289,7 +338,10 @@ struct DriveIndexCacheTests {
             try await Task.sleep(for: .milliseconds(300))
 
             // 3. 重新启动：从缓存恢复，并通过真实 FSEvents 历史重放自动同步期间的增删。
-            let second = FileIndex(mainRoots: [], externalRoots: { [mountPath] }, driveCache: cache)
+            let local = workDir.appendingPathComponent("Local").resolvingSymlinksInPath()
+            try fm.createDirectory(at: local, withIntermediateDirectories: true)
+            let driveQueue = DispatchQueue(label: "test.drive-rescan")
+            let second = FileIndex(mainRoots: [local.path], externalRoots: { [mountPath] }, driveQueue: driveQueue, driveCache: cache)
             second.start()
             defer { second.stop() }
             try await waitForReady(second)
@@ -304,6 +356,49 @@ struct DriveIndexCacheTests {
             #expect(await searchPaths(second, "kept_photo") == [keptFile])
             #expect(await searchPaths(second, "created_while_quit") == [createdFile])
             #expect(await searchPaths(second, "to_delete").isEmpty)
+
+            // 4. 模拟外接盘核对被慢盘阻塞。本地更新必须能发布，扫描中的外接盘变化也不能丢。
+            let sub = URL(fileURLWithPath: mountPath).appendingPathComponent("Sub")
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            let subIdentity = try #require(DriveIdentity.current(for: sub.path))
+            #expect(subIdentity.volumeID != currentIdentity.volumeID)
+            let added = sub.appendingPathComponent("arrived_during_recheck.txt")
+            let fresh = local.appendingPathComponent("local_while_busy.txt")
+            do {
+                driveQueue.suspend()
+                defer { driveQueue.resume() }
+                second.refresh(folder: mountPath, recursive: true)
+                let startDeadline = ContinuousClock.now + .seconds(3)
+                while !second.isScanningDrives && ContinuousClock.now < startDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try #require(second.isScanningDrives)
+                try Data().write(to: added)
+                try Data().write(to: fresh)
+                second.refresh(folder: sub.path)
+                second.refresh(folder: local.path)
+                let localDeadline = ContinuousClock.now + .seconds(3)
+                while ContinuousClock.now < localDeadline {
+                    if await searchPaths(second, "local_while_busy") == [fresh.path] { break }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(await searchPaths(second, "local_while_busy") == [fresh.path])
+                #expect(second.isScanningDrives)
+            }
+            try await waitForReady(second)
+            #expect(await searchPaths(second, "arrived_during_recheck") == [added.path])
+
+            // 5. 断点失效、此后再无写入的子目录也能补齐，保存时不能继续沿用失效断点。
+            let quiet = FileIndex(mainRoots: [], externalRoots: { [sub.path] }, driveCache: cache)
+            try #require(cache.save(root: sub.path, identity: subIdentity, eventID: 0, folders: [sub.path: FolderEntries()]))
+            quiet.start()
+            defer { quiet.stop() }
+            try await waitForReady(quiet)
+            #expect(await searchPaths(quiet, "arrived_during_recheck") == [added.path])
+            quiet.prepareForQuit()
+            let repaired = try #require(cache.load(root: sub.path, identity: subIdentity))
+            #expect(repaired.header.eventID > 0)
+            #expect(repaired.folders[sub.path]?.index(ofName: added.lastPathComponent) != nil)
         } catch {
             await cleanup()
             throw error

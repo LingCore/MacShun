@@ -212,11 +212,14 @@ struct DriveCacheSaveGate: Equatable {
     }
 
     /// 决策哪些脏盘此刻应刷盘、哪些应继续推迟，以及最早需要再次唤醒的等待秒数。
-    mutating func evaluateFlush(now: TimeInterval) -> (readyRoots: [String], nextRetryDelay: TimeInterval?) {
+    mutating func evaluateFlush(now: TimeInterval, eligible: (String) -> Bool = { _ in true })
+        -> (readyRoots: [String], nextRetryDelay: TimeInterval?) {
         var ready: [String] = []
         var earliestRetry: TimeInterval?
 
         for (root, entry) in entries where entry.mutationsSinceSave > 0 {
+            // 没有安全断点或仍在补扫，保留累计变更。下一次通知或补扫完成会重新安排写盘。
+            guard eligible(root) else { continue }
             let canFlush: Bool
             if entry.mutationsSinceSave >= Self.mutationThreshold {
                 canFlush = true

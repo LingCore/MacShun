@@ -58,7 +58,10 @@ struct DriveIdentity: Equatable {
             fseventsUUID = nil
         }
 
-        return DriveIdentity(volumeID: volumeID, fseventsUUID: fseventsUUID, bootUUID: currentBootUUID)
+        // 缓存内的路径相对收录根。手动收录同卷不同子目录时不能把整盘快照套在子目录下。
+        let parts = root.dropFirst("/Volumes/".count).split(separator: "/", maxSplits: 1)
+        let scopeID = parts.count == 2 ? volumeID + "\0" + parts[1] : volumeID
+        return DriveIdentity(volumeID: scopeID, fseventsUUID: fseventsUUID, bootUUID: currentBootUUID)
     }
 
     /// 如果上次缓存记录的 FSEvents 状态仍与当前卷连续，则返回可用于历史重放的起始 eventID。
@@ -93,7 +96,7 @@ final class DriveIndexCache {
 
     struct Snapshot {
         let header: Header
-        let folders: [String: FolderEntries]
+        var folders: IndexedFolders
     }
 
     private static let magic: [UInt8] = [0x4D, 0x53, 0x44, 0x58] // "MSDX"
@@ -131,7 +134,31 @@ final class DriveIndexCache {
         folders: [String: FolderEntries],
         isCancelled: () -> Bool = { false }
     ) -> Bool {
+        saveSnapshot(root: root, identity: identity, eventID: eventID, folders: folders,
+                     fileLimit: nil, isCancelled: isCancelled)
+    }
+
+    /// 直接流式写入只读分区。退出时遇到大卷提前放弃，不在索引队列上复制整棵目录树。
+    @discardableResult
+    func save(root: String, identity: DriveIdentity, eventID: UInt64, index: IndexedFolders,
+              fileLimit: Int? = nil, isCancelled: () -> Bool = { false }) -> Bool {
+        saveSnapshot(root: root, identity: identity, eventID: eventID, folders: index,
+                     fileLimit: fileLimit, isCancelled: isCancelled)
+    }
+
+    private func saveSnapshot<S: Sequence>(
+        root: String, identity: DriveIdentity, eventID: UInt64, folders: S, fileLimit: Int?, isCancelled: () -> Bool
+    ) -> Bool where S.Element == (key: String, value: FolderEntries) {
         guard !isCancelled() else { return false }
+        let prefix = root == "/" ? "/" : root + "/"
+        var fileCount = 0, folderCount = 0
+        for (i, pair) in folders.enumerated() {
+            if i.isMultiple(of: 256), isCancelled() { return false }
+            guard pair.key == root || pair.key.hasPrefix(prefix) else { continue }
+            folderCount += 1
+            fileCount += pair.value.count
+            if let fileLimit, fileCount > fileLimit { return false }
+        }
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -153,14 +180,13 @@ final class DriveIndexCache {
             if !succeeded { try? fm.removeItem(at: tempURL) }
         }
 
-        let fileCount = folders.values.reduce(0) { $0 + $1.count }
         let header = Header(
             volumeID: identity.volumeID,
             fseventsUUID: identity.fseventsUUID,
             bootUUID: identity.bootUUID,
             eventID: eventID,
             savedAt: Date().timeIntervalSince1970,
-            folderCount: folders.count,
+            folderCount: folderCount,
             fileCount: fileCount
         )
         guard let headerData = try? JSONEncoder().encode(header), headerData.count <= Self.maxHeaderBytes else {
@@ -176,8 +202,6 @@ final class DriveIndexCache {
         do {
             try handle.write(contentsOf: preamble)
             var writer = ChunkedWriter(handle: handle, chunkSize: Self.chunkSize)
-            let prefix = root == "/" ? "/" : root + "/"
-
             var processed = 0
             for (path, entries) in folders {
                 if processed.isMultiple(of: 256), isCancelled() { return false }
@@ -203,15 +227,30 @@ final class DriveIndexCache {
                 writer.appendUInt64(fields.namePairs)
                 writer.appendUInt8(fields.hasPronunciations ? 1 : 0)
                 writer.appendUInt32(UInt32(fields.bytes.count))
-                writer.appendBytes(fields.bytes)
+                // 单个目录也可能大于读端允许的一整块，在字节或记录边界分片。
+                if fields.bytes.count > Self.chunkSize {
+                    for start in stride(from: 0, to: fields.bytes.count, by: Self.chunkSize) {
+                        guard !isCancelled() else { return false }
+                        let end = min(fields.bytes.count, start + Self.chunkSize)
+                        try writer.ensureSpace(for: end - start)
+                        writer.buffer.append(contentsOf: fields.bytes[start..<end])
+                    }
+                } else { writer.appendBytes(fields.bytes) }
+                try writer.ensureSpace(for: 4)
                 writer.appendUInt32(UInt32(fields.items.count))
-                for item in fields.items {
+                for (offset, item) in fields.items.enumerated() {
+                    if writer.buffer.count + Self.encodedItemSize > Self.chunkSize { try writer.flushChunk() }
+                    if offset.isMultiple(of: 4096), isCancelled() { return false }
                     writer.appendUInt32(item.nameStart)
                     writer.appendUInt32(item.lowerStart)
                     writer.appendUInt32(item.pinyinStart)
                     writer.appendUInt16(item.nameLength)
                     writer.appendUInt16(item.lowerLength)
-                    writer.appendUInt16(item.stemLength)
+                    // 保留 v1 磁盘布局，已经落盘的索引无需重新扫盘。
+                    let start = Int(item.lowerStart)
+                    let end = start + Int(item.lowerLength)
+                    let dot = fields.bytes[start..<end].lastIndex(of: 0x2E)
+                    writer.appendUInt16(dot.map { $0 > start ? UInt16($0 - start) : item.lowerLength } ?? item.lowerLength)
                     writer.appendUInt16(item.pinyinLength)
                     writer.appendUInt8(item.flags)
                 }
@@ -257,53 +296,69 @@ final class DriveIndexCache {
             return removeCorrupted()
         }
 
-        var folders: [String: FolderEntries] = [:]
-        folders.reserveCapacity(header.folderCount)
+        var folders = IndexedFolders()
         let prefix = root == "/" ? "/" : root + "/"
 
         var reader = ChunkedReader(handle: handle, maxChunkBytes: Self.maxChunkBytes)
         do {
             for i in 0 ..< header.folderCount {
                 if i.isMultiple(of: 256), isCancelled() { return nil }
-                guard let relLen = try reader.readUInt32(),
+                guard let relLen = try reader.readUInt32(), relLen <= Self.maxChunkBytes,
                       let relBytes = try reader.readBytes(Int(relLen)),
                       let count = try reader.readUInt32(),
                       let namePairs = try reader.readUInt64(),
                       let hasPronByte = try reader.readUInt8(),
                       let bytesLen = try reader.readUInt32(),
                       let rawBytes = try reader.readBytes(Int(bytesLen)),
-                      let itemsLen = try reader.readUInt32(),
-                      let rawItems = try reader.readBytes(Int(itemsLen) * Self.encodedItemSize) else {
+                      let itemsLen = try reader.readUInt32(), itemsLen >= count, Int(itemsLen) <= 2 * Int(count),
+                      Int(count) <= header.fileCount - folders.fileCount else {
                     return removeCorrupted()
                 }
                 let itemCount = Int(itemsLen)
                 var items: [FolderEntries.Item] = []
-                items.reserveCapacity(itemCount)
-                var offset = 0
-                for _ in 0 ..< itemCount {
-                    let nameStart = rawItems.readUInt32LE(at: offset)
-                    let lowerStart = rawItems.readUInt32LE(at: offset + 4)
-                    let pinyinStart = rawItems.readUInt32LE(at: offset + 8)
-                    let nameLength = rawItems.readUInt16LE(at: offset + 12)
-                    let lowerLength = rawItems.readUInt16LE(at: offset + 14)
-                    let stemLength = rawItems.readUInt16LE(at: offset + 16)
-                    let pinyinLength = rawItems.readUInt16LE(at: offset + 18)
-                    let flags = rawItems[offset + 20]
-                    offset += Self.encodedItemSize
+                items.reserveCapacity(min(itemCount, 65_536))
+                var expectedStart = 0
+                var expectingDisplay = false
+                var names = 0
+                while items.count < itemCount {
+                    if !items.isEmpty, isCancelled() { return nil }
+                    let n = min(4096, itemCount - items.count)
+                    guard try reader.ensure(n * Self.encodedItemSize) else { return removeCorrupted() }
+                    let rawItems = reader.buffer
+                    var offset = reader.position
+                    for _ in 0..<n {
+                        let nameStart = rawItems.readUInt32LE(at: offset)
+                        let lowerStart = rawItems.readUInt32LE(at: offset + 4)
+                        let pinyinStart = rawItems.readUInt32LE(at: offset + 8)
+                        let nameLength = rawItems.readUInt16LE(at: offset + 12)
+                        let lowerLength = rawItems.readUInt16LE(at: offset + 14)
+                        let pinyinLength = rawItems.readUInt16LE(at: offset + 18)
+                        let flags = rawItems[offset + 20]
+                        offset += Self.encodedItemSize
 
-                    // 严格验证字节偏移，防止损坏缓存引发越界。
-                    guard Int(nameStart) + Int(nameLength) <= rawBytes.count,
-                          Int(lowerStart) + Int(lowerLength) <= rawBytes.count,
-                          Int(pinyinStart) + Int(pinyinLength) <= rawBytes.count else {
-                        return removeCorrupted()
+                        // 旧格式存有三个绝对位置。确认它们遵守顺序布局后才能省去后两个偏移。
+                        let separate = nameStart != lowerStart
+                        let end = Int(lowerStart) + Int(lowerLength)
+                        let display = flags & FolderEntries.displayNameFlag != 0
+                        let hasDisplay = flags & FolderEntries.hasDisplayNameFlag != 0
+                        guard Int(nameStart) == expectedStart,
+                              Int(lowerStart) == expectedStart + (separate ? Int(nameLength) : 0),
+                              separate || nameLength == lowerLength,
+                              pinyinLength == 0 || Int(pinyinStart) == end,
+                              end + Int(pinyinLength) <= rawBytes.count,
+                              flags & ~UInt8(0x1F) == 0, display == expectingDisplay, !(display && hasDisplay)
+                        else { return removeCorrupted() }
+                        expectingDisplay = hasDisplay
+                        if !display { names += 1 }
+                        expectedStart = end + Int(pinyinLength)
+                        items.append(FolderEntries.Item(nameStart: nameStart, nameLength: nameLength, separateLower: separate,
+                                                         lower: rawBytes[Int(lowerStart)..<end], pinyinLength: pinyinLength, flags: flags))
                     }
-                    items.append(FolderEntries.Item(
-                        nameStart: nameStart, lowerStart: lowerStart, pinyinStart: pinyinStart,
-                        nameLength: nameLength, lowerLength: lowerLength, stemLength: stemLength,
-                        pinyinLength: pinyinLength, flags: flags
-                    ))
+                    reader.position = offset
                 }
-                let relPath = String(decoding: relBytes, as: UTF8.self)
+                guard !expectingDisplay, names == Int(count), expectedStart == rawBytes.count,
+                      Self.validRelativePath(relBytes), let relPath = String(bytes: relBytes, encoding: .utf8)
+                else { return removeCorrupted() }
                 let fullPath = relPath.isEmpty ? root : prefix + relPath
                 let entries = FolderEntries(
                     restoring: .init(
@@ -317,10 +372,27 @@ final class DriveIndexCache {
                 folders[fullPath] = entries
             }
             guard !isCancelled() else { return nil }
+            guard folders.folderCount == header.folderCount, folders.fileCount == header.fileCount else { return removeCorrupted() }
             return Snapshot(header: header, folders: folders)
         } catch {
             return removeCorrupted()
         }
+    }
+
+    /// 只允许目录名序列。按 UTF-8 字节核对分隔符，避免为每一级目录建立子串。
+    private static func validRelativePath(_ path: [UInt8]) -> Bool {
+        if path.isEmpty { return true }
+        var start = 0
+        for i in 0...path.count {
+            if i < path.count {
+                if path[i] == 0 { return false }
+                if path[i] != 0x2F { continue }
+            }
+            if start == i { return false }
+            if path[start] == 0x2E && (i == start + 1 || (i == start + 2 && path[start + 1] == 0x2E)) { return false }
+            start = i + 1
+        }
+        return true
     }
 
     func remove(for volumeID: String) {
@@ -493,11 +565,20 @@ final class DriveIndexCache {
         }
 
         mutating func readBytes(_ count: Int) throws -> [UInt8]? {
-            guard count >= 0, try ensure(count) else { return nil }
             if count == 0 { return [] }
-            let slice = Array(buffer[position ..< position + count])
-            position += count
-            return slice
+            if count <= buffer.count - position {
+                defer { position += count }
+                return Array(buffer[position ..< position + count])
+            }
+            // 按实际可读数据增长，不能仅凭文件头声明的长度分配。
+            var bytes: [UInt8] = []
+            while bytes.count < count {
+                guard try ensure(1) else { return nil }
+                let length = min(count - bytes.count, buffer.count - position)
+                bytes.append(contentsOf: buffer[position ..< position + length])
+                position += length
+            }
+            return bytes
         }
     }
 }
