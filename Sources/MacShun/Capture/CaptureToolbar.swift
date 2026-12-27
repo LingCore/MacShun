@@ -39,6 +39,10 @@ final class CaptureToolbar: NSView {
 
     private let document: Bool
     private let cards = [CaptureToolbarCard(), CaptureToolbarCard()]
+    private let tipCard = CaptureToolbarCard()
+    private let tipLabel = NSTextField(wrappingLabelWithString: "")
+    private weak var tipButton: CaptureToolButton?
+    private var tipTask: Task<Void, Never>?
     private var groups: [[CaptureToolButton]] = []
     private var secondaryStart = 0
     private var movableGroups: [Int] = []
@@ -177,6 +181,15 @@ final class CaptureToolbar: NSView {
         statusLabel.alignment = .center
         statusLabel.isHidden = true
         addSubview(statusLabel)
+        if !document {
+            tipCard.wantsLayer = true
+            tipCard.shadow = shadow
+            tipCard.isHidden = true
+            tipLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            tipLabel.alignment = .center
+            tipCard.addSubview(tipLabel)
+            addSubview(tipCard)
+        }
         fit(within: .greatestFiniteMagnitude)
         update(tool: nil, canUndo: false, canRedo: false, canScroll: false, hasMarks: false)
     }
@@ -185,6 +198,52 @@ final class CaptureToolbar: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override var isFlipped: Bool { true }
+
+    // 截图面板处在屏保层级，系统工具提示可能被盖住。在同一浮层内复用按钮的提示文案。
+    fileprivate func scheduleTip(for button: CaptureToolButton) {
+        guard !document else { return }
+        hideTip()
+        tipButton = button
+        tipTask = Task { [weak self, weak button] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, let button, button.hovered, !button.isHiddenOrHasHiddenAncestor else { return }
+            self.showTip(for: button)
+        }
+    }
+
+    fileprivate func hideTip(for button: CaptureToolButton? = nil) {
+        guard button == nil || tipButton === button else { return }
+        tipTask?.cancel()
+        tipTask = nil
+        tipButton = nil
+        tipCard.isHidden = true
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        hideTip()
+    }
+
+    private func showTip(for button: CaptureToolButton) {
+        guard let host = superview, let text = button.toolTip else { return }
+        let gap = ToolbarMetrics.inset
+        let area = convert(host.bounds, from: host).insetBy(dx: gap, dy: gap)
+        tipLabel.stringValue = text
+        // 换行标签的单元格还需左右内边距，留足宽度使快捷键和名称尽量同一行。
+        let textWidth = max(1, min(ceil(tipLabel.intrinsicContentSize.width) + gap, area.width - 20))
+        let width = textWidth + 20
+        let height = ceil(tipLabel.cell?.cellSize(forBounds:
+            CGRect(x: 0, y: 0, width: textWidth, height: area.height)).height ?? 16) + 2 * gap
+        let x = min(max(area.minX, floor(button.frame.midX - width / 2)), area.maxX - width)
+        let above = bounds.minY - height - gap, below = bounds.maxY + gap
+        let preferAbove = button.frame.midY < bounds.midY
+        let fitsAbove = above >= area.minY, fitsBelow = below + height <= area.maxY
+        let useAbove = fitsAbove == fitsBelow ? preferAbove : fitsAbove
+        let y = useAbove ? max(area.minY, above) : min(area.maxY - height, below)
+        tipCard.frame = CGRect(x: x, y: y, width: width, height: height)
+        tipLabel.frame = tipCard.bounds.insetBy(dx: 10, dy: gap)
+        tipCard.isHidden = false
+    }
 
     func setPrimaryRowOnTop(_ onTop: Bool) {
         guard primaryRowOnTop != onTop else { return }
@@ -207,6 +266,7 @@ final class CaptureToolbar: NSView {
 
     func fit(within width: CGFloat) {
         guard width != availableWidth else { return }
+        hideTip()
         availableWidth = width
         let inset = ToolbarMetrics.inset, side = ToolbarMetrics.button, gap = ToolbarMetrics.spacing
         dividers.forEach { $0.isHidden = true }
@@ -406,6 +466,9 @@ final class CaptureToolbar: NSView {
                 if button.isEnabled != enabled { button.isEnabled = enabled }
             case .style, .lineEnds, .arrowHead, .cancel: break
             }
+        }
+        if let tipButton, !tipCard.isHidden, tipButton.toolTip != tipLabel.stringValue {
+            showTip(for: tipButton)
         }
     }
 
@@ -716,7 +779,23 @@ private final class CaptureToolButton: CaptureHoverButton {
         focusRingType = .exterior
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        (superview as? CaptureToolbar)?.scheduleTip(for: self)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        (superview as? CaptureToolbar)?.hideTip(for: self)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        (superview as? CaptureToolbar)?.hideTip()
+        super.mouseDown(with: event)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
+        (superview as? CaptureToolbar)?.hideTip()
         guard isEnabled else { return }
         if let onRightClick {
             onRightClick()
