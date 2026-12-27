@@ -112,6 +112,7 @@ final class ContentIndex: ObservableObject {
 
     /// 以下只在 workQueue 上读写
     private var database: SQLiteDatabase?
+    private var metadataIndex = ContentMetadataIndex()
     private var documentQuery: SQLiteStatement?
     private var updateDocStmt: SQLiteStatement?
     private var insertDocStmt: SQLiteStatement?
@@ -220,6 +221,7 @@ final class ContentIndex: ObservableObject {
     }
 
     private func closeWriter() {
+        metadataIndex = ContentMetadataIndex()
         documentQuery = nil
         updateDocStmt = nil
         insertDocStmt = nil
@@ -391,6 +393,7 @@ final class ContentIndex: ObservableObject {
             return false
         }
         textCount = count
+        metadataIndex = ContentMetadataIndex(database: db)
         documentQuery = query
         updateDocStmt = updateDoc
         insertDocStmt = insertDoc
@@ -494,11 +497,7 @@ final class ContentIndex: ObservableObject {
             guard let doc = try document(at: paths[0]) else { return [:] }
             return [paths[0]: doc]
         }
-        let parameters = Array(repeating: "?", count: paths.count).joined(separator: ",")
-        guard let rows = database?.prepare("""
-            SELECT docs.id, mtime, size, text IS NOT NULL, key FROM doc_keys JOIN docs ON docs.id = doc_keys.id
-            WHERE key IN (\(parameters))
-            """) else { throw SQLiteFailure() }
+        guard let database, let rows = metadataIndex.lookup(paths.count, in: database) else { throw SQLiteFailure() }
         for (i, path) in paths.enumerated() { rows.bind(Int32(i + 1), SearchPathNormalization.key(path)) }
         var matches: [String: Document] = [:]
         while try rows.next() { matches[rows.string(4)] = Document(rows) }
@@ -589,31 +588,49 @@ final class ContentIndex: ObservableObject {
         }
     }
 
+    private var remainingDiskBytes: Int64? {
+        let stats = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        return (stats?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
     /// 扫描队列传来紧凑的目录数据；到写队列实际处理时，才展开本批的完整路径。
-    func sync<S: Sequence>(folders: S) where S.Element == (key: String, value: FolderEntries) {
+    func sync<S: Sequence>(folders: S, driveScan: Bool = false) where S.Element == (key: String, value: FolderEntries) {
+        let expected = session.get()
         workQueue.async {
-            guard self.database != nil else { return }
-            do { try self.checkFolders(folders) }
-            catch { Log.app.error("内容索引：无法核对文件属性") }
+            guard self.session.get() == expected, let database = self.database else { return }
+            do {
+                let checked = try self.checkFolders(folders)
+                if driveScan {
+                    self.metadataIndex.noteScan(checked, searchable: self.textCount, database: database,
+                                                available: self.remainingDiskBytes) {
+                        self.session.get() != expected || self.quitting.get() || self.panelVisible.get()
+                            || self.isLowPowerMode.get() || self.thermalState.get() != .nominal
+                    }
+                }
+            } catch { Log.app.error("内容索引：无法核对文件属性") }
             self.publish(force: false)
             self.scheduleWork()
         }
     }
 
-    private func checkFolders<S: Sequence>(_ folders: S, onName: ((String) -> Void)? = nil) throws
+    @discardableResult
+    private func checkFolders<S: Sequence>(_ folders: S, onName: ((String) -> Void)? = nil) throws -> Int
         where S.Element == (key: String, value: FolderEntries) {
         var batch: [(String, ContentExtractor.Kind)] = []
+        var checked = 0
         for (folder, entries) in folders {
             try FileIndex.forEachContentName(in: folder, entries: entries) { name, kind in
                 onName?(name)
                 batch.append((folder == "/" ? "/" + name : folder + "/" + name, kind))
                 if batch.count == 512 {
                     try autoreleasepool { try self.checkDocuments(batch) }
+                    checked += batch.count
                     batch.removeAll(keepingCapacity: true)
                 }
             }
         }
         if !batch.isEmpty { try checkDocuments(batch) }
+        return checked + batch.count
     }
 
     private func checkDocuments(_ candidates: [(String, ContentExtractor.Kind)]) throws {
@@ -1609,6 +1626,7 @@ final class ContentIndex: ObservableObject {
 
 /// SQLite 连接的小包装。一个连接只在一个队列上用。
 final class SQLiteDatabase {
+    private static let busyTimeout: Int32 = 2000
     private let handle: OpaquePointer
 
     init?(path: String, create: Bool = true) {
@@ -1620,7 +1638,7 @@ final class SQLiteDatabase {
             return nil
         }
         handle = db
-        sqlite3_busy_timeout(db, 2000)
+        sqlite3_busy_timeout(db, Self.busyTimeout)
     }
 
     deinit { sqlite3_close_v2(handle) }
@@ -1644,6 +1662,31 @@ final class SQLiteDatabase {
             return nil
         }
         return SQLiteStatement(statement)
+    }
+
+    /// 可选索引在写队列上单独执行。中断单条 CREATE INDEX 会由 SQLite 原子回滚，
+    /// 无论成功、取消或磁盘空间不足，都不能影响后续的正文事务。
+    func createOptionalIndex(_ sql: String, cancelled: @escaping () -> Bool) -> Bool {
+        final class Progress {
+            let cancelled: () -> Bool
+            init(_ cancelled: @escaping () -> Bool) { self.cancelled = cancelled }
+        }
+        let progress = Progress(cancelled)
+        let created = withExtendedLifetime(progress) {
+            sqlite3_progress_handler(handle, 4096, { raw in
+                guard let raw else { return 0 }
+                return Unmanaged<Progress>.fromOpaque(raw).takeUnretainedValue().cancelled() ? 1 : 0
+            }, Unmanaged.passUnretained(progress).toOpaque())
+            defer { sqlite3_progress_handler(handle, 0, nil, nil) }
+            return sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK
+        }
+        if created, !cancelled() {
+            // 即使此时没有待提取的正文，也尝试回收建索引时的 WAL。有活跃读者就留待常规回收。
+            sqlite3_busy_timeout(handle, 0)
+            defer { sqlite3_busy_timeout(handle, Self.busyTimeout) }
+            sqlite3_wal_checkpoint_v2(handle, "main", SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+        }
+        return created
     }
 
     /// 只在读取连接的串行队列上安装，调用方在移除回调前持有标记。

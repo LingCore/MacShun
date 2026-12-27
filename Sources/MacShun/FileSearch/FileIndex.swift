@@ -1814,7 +1814,7 @@ final class FileIndex: ObservableObject {
             }
         }
         if changed { publishCount() }
-        if !accepted.isEmpty { contentIndex?.sync(folders: accepted) }
+        if !accepted.isEmpty { contentIndex?.sync(folders: accepted, driveScan: true) }
     }
 
     private func finishDriveScan(_ roots: [String], remaining: Set<String>, pruneContentRoots: [String]? = nil) {
