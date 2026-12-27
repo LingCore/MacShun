@@ -28,6 +28,60 @@ struct SearchScaleTests {
         }
     }
 
+    @Test func finishedPrefixesKeepSmallPagesWithoutTruncatingLaterRequests() throws {
+        let files = (0..<150).map { FileEntry(name: "report-\($0).txt", isDirectory: false, isPackage: false) }
+        var index = IndexedFolders(["/one": FolderEntries(files)])
+        let cache = FileNameCache()
+        func request(_ text: String, _ limit: Int) -> FileNameSearch {
+            FileNameSearch(query: .init(text), limit: limit, boosts: [:], preferredFolder: nil)
+        }
+        func cached(_ text: String, _ limit: Int) throws -> [FileSearchResult] {
+            try #require(request(text, limit).run(in: index, cache: cache, isCancelled: { false })).results
+        }
+        let first = try cached("report", 121)
+        let key = try #require(FileNameCache.Key(request("report", 61)))
+        for word in ["image", "project", "archive", "年度 计划书"] {
+            for n in 1...word.count { _ = try cached(String(word.prefix(n)), 61) }
+        }
+        // 长页已降为首屏，扩展到第二页时必须重新收集，不能复用丢失了目录集合的截断页。
+        #expect(cache.lookup(key, limit: 121, in: index).rows == nil)
+        #expect(cache.lookup(key, limit: 61, in: index).rows == Array(first.prefix(61)))
+        let more = try cached("report", 150)
+        #expect(more.count == 150)
+        #expect(Array(more.prefix(121)) == first)
+        // 每个键都不是下一项的前缀，准确地填满 16 个位置。
+        for i in 0..<15 { _ = try cached("other-\(i)", 61) }
+        let nextOldest = try #require(FileNameCache.Key(request("other-0", 61)))
+        #expect(cache.lookup(key, limit: 61, in: index).rows?.count == 61)
+        _ = try cached("other-15", 61)
+        #expect(cache.lookup(nextOldest, limit: 61, in: index).rows == nil)
+        #expect(cache.lookup(key, limit: 61, in: index).rows?.count == 61)
+        for i in 16..<32 { _ = try cached("other-\(i)", 61) }
+        #expect(cache.lookup(key, limit: 61, in: index).rows == nil)
+        _ = try cached("report", 61)
+        index["/one"] = nil
+        #expect(try cached("report", 61).isEmpty)
+    }
+
+    @Test func recentSearchesRespectTheOriginalTotalRowBudget() throws {
+        let index = IndexedFolders()
+        let cache = FileNameCache()
+        func key(_ i: Int) throws -> FileNameCache.Key {
+            try #require(FileNameCache.Key(.init(query: .init("number-\(i)"), limit: 2048, boosts: [:], preferredFolder: nil)))
+        }
+        let old = try key(0)
+        _ = cache.lookup(old, limit: 1, in: index)
+        let rows = Array(repeating: FileSearchResult(path: "/a", name: "a", isDirectory: false, score: 1), count: 2048)
+        for i in 0...4 { cache.save(.init(key: try key(i), limit: 2048, rows: rows, directories: ["/"])) }
+        #expect(cache.lookup(old, limit: 1, in: index).rows == nil)
+        for i in 1...4 {
+            let active = try key(i)
+            #expect(cache.lookup(active, limit: 2048, in: index).rows?.count == 2048)
+        }
+        cache.reset()
+        #expect(cache.lookup(try key(4), limit: 1, in: index).rows == nil)
+    }
+
     @Test func boundDirectoryFactsFollowReusedEntriesAndRespectAliasBoundaries() throws {
         let listing = FolderEntries([FileEntry(name: "Quote-001.pdf", isDirectory: false, isPackage: false)])
         var index = IndexedFolders(["/Home/DeskTop": listing, "/Home/DesktopOld": listing, "/A/Cafe\u{301}": listing])

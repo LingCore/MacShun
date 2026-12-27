@@ -2,7 +2,7 @@
 
 import Foundation
 
-/// 仅在 FileIndex.searchQueue 上访问。保留最近四次全局查询和完整的命中目录集合。
+/// 仅在 FileIndex.searchQueue 上访问。最近四次完整查询之外，只记少量首屏。
 /// 目录集合在排名截断之前采集，不能用前一页的路径代替，否则继续输入会漏掉靠后的文件。
 final class FileNameCache {
     struct Key: Equatable {
@@ -37,6 +37,14 @@ final class FileNameCache {
             excluded = search.excludedFolders
         }
 
+        /// 仅影响淘汰顺序，不作为候选目录的依据。中文与多个普通词也能合并输入过程。
+        func isTypingPrefix(of next: Key) -> Bool {
+            guard branches.count == 1, next.branches.count == 1,
+                  branches[0].filters.isEmpty, next.branches[0].filters.isEmpty, options == next.options else { return false }
+            let earlier = branches[0].fullName.utf8, later = next.branches[0].fullName.utf8
+            return !earlier.isEmpty && earlier.count < later.count && later.starts(with: earlier)
+        }
+
         var prefix: String? {
             guard branches.count == 1, let branch = branches.first, branch.filters.isEmpty else { return nil }
             let terms = branch.terms
@@ -53,6 +61,11 @@ final class FileNameCache {
         let directories: Set<String>?
     }
 
+    private static let fullEntries = 4
+    private static let firstPage = 61   // 展开的 60 行与判断是否有下一页的额外一行
+    private static let keyLimit = 16
+    private static let rowBudget = fullEntries * 2048
+
     let attributes = FileAttributeCache()
     private var version: IndexedFolders.Version?
     private var entries: [Entry] = []
@@ -64,11 +77,13 @@ final class FileNameCache {
             entries.removeAll()
             version = folders.version
         }
-        if let hit = entries.first(where: { $0.key == key && ($0.limit >= limit || $0.rows.count < $0.limit) }) {
-            return (Array(hit.rows.prefix(limit)), nil)
+        if let i = entries.lastIndex(where: { $0.key == key && ($0.limit >= limit || $0.rows.count < $0.limit) }) {
+            let rows = Array(entries[i].rows.prefix(limit))
+            if i != entries.count - 1 { remember(entries.remove(at: i)) }
+            return (rows, nil)
         }
         guard let prefix = key.prefix else { return (nil, nil) }
-        let dirs = entries.compactMap { entry -> Set<String>? in
+        let dirs = entries.suffix(Self.fullEntries).compactMap { entry -> Set<String>? in
             guard entry.key.excluded == key.excluded, let parent = entry.key.prefix, prefix.hasPrefix(parent) else { return nil }
             return entry.directories
         }.min { $0.count < $1.count }
@@ -77,8 +92,28 @@ final class FileNameCache {
 
     func save(_ entry: Entry) {
         entries.removeAll { $0.key == entry.key }
-        if entries.count >= 4 { entries.removeFirst() }
+        remember(entry)
+    }
+
+    /// 连续打字时，短前缀也可能在下一键到来前完成。不能让它们立即挤掉常用的完整词。
+    /// 旧页放弃目录集合并同步缩小 limit，避免把截断的首屏误当作完整结果。
+    private func remember(_ entry: Entry) {
+        if entries.count >= Self.fullEntries {
+            let i = entries.count - Self.fullEntries
+            let older = entries[i]
+            if older.key.isTypingPrefix(of: entries[i + 1].key) {
+                // 最近四次仍可完整回退。再往前只保留连续输入中的最后一个词。
+                entries.remove(at: i)
+            } else if older.directories != nil || older.limit > Self.firstPage {
+                let limit = min(older.limit, Self.firstPage)
+                entries[i] = Entry(key: older.key, limit: limit, rows: Array(older.rows.prefix(limit)), directories: nil)
+            }
+        }
         entries.append(entry)
+        var total = entries.reduce(0) { $0 + $1.rows.count }
+        while entries.count > Self.keyLimit || total > Self.rowBudget {
+            total -= entries.removeFirst().rows.count
+        }
     }
 }
 
