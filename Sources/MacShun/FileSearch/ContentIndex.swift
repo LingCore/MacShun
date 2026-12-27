@@ -357,9 +357,18 @@ final class ContentIndex: ObservableObject {
         try? FileManager.default.removeItem(at: readingMarker)
     }
 
+    /// 有正文的文档与 contentless FTS5 记录一一对应，写入、删除和回滚共享一个事务。
+    /// 直接数可检索的行，避免启动时为了一个计数读取整张含压缩正文的 docs 表。
+    private static func searchableDocumentCount(_ db: SQLiteDatabase) -> Int? {
+        for sql in ["SELECT count(*) FROM docs_fts", "SELECT count(*) FROM docs WHERE text IS NOT NULL"] {
+            if let count = db.prepare(sql), count.step() { return Int(count.int(0)) }
+        }
+        return nil
+    }
+
     private func openAndPrepare() -> Bool {
         guard openDatabase(), let db = database, preparePathLookup(db),
-              let count = db.prepare("SELECT count(*) FROM docs WHERE text IS NOT NULL"), count.step(),
+              let count = Self.searchableDocumentCount(db),
               let query = db.prepare("""
                   SELECT id, mtime, size, text IS NOT NULL FROM docs
                   WHERE id = (SELECT id FROM doc_keys WHERE key = ? LIMIT 1)
@@ -374,7 +383,7 @@ final class ContentIndex: ObservableObject {
             closeWriter()
             return false
         }
-        textCount = Int(count.int(0))
+        textCount = count
         documentQuery = query
         updateDocStmt = updateDoc
         insertDocStmt = insertDoc
@@ -440,12 +449,13 @@ final class ContentIndex: ObservableObject {
             CREATE TEMP TRIGGER discard_alias AFTER DELETE ON main.docs
             BEGIN DELETE FROM path_aliases WHERE id = OLD.id; END;
             """),
-            // UTF-8 字节数等于字符数的路径是纯 ASCII，无需检查 NFC。
-            let paths = db.prepare("SELECT id, path FROM docs WHERE length(CAST(path AS BLOB)) != length(path) ORDER BY path"),
+            // 按路径唯一索引顺序读取。大多数行只检查 SQLite 现有的字节，不构造 Swift 字符串。
+            let paths = db.prepare("SELECT id, path FROM docs ORDER BY path"),
             let insert = db.prepare("INSERT INTO path_aliases (id, key) VALUES (?, ?)")
         else { return false }
         do {
             while try paths.next() {
+                if paths.isKnownNFC(1) { continue }
                 try autoreleasepool {
                     let path = paths.string(1)
                     let key = path.precomposedStringWithCanonicalMapping
@@ -464,7 +474,7 @@ final class ContentIndex: ObservableObject {
     /// 重用写队列上的语句；reset 及时结束读事务，WAL 可以正常做 checkpoint。
     private func document(at path: String) throws -> Document? {
         guard let query = documentQuery else { throw SQLiteFailure() }
-        query.bind(1, path.precomposedStringWithCanonicalMapping)
+        query.bind(1, SearchPathNormalization.key(path))
         defer { query.reset() }
         guard try query.next() else { return nil }
         return Document(query)
@@ -482,7 +492,7 @@ final class ContentIndex: ObservableObject {
             SELECT docs.id, mtime, size, text IS NOT NULL, key FROM doc_keys JOIN docs ON docs.id = doc_keys.id
             WHERE key IN (\(parameters))
             """) else { throw SQLiteFailure() }
-        for (i, path) in paths.enumerated() { rows.bind(Int32(i + 1), path.precomposedStringWithCanonicalMapping) }
+        for (i, path) in paths.enumerated() { rows.bind(Int32(i + 1), SearchPathNormalization.key(path)) }
         var matches: [String: Document] = [:]
         while try rows.next() { matches[rows.string(4)] = Document(rows) }
         return matches
@@ -651,7 +661,7 @@ final class ContentIndex: ObservableObject {
         var gone = Set<Int64>()
         do {
             for scope in scopes {
-                var lower = scope.prefix.precomposedStringWithCanonicalMapping
+                var lower = SearchPathNormalization.key(scope.prefix)
                 let prefixLength = lower.utf8.count
                 let upper = String(lower.dropLast()) + "0"  // BINARY 排序中 "/" 的下一个字节
                 while true {
@@ -981,7 +991,7 @@ final class ContentIndex: ObservableObject {
                 guard insertDocStmt.run() else { throw SQLiteFailure() }
             }
             id = database.lastInsertID
-            let key = path.precomposedStringWithCanonicalMapping
+            let key = SearchPathNormalization.key(path)
             if !key.utf8.elementsEqual(path.utf8) {
                 defer { insertAliasStmt.reset() }
                 insertAliasStmt.bind(1, id)
@@ -1653,6 +1663,12 @@ final class SQLiteStatement {
     func int(_ column: Int32) -> Int64 { sqlite3_column_int64(handle, column) }
     func double(_ column: Int32) -> Double { sqlite3_column_double(handle, column) }
     func string(_ column: Int32) -> String { sqlite3_column_text(handle, column).map { String(cString: $0) } ?? "" }
+    func isKnownNFC(_ column: Int32) -> Bool {
+        guard let start = sqlite3_column_text(handle, column) else { return false }
+        let bytes = UnsafeBufferPointer(start: start, count: Int(sqlite3_column_bytes(handle, column)))
+        return SearchPathNormalization.knownNFC(bytes)
+    }
+
     func data(_ column: Int32) -> Data? {
         guard let bytes = sqlite3_column_blob(handle, column) else { return nil }
         return Data(bytes: bytes, count: Int(sqlite3_column_bytes(handle, column)))

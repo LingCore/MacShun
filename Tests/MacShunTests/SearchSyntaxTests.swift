@@ -251,4 +251,19 @@ struct SearchSyntaxTests {
         #expect(matches.occurrences.map(\.lineNumber) == [129])
         #expect(ContentIndex.findAcrossWhitespace("annual report", in: "annualreport") == nil)
     }
+
+    @Test func closingAPastedPathNeverStartsOrContinuesTheGlobalFallback() throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let query = FileMatcher.Query(missing.path + "/readme")
+        let closed = FileNameRequest(direct: true)
+        let search = FileNameSearch(query: query, limit: 5, boosts: [:], preferredFolder: nil, beginFallback: closed.beginFallback)
+        closed.closePanel()
+        let page = try #require(search.run(in: index, isCancelled: closed.isCancelled))
+        #expect(page.results.isEmpty)
+        let open = FileNameRequest(direct: true)
+        let normal = FileNameSearch(query: query, limit: 5, boosts: [:], preferredFolder: nil, beginFallback: open.beginFallback)
+        #expect(normal.run(in: index, isCancelled: open.isCancelled)?.results.isEmpty == false)
+        open.closePanel()
+        #expect(open.isCancelled())
+    }
 }

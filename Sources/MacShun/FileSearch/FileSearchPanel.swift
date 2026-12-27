@@ -1325,8 +1325,8 @@ final class FileSearchModel: ObservableObject {
                 pendingIndexRefresh = nil
                 // 关闭后停止全局属性读取和临时目录枚举。切词时暂留的上一批结果不能带到下次打开。
                 let showingStaleRows = waitingForNames || (searchingContent && contentResultsQuery != query)
-                activeNameSearch?.set(true)
-                activeNameSearch = nil
+                activeNameSearch?.closePanel()
+                if activeNameSearch?.isCancelled() == true { activeNameSearch = nil }
                 namesNeedRefresh = false
                 invalidateContentSearch()
                 searchingContent = false
@@ -1392,7 +1392,7 @@ final class FileSearchModel: ObservableObject {
         merge(resetSelection: false)
         return true
     }
-    @Published private var activeNameSearch: Locked<Bool>?
+    @Published private var activeNameSearch: FileNameRequest?
     private var namesNeedRefresh = false
     private var deferredNameRefresh = false
     private var deferredContentRefresh = false
@@ -1604,7 +1604,7 @@ final class FileSearchModel: ObservableObject {
         scope = defaultScope
         query = ""
         changingFolder = false
-        activeNameSearch?.set(true)
+        activeNameSearch?.cancel()
         activeNameSearch = nil
         nameResults = []
         nameResultsQuery = nil
@@ -1986,7 +1986,7 @@ final class FileSearchModel: ObservableObject {
 
     private func refreshContentInspectorForSelection(immediate: Bool = false) {
         cancelContentInspectorLoad()
-        guard isExpanded, !isPreviewing, effectiveScope != .system, let result = selectedResult else {
+        guard isShown, isExpanded, !isPreviewing, effectiveScope != .system, let result = selectedResult else {
             if contentMatches != nil { contentMatches = nil }
             return
         }
@@ -2113,7 +2113,7 @@ final class FileSearchModel: ObservableObject {
         closeQuickLook(refocus: false)
         cancelDelete()
         pendingSelectionAction = nil
-        activeNameSearch?.set(true)
+        activeNameSearch?.cancel()
         invalidateContentSearch()
         nameResultsQuery = nil
         contentResultsQuery = nil
@@ -2333,20 +2333,22 @@ final class FileSearchModel: ObservableObject {
 
     /// 打了字时从第一条选起；文件有变化重新搜时，选中的那条不动
     private func searchNames(resetSelection: Bool) {
-        activeNameSearch?.set(true)
+        activeNameSearch?.cancel()
         guard searchesNames, !(inFileDialog && showsHomeFolders) else { activeNameSearch = nil; return }
         guard !hasConflictingFolders else {
             activeNameSearch = nil
             directoryStatus = .outsideFolder
             return
         }
-        let cancelled = Locked(false)
-        activeNameSearch = cancelled
+        let direct = parsedQuery.directoryInput != nil && searchFolder == nil && parsedQuery.pendingScopedPath == nil
+            && !parsedQuery.needsMetadata && !searchOptions.needsMetadata && !searchOptions.showsMetadata
+        let request = FileNameRequest(direct: direct)
+        activeNameSearch = request
         namesNeedRefresh = false
         index.searchPage(parsedQuery, limit: usesPanelResults ? pageLimit + 1 : 60, boosts: history?.boosts() ?? [:],
                          preferredFolder: finderFolder?.path, finderTitle: finderFolder?.title, within: searchFolder, options: searchOptions,
-                         isCancelled: cancelled.get) { [weak self] page in
-            guard let self, self.activeNameSearch === cancelled else { return }
+                         isCancelled: request.isCancelled, beginFallback: request.beginFallback) { [weak self] page in
+            guard let self, self.activeNameSearch === request else { return }
             self.activeNameSearch = nil
             self.pendingStaleClear?.cancel()
             self.pendingStaleClear = nil
@@ -2540,7 +2542,7 @@ final class FileSearchModel: ObservableObject {
     /// 截图用：直接显示给定的结果。假文件不存在，系统只给空白图标，可以按路径给图标。
     func showPreview(query: String, results: [FileSearchResult], icons: [String: NSImage] = [:]) {
         self.query = query
-        activeNameSearch?.set(true)
+        activeNameSearch?.cancel()
         activeNameSearch = nil
         pendingContentSearch?.cancel()
         for (path, image) in icons {

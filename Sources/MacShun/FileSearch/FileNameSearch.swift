@@ -2,6 +2,32 @@
 
 import Foundation
 
+/// 单层路径直达可在面板关闭后留下本层结果。上级目录失效时，退回全局搜索和关闭
+/// 面板必须在同一把锁上决定先后，确保两种时序都能停止全索引遍历。
+final class FileNameRequest {
+    private enum State { case direct, finishingDirect, searching, cancelled }
+    private let state: Locked<State>
+
+    init(direct: Bool) { state = Locked(direct ? .direct : .searching) }
+
+    func cancel() { state.set(.cancelled) }
+    func isCancelled() -> Bool { state.get() == .cancelled }
+
+    func closePanel() {
+        state.update { current in
+            current = current == .direct || current == .finishingDirect ? .finishingDirect : .cancelled
+        }
+    }
+
+    func beginFallback() -> Bool {
+        state.update { current in
+            guard current == .direct || current == .searching else { return false }
+            current = .searching
+            return true
+        }
+    }
+}
+
 /// 在文件名快照上执行查询；显式选择的文件夹也可临时读取未收录的目录项。
 struct FileNameSearch {
     enum DirectoryStatus { case listing, unavailable, partial, outsideFolder, offline, indexing }
@@ -22,6 +48,7 @@ struct FileNameSearch {
     var excludedFolders: [String] = []
     /// 多取一页时，缓存已有足够显示的行就不重新排名。
     var visibleLimit: Int? = nil
+    var beginFallback: (() -> Bool)? = nil
 
     func run(in folders: IndexedFolders, cache: FileNameCache? = nil, isCancelled: () -> Bool) -> Page? {
         let resolvedQuery = query.resolvingScopedDirectory(in: folders)
@@ -138,6 +165,7 @@ struct FileNameSearch {
                 return Page(results: [], directory: .unavailable)
             }
             // 复制的路径若包含已改名的上级，继续按原来的方式找同名文件。
+            if beginFallback?() == false { return Page(results: []) }
         }
         var best = BestFileResults(limit: limit, byName: query.matchesByName, order: options.order)
         if let within = effectiveWithin {

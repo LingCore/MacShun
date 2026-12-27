@@ -323,7 +323,7 @@ struct FolderEntries: Equatable {
 
     /// 比较用的形式：小写，非 ASCII 的再转成合成形式（NFC）
     static func matchForm(_ text: String, isASCII: Bool) -> String {
-        isASCII ? text.lowercased() : text.precomposedStringWithCanonicalMapping.lowercased()
+        isASCII ? text.lowercased() : SearchPathNormalization.key(text).lowercased()
     }
 
     /// 逐字的拼音，字之间用 0 隔开：汉字是拼音，ASCII 字符是它自己（小写），其他字符记成 0xFF（对不上任何 ASCII 查询）。
@@ -2180,7 +2180,7 @@ final class FileIndex: ObservableObject {
 
     func searchPage(_ query: FileMatcher.Query, limit: Int = 60, boosts: [String: Double] = [:],
                     preferredFolder: String? = nil, finderTitle: String? = nil, within: FileSearchFolder? = nil, options: FileSearchOptions = .init(),
-                    isCancelled: @escaping () -> Bool = { false },
+                    isCancelled: @escaping () -> Bool = { false }, beginFallback: (() -> Bool)? = nil,
                     completion: @escaping (FileNameSearch.Page) -> Void) {
         guard limit > 0, !query.terms.isEmpty || !query.filters.isEmpty || query.directoryInput != nil || within != nil || options.hasFilters else {
             completion(.init(results: []))
@@ -2229,7 +2229,7 @@ final class FileIndex: ObservableObject {
                 && !options.needsMetadata && !query.needsMetadata
             let search = FileNameSearch(query: query, limit: lookAhead ? limit + 60 : limit, boosts: boosts, preferredFolder: preferred,
                                         within: folder, options: options, network: Array(snapshot.network.values),
-                                        excludedFolders: excluded, visibleLimit: lookAhead ? limit : nil)
+                                        excludedFolders: excluded, visibleLimit: lookAhead ? limit : nil, beginFallback: beginFallback)
             guard let page = search.run(in: folders, cache: isTemporaryNetworkSearch ? nil : self.nameCache, isCancelled: isCancelled) else { return }
             let visible = lookAhead ? FileNameSearch.Page(results: Array(page.results.prefix(limit)), directory: page.directory) : page
             DispatchQueue.main.async { if !isCancelled() { completion(visible) } }
