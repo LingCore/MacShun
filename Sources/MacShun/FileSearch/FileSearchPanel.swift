@@ -2,6 +2,7 @@
 
 import AppKit
 import Combine
+import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -447,7 +448,8 @@ final class FileSearchController {
         model.onChooseFolder = { [weak self] in self?.chooseFolder() }
         model.onAddLocation = { [weak self] path in
             guard let self else { return }
-            guard let location = self.index.makeLocation(for: path) else {
+            guard !path.hasPrefix("/Volumes/") || self.index.isMountedLocation(path),
+                  let location = self.index.makeLocation(for: path) else {
                 self.showSearchAlert(L("请选择本机文件夹或已挂载的 SMB 共享"))
                 return
             }
@@ -562,7 +564,7 @@ final class FileSearchController {
         let response = picker.runModal()
         showingModal = false
         guard panel.isVisible else { return }
-        if response == .OK, let url = picker.url { model.setFilterFolder(url.standardizedFileURL.path) }
+        if response == .OK, let url = picker.url { model.searchOnce(in: url.standardizedFileURL.path) }
         panel.makeKeyAndOrderFront(nil)
         model.focusSearch()
     }
@@ -1006,16 +1008,30 @@ final class FileSearchModel: ObservableObject {
     }
     /// 明确匹配的系统功能、文件名、文件正文，各自保留类型与操作。
     @Published private(set) var rows: [LauncherRow] = [] {
-        didSet { duplicateFolderLabels = Self.folderLabels(for: rows) }
+        didSet { updateFolderLabels(previous: oldValue) }
     }
     private(set) var duplicateFolderLabels: [String: String] = [:]
 
-    /// 从父目录名开始，只有重名的路径才多显示一级。根目录与另一条路径的同名后缀也能区分。
-    private static func folderLabels(for rows: [LauncherRow]) -> [String: String] {
-        var labels: [String: String] = [:]
-        let groups = Dictionary(grouping: rows.compactMap(\.file), by: \.name)
-        for matches in groups.values where matches.count > 1 {
-            let byParent = Dictionary(grouping: matches) { ($0.path as NSString).deletingLastPathComponent }
+    private var pathsByName: [String: [String]] = [:]
+
+    /// 翻页只重算新出现的同名组。换词、重排、删除或显示名变化时从头建立。
+    private func updateFolderLabels(previous: [LauncherRow]) {
+        let appending = rows.count >= previous.count && zip(previous, rows).allSatisfy {
+            $0.id == $1.id && $0.file?.name == $1.file?.name
+        }
+        if !appending {
+            pathsByName.removeAll()
+            duplicateFolderLabels.removeAll()
+        }
+        var changed = Set<String>()
+        for row in rows.dropFirst(appending ? previous.count : 0) {
+            guard let file = row.file else { continue }
+            pathsByName[file.name, default: []].append(file.path)
+            if (pathsByName[file.name]?.count ?? 0) > 1 { changed.insert(file.name) }
+        }
+        // 从父目录名开始，只有重名的路径才多显示一级。
+        for name in changed {
+            let byParent = Dictionary(grouping: pathsByName[name] ?? []) { ($0 as NSString).deletingLastPathComponent }
             guard byParent.count > 1 else { continue }
             var remaining = byParent.keys.map { (path: $0, parts: $0.split(separator: "/")) }
             var depth = 1
@@ -1026,7 +1042,7 @@ final class FileSearchModel: ObservableObject {
                 remaining.removeAll(keepingCapacity: true)
                 for (suffix, parents) in bySuffix {
                     if parents.count == 1, let parent = parents.first {
-                        for file in byParent[parent.path] ?? [] { labels[file.path] = suffix }
+                        for path in byParent[parent.path] ?? [] { duplicateFolderLabels[path] = suffix }
                     } else {
                         remaining.append(contentsOf: parents)
                     }
@@ -1034,7 +1050,6 @@ final class FileSearchModel: ObservableObject {
                 depth += 1
             }
         }
-        return labels
     }
     /// File-only view used by file search diagnostics.
     var results: [FileSearchResult] { rows.compactMap(\.file) }
@@ -1306,6 +1321,12 @@ final class FileSearchModel: ObservableObject {
                 pendingStaleClear = nil
                 pendingIndexRefresh?.cancel()
                 pendingIndexRefresh = nil
+                // 临时文件夹（包括整块外接盘）可能仍在递归枚举，关闭后必须立即让出搜索队列。
+                if searchFolder != nil || parsedQuery.scopedDirectory != nil || parsedQuery.pendingScopedPath != nil {
+                    activeNameSearch?.set(true)
+                    activeNameSearch = nil
+                    namesNeedRefresh = false
+                }
                 invalidateContentSearch()
                 restoreFolderSelection = nil
                 iconCache.removeAllObjects()
@@ -1395,7 +1416,7 @@ final class FileSearchModel: ObservableObject {
         cache.countLimit = 256
         return cache
     }()
-    private static let iconQueue = DispatchQueue(label: "MacShun.FileSearch.icons", qos: .utility)
+    private var keepCompactNames = false
     private var subscriptions: Set<AnyCancellable> = []
 
     /// 有内容结果时，文件名结果最多显示几条，免得内容结果被挤到很下面
@@ -2009,6 +2030,17 @@ final class FileSearchModel: ObservableObject {
         else if changedScope { refreshPanelFilters() }
     }
 
+    func searchOnce(in path: String) {
+        setFilterFolder(path)
+        if !isExpanded { toggleExpanded() }
+        focusSearch()
+    }
+
+    var canChooseSearchFolder: Bool {
+        searchesNames && !inFileDialog && searchFolder == nil && !hasPanelFilters && directoryStatus == nil
+            && parsedQuery.isPlainName && parsedQuery.scopedDirectory == nil && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func setFilterFolder(_ path: String?) {
         guard path != filterFolder?.path else { return }
         selectedFolderIsIndexed = nil
@@ -2084,8 +2116,12 @@ final class FileSearchModel: ObservableObject {
     func loadMoreResults(refocus: Bool = true) {
         guard hasMoreResults, !isLoadingResults else { return }
         let needsNames = searchesNames && (nameResultsQuery != query || nameResults.count > pageLimit)
-        let needsContents = searchesTextForQuery && (contentResultsQuery != query || contentResults.count > pageLimit)
-        pageLimit += Self.pageSize
+        let needsContents = canSearchCurrentContent && (contentResultsQuery != query || contentResults.count > pageLimit)
+        // 自动滚动时逐步增大批次，减少长列表重排。手动、正文和临时目录仍只取一页。
+        let continuous = !refocus && needsNames && !needsContents && searchFolder == nil
+            && parsedQuery.isPlainName && parsedQuery.scopedDirectory == nil && !searchOptions.needsMetadata
+            && !parsedQuery.filters.needsMetadata
+        pageLimit += continuous ? min(pageLimit, Self.pageSize * 4) : Self.pageSize
         if needsNames { searchNames(resetSelection: false) }
         if needsContents { scheduleContentSearch() }
         if !isLoadingResults { merge(resetSelection: false) }
@@ -2324,14 +2360,18 @@ final class FileSearchModel: ObservableObject {
         contentCancelled = Locked(false)
     }
 
+    var canSearchCurrentContent: Bool {
+        searchesTextForQuery && !hasConflictingFolders && !appliedPanelOptions.foldersOnly
+            && ContentIndex.qualifies(parsedQuery.contentText)
+    }
+
     /// 内容搜索稍等一下再发（打字很快时只搜最后一次），旧的结果先留着，新的来了再换，免得列表一闪一闪。
     private func scheduleContentSearch() {
         invalidateContentSearch()
         let q = query
         let words = searchText
         let folderPath = searchFolder?.path
-        guard searchesTextForQuery, !hasConflictingFolders, !appliedPanelOptions.foldersOnly,
-              ContentIndex.qualifies(parsedQuery.contentText) else {
+        guard canSearchCurrentContent else {
             searchingContent = false
             if !contentResults.isEmpty {
                 contentResults = []
@@ -2373,6 +2413,7 @@ final class FileSearchModel: ObservableObject {
 
     /// 合并两路结果。同一个文件名字和内容都匹配时只列在文件名里。选中的那条尽量不动。
     private func merge(resetSelection: Bool) {
+        if resetSelection { keepCompactNames = false }
         let selectedID = resetSelection ? nil : selectedRow?.id
         defer {
             let kept = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
@@ -2427,7 +2468,7 @@ final class FileSearchModel: ObservableObject {
         }
         let contentsFound = searchesTextForQuery && contentResultsQuery == query ? contentResults : []
         if usesPanelResults {
-            mergePanelResults(names: searchesNames ? namesFound : [], contents: contentsFound)
+            mergePanelResults(names: searchesNames ? namesFound : [], contents: contentsFound, keeping: selectedID)
             return
         }
         hasMoreResults = false
@@ -2447,12 +2488,18 @@ final class FileSearchModel: ObservableObject {
         // 内容结果都是名字也匹配的文件时，不用为它们腾地方
         let allNamePaths = Set(namesFound.map(\.path))
         let hasContentOnly = contentsFound.contains { !allNamePaths.contains($0.path) }
-        let names = hasContentOnly ? Array(namesFound.prefix(Self.maxNameResultsWithContent)) : namesFound
+        // 正文晚到时，方向键、预览或悬停已经定位的文件不能被截断并换成另一条。
+        if !resetSelection, !keepCompactNames, hasContentOnly,
+           selection > 0 || hoveredPath != nil || isPreviewing || isRenaming,
+           rows.count > Self.maxNameResultsWithContent, contentStart == nil {
+            keepCompactNames = true
+        }
+        let names = hasContentOnly && !keepCompactNames ? Array(namesFound.prefix(Self.maxNameResultsWithContent)) : namesFound
         let shown = Set(names.map(\.path))
         rows = featureResults.map(LauncherRow.feature) + (names + contentsFound.filter { !shown.contains($0.path) }).map(LauncherRow.file)
     }
 
-    private func mergePanelResults(names: [FileSearchResult], contents: [FileSearchResult]) {
+    private func mergePanelResults(names: [FileSearchResult], contents: [FileSearchResult], keeping selectedID: LauncherRow.ID?) {
         let files: [FileSearchResult]
         if panelOptions.order == .relevance {
             hasMoreResults = names.count > pageLimit || contents.count > pageLimit
@@ -2463,7 +2510,12 @@ final class FileSearchModel: ObservableObject {
             let paths = Set(names.map(\.path))
             let ordered = (names + contents.filter { !paths.contains($0.path) }).sorted(by: panelOptions.order.precedes)
             hasMoreResults = ordered.count > pageLimit
-            files = Array(ordered.prefix(pageLimit))
+            // 晚到的另一组命中可能把当前行挤出这一页。保留到该行，后续翻页再补全排序。
+            var end = pageLimit
+            if case .file(let path) = selectedID, let position = ordered.firstIndex(where: { $0.path == path }) {
+                end = max(end, position + 1)
+            }
+            files = Array(ordered.prefix(end))
         }
         let leadingFeatures = isGalleryViewActive ? [] : featureResults.map(LauncherRow.feature)
         rows = leadingFeatures + files.map(LauncherRow.file)
@@ -2682,6 +2734,7 @@ final class FileSearchModel: ObservableObject {
         let flags = NSApp.currentEvent?.modifierFlags ?? []
         let reveal = flags.contains(.control) || flags.contains(.command)
         if let clicked {
+            guard !waitingForNames || (clicked.snippet != nil && contentResultsQuery == query) else { return }
             pendingSelectionAction = nil
             onAction(clicked, reveal ? .reveal : primaryAction)
         } else {
@@ -2939,20 +2992,25 @@ final class FileSearchModel: ObservableObject {
         cachedIcon(for: result) ?? placeholderIcon(for: result)
     }
 
-    func loadIcon(for result: FileSearchResult, completion: @escaping (NSImage) -> Void) {
-        let path = result.path
-        if let cached = iconCache.object(forKey: path as NSString) {
-            completion(cached)
-            return
-        }
-        Self.iconQueue.async { [weak self] in
-            let image = NSWorkspace.shared.icon(forFile: path)
-            let cost = max(32_768, Int(image.size.width * image.size.height * 16))
-            DispatchQueue.main.async {
-                self?.iconCache.setObject(image, forKey: path as NSString, cost: cost)
-                completion(image)
+    /// 行离开视口时 SwiftUI 会取消任务。快速滚过时只用类型图标，停留后再请求文件图标。
+    func loadIcon(for result: FileSearchResult) async -> NSImage? {
+        if let image = cachedIcon(for: result) { return image }
+        do {
+            try await Task.sleep(for: .milliseconds(65))
+            let request = QLThumbnailGenerator.Request(fileAt: result.fileURL, size: CGSize(width: 48, height: 48),
+                                                       scale: 2, representationTypes: .icon)
+            let generator = QLThumbnailGenerator.shared
+            let representation = try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await generator.generateBestRepresentation(for: request)
+            } onCancel: {
+                generator.cancel(request)
             }
-        }
+            guard !Task.isCancelled, isShown else { return nil }
+            let image = representation.nsImage
+            iconCache.setObject(image, forKey: result.path as NSString, cost: 48 * 48 * 16)
+            return image
+        } catch { return nil }
     }
 }
 
@@ -3468,38 +3526,36 @@ struct FileSearchView: View {
                         if model.showsHomophoneBanner { homophoneBanner }
                         if model.showsPinnedFolders { sectionHeader(L("常用项目夹")) }
                         ForEach(Array(model.rows.enumerated()), id: \.element.id) { position, row in
-                            if position == contentStart { sectionHeader(L("文件内容")) }
-                            switch row {
-                            case .feature(let feature):
-                                SystemFeatureRow(feature: feature, selected: position == model.selection, expanded: expanded) {
-                                    model.selection = position
-                                    model.openSelected(reveal: false)
+                            VStack(spacing: 0) {
+                                if position == contentStart { sectionHeader(L("文件内容")) }
+                                switch row {
+                                case .feature(let feature):
+                                    SystemFeatureRow(feature: feature, selected: position == model.selection, expanded: expanded) {
+                                        model.selection = position
+                                        model.openSelected(reveal: false)
+                                    }
+                                case .project(let project):
+                                    PinnedFolderRow(name: project.name, path: project.path, keyword: project.keyword, selected: position == model.selection, expanded: expanded) {
+                                        model.openProject(project)
+                                    }
+                                    .overlay(ContextMenuArea { model.contextMenu(for: project) })
+                                case .dialogFolder(let folder, let source):
+                                    PinnedFolderRow(name: folder.name, path: folder.path, source: source, selected: position == model.selection, expanded: expanded) {
+                                        model.selection = position
+                                        model.openSelected(reveal: false)
+                                    }
+                                case .finderWindow(_, let title):
+                                    PinnedFolderRow(name: title, path: nil, source: .finder, finderAccessDenied: model.finderAccessDenied,
+                                                    selected: position == model.selection, expanded: expanded) {
+                                        model.selection = position
+                                        model.openSelected(reveal: false)
+                                    }
+                                case .file(let result):
+                                    fileRow(result, position: position, compact: compact, columns: fileColumns)
+                                        .onAppear { if expanded { model.approachPageEnd(position, id: row.id) } }
                                 }
-                                .id(row.id)
-                            case .project(let project):
-                                PinnedFolderRow(name: project.name, path: project.path, keyword: project.keyword, selected: position == model.selection, expanded: expanded) {
-                                    model.openProject(project)
-                                }
-                                .id(row.id)
-                                .overlay(ContextMenuArea { model.contextMenu(for: project) })
-                            case .dialogFolder(let folder, let source):
-                                PinnedFolderRow(name: folder.name, path: folder.path, source: source, selected: position == model.selection, expanded: expanded) {
-                                    model.selection = position
-                                    model.openSelected(reveal: false)
-                                }
-                                .id(row.id)
-                            case .finderWindow(_, let title):
-                                PinnedFolderRow(name: title, path: nil, source: .finder, finderAccessDenied: model.finderAccessDenied,
-                                                selected: position == model.selection, expanded: expanded) {
-                                    model.selection = position
-                                    model.openSelected(reveal: false)
-                                }
-                                .id(row.id)
-                            case .file(let result):
-                                fileRow(result, position: position, compact: compact, columns: fileColumns)
-                                    .id(row.id)
-                                    .onAppear { if expanded { model.approachPageEnd(position, id: row.id) } }
                             }
+                            .id(row.id)
                         }
                         if expanded && model.hasMoreResults {
                             FileSearchLoadMoreSentinel(model: model)
@@ -3841,7 +3897,14 @@ private struct FileSearchFooterContentStatus: View {
 }
 
 /// 空结果状态栏：仅在无结果时挂载，局部订阅 FileIndex / ContentIndex。
+@MainActor
+private final class EmptySearchDrives: ObservableObject {
+    @Published var paths: [String] = []
+    @Published var revision = 0
+}
+
 private struct FileSearchEmptyStatus: View {
+    @StateObject private var drives = EmptySearchDrives()
     @ObservedObject var model: FileSearchModel
     @ObservedObject var index: FileIndex
     @ObservedObject var contentIndex: ContentIndex
@@ -3861,6 +3924,46 @@ private struct FileSearchEmptyStatus: View {
             && !model.recentQueries.isEmpty
     }
 
+    private struct DriveRequest: Equatable {
+        let locations: [FileSearchLocation]
+        let revision: Int
+    }
+
+    private func useDrive(_ path: String, permanently: Bool) {
+        guard index.isAvailableDrive(path) else {
+            drives.paths.removeAll { $0 == path }
+            return
+        }
+        if permanently { model.onAddLocation(path) }
+        else { model.searchOnce(in: path) }
+    }
+
+    private var canOfferActions: Bool {
+        !model.isLoadingResults && !model.needsLongerQuery && model.effectiveScope != .system
+            && !index.isIndexing && !index.isScanningDrives
+    }
+
+    @ViewBuilder private var recoveryActions: some View {
+        if model.hasPanelFilters {
+            action(L("清除筛选"), perform: model.clearPanelFilters)
+        } else if model.canChooseSearchFolder {
+            action(L("只搜这一次…"), perform: model.onChooseFolder)
+        }
+        if model.isExpanded, let path = (model.filterFolder ?? model.folder)?.path,
+           model.selectedFolderIsIndexed == false, model.directoryStatus == nil,
+           !model.indexedLocations.contains(where: { $0.path == path }) {
+            action(L("加入搜索范围")) { model.onAddLocation(path) }
+        }
+    }
+
+    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Text(title).font(.callout).padding(.horizontal, 10).frame(minHeight: 26)
+        }
+        .buttonStyle(.chip())
+        .fixedSize()
+    }
+
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 10) {
@@ -3871,7 +3974,7 @@ private struct FileSearchEmptyStatus: View {
                     Image(systemName: "text.magnifyingglass").foregroundStyle(.tertiary)
                     Text(model.hasOnlyFileFilters || model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                          ? L("输入要在文件内容里查找的关键词") : L("至少输入两个汉字或三个字母才搜内容"))
-                } else if model.effectiveScope == .contents && contentIndex.pendingCount > 0 {
+                } else if model.canSearchCurrentContent && contentIndex.pendingCount > 0 && model.directoryStatus == nil {
                     ProgressView().controlSize(.small)
                     Text(L("正在读取文件内容，结果可能还不全…"))
                 } else if model.searchesNames, let directory = model.directoryStatus {
@@ -3905,6 +4008,38 @@ private struct FileSearchEmptyStatus: View {
                 } else {
                     Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
                     Text(L("没有找到，换个关键词或试试拼音首字母"))
+                }
+                if !model.isExpanded && canOfferActions { recoveryActions }
+            }
+            if model.isExpanded && canOfferActions {
+                HStack(spacing: 10) { recoveryActions }
+                if model.canChooseSearchFolder {
+                    VStack(spacing: 0) {
+                        if !drives.paths.isEmpty {
+                            Menu {
+                                ForEach(drives.paths, id: \.self) { path in
+                                    Section((path as NSString).lastPathComponent) {
+                                        Button(L("只搜这一次")) { useDrive(path, permanently: false) }
+                                        Button(L("加入搜索范围")) { useDrive(path, permanently: true) }
+                                    }
+                                }
+                            } label: {
+                                Label(L("未收录的外接硬盘"), systemImage: "externaldrive")
+                            }
+                            .fixedSize()
+                        }
+                    }
+                    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)
+                        .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification))
+                        .receive(on: DispatchQueue.main)) { _ in drives.revision &+= 1 }
+                    .task(id: DriveRequest(locations: model.indexedLocations, revision: drives.revision)) {
+                        drives.paths = []
+                        guard !index.includeExternalDrives else { return }
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        let paths = await index.unindexedDrives()
+                        if !Task.isCancelled { drives.paths = paths }
+                    }
                 }
             }
             if showsRecentChips {
@@ -3996,21 +4131,10 @@ struct FileSearchLoadMoreSentinel: View {
 @MainActor
 private final class FileIconLoader: ObservableObject {
     @Published var image: NSImage?
-    private var loadedPath: String?
-
-    func ensureLoaded(model: FileSearchModel, result: FileSearchResult) {
-        guard loadedPath != result.path else { return }
-        loadedPath = result.path
-        if let cached = model.cachedIcon(for: result) {
-            image = cached
-            return
-        }
-        image = nil
-        let targetPath = result.path
-        model.loadIcon(for: result) { [weak self] resolved in
-            guard let self, self.loadedPath == targetPath else { return }
-            self.image = resolved
-        }
+    func load(model: FileSearchModel, result: FileSearchResult) async {
+        let resolved = await model.loadIcon(for: result)
+        guard !Task.isCancelled else { return }
+        image = resolved
     }
 }
 
@@ -4024,8 +4148,7 @@ struct FileResultIcon: View {
         Image(nsImage: loader.image ?? model.cachedIcon(for: result) ?? model.placeholderIcon(for: result))
             .resizable()
             .frame(width: size, height: size)
-            .onAppear { loader.ensureLoaded(model: model, result: result) }
-            .onChange(of: result.path) { _, _ in loader.ensureLoaded(model: model, result: result) }
+            .task(id: result.path) { await loader.load(model: model, result: result) }
     }
 }
 

@@ -43,10 +43,11 @@ final class FileNameCache {
         let directories: Set<String>?
     }
 
+    let attributes = FileAttributeCache()
     private var version: IndexedFolders.Version?
     private var entries: [Entry] = []
 
-    func reset() { version = nil; entries.removeAll() }
+    func reset() { attributes.invalidate(); version = nil; entries.removeAll() }
 
     func lookup(_ key: Key, limit: Int, in folders: IndexedFolders) -> (rows: [FileSearchResult]?, directories: Set<String>?) {
         if version !== folders.version {
@@ -68,5 +69,42 @@ final class FileNameCache {
         entries.removeAll { $0.key == entry.key }
         if entries.count >= 4 { entries.removeFirst() }
         entries.append(entry)
+    }
+}
+
+/// 仅在全局本地属性排序与筛选时按需填充。快照内的项下标稳定，不重复存储完整路径。
+/// 文件原地改写不一定改变名称快照，因此另由事件撤销，且从首次读取起最多复用两秒。
+final class FileAttributeCache {
+    static let capacity = 65_536
+    private struct State {
+        let version: IndexedFolders.Version
+        let expires: ContinuousClock.Instant
+        var count = 0
+        var folders: [String: [Int: FileSearchMetadata]] = [:]
+    }
+
+    private let state = Locked<State?>(nil)
+
+    func invalidate() { state.set(nil) }
+
+    func prepare(for version: IndexedFolders.Version) {
+        state.update { current in
+            if let current, current.version === version, current.expires > .now { return }
+            current = State(version: version, expires: .now + .seconds(2))
+        }
+    }
+
+    func attributes(in folder: String) -> [Int: FileSearchMetadata] {
+        state.withLock { $0?.folders[folder] ?? [:] }
+    }
+
+    func store(_ values: [Int: FileSearchMetadata], in folder: String) {
+        state.update { current in
+            guard let count = current?.count else { return }
+            let next = count + values.count - (current?.folders[folder]?.count ?? 0)
+            guard next <= Self.capacity else { return }
+            current?.folders[folder] = values
+            current?.count = next
+        }
     }
 }

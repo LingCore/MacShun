@@ -1437,3 +1437,5 @@
 "识别表格…" = "Recognize tables…";
 "正在分析表格结构…" = "Analyzing table structure…";
 "正在批量遮挡，请完成后检查选区" = "Covering matches. Check the selection when finished.";
+"未收录的外接硬盘" = "Unindexed External Drives";
+"只搜这一次" = "Search Once";

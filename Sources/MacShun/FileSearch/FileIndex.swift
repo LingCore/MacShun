@@ -231,15 +231,17 @@ struct FolderEntries: Equatable {
 
     /// 和查询匹配的文件，回调位置和得分。
     func forEachMatch(_ terms: [FileMatcher.Term], depth: Int, folderTerms: [Bool] = [], filters: FileSearchFilters = .init(), allowEmpty: Bool = false,
-                      cancelCheckInterval: Int = 512, isCancelled: () -> Bool = { false }, _ body: (Int, Double) -> Void) {
+                      itemRange: Range<Int>? = nil, cancelCheckInterval: Int = 512, isCancelled: () -> Bool = { false }, _ body: (Int, Double) -> Void) {
         // 单独输入点号时只列点号开头的名字，避免把所有带扩展名的文件都列出来。
         let dotNamesOnly = terms.count == 1 && terms[0].bytes == [0x2E]
         let step = max(1, cancelCheckInterval)
         bytes.withUnsafeBufferPointer { buffer in
-            var i = 0
-            // 调用方在目录之间检查取消；大目录或带元数据筛选时按更小步长检查。
-            var nextCheck = step
-            while i < items.count {
+            let end = itemRange?.upperBound ?? items.count
+            var i = itemRange?.lowerBound ?? 0
+            // 显示名跟随前一个分片里的原名，不能单独作为候选。
+            if i < end && items[i].flags & Self.displayNameFlag != 0 { i += 1 }
+            var nextCheck = i + step
+            while i < end {
                 if i >= nextCheck {
                     if isCancelled() { return }
                     nextCheck = i + step
@@ -332,6 +334,8 @@ struct FileSearchResult: Identifiable, Equatable {
     var canSearchInside = false
     var metadata: FileSearchMetadata? = nil
     var isHomophone = false
+    /// 仅在工作线程按所在目录排名期间使用，交付结果前清空。
+    var sortFolder: String? = nil
 
     var id: String { path }
     var fileURL: URL { URL(fileURLWithPath: path, isDirectory: isDirectory) }
@@ -1115,6 +1119,7 @@ final class FileIndex: ObservableObject {
         let gen = generation
         searchable.set(SearchSnapshot(generation: gen))
         searchQueue.async {
+            self.nameCache.reset()
             self.recentListings.removeAll()
             self.finderTitleMatches = nil
             self.pendingRecentFolders.set([])
@@ -1486,6 +1491,29 @@ final class FileIndex: ObservableObject {
                 }
                 self.queue.async { self.publishCount() }
             }
+        }
+    }
+
+    func isMountedLocation(_ path: String) -> Bool {
+        mountedVolumes().contains { $0.path.hasPrefix("/Volumes/") && $0.contains(path) }
+    }
+
+    @MainActor func isAvailableDrive(_ path: String) -> Bool {
+        !includeExternalDrives && mountedVolumes().contains { $0.isLocal && $0.path == path }
+            && !indexedLocations.contains { $0.path == path }
+            && !excludedFolders.contains { SearchVolume.contains(path, under: $0) }
+    }
+
+    /// 空结果页才查询可选的本地外接盘。只读取挂载信息，不枚举盘内文件。
+    @MainActor func unindexedDrives() async -> [String] {
+        guard !includeExternalDrives else { return [] }
+        let roots = externalRoots
+        let drives = await Task.detached(priority: .utility) { roots() }.value
+        guard !Task.isCancelled, !includeExternalDrives else { return [] }
+        let snapshot = searchable.get()
+        let omitted = excludedFoldersLock.get() + indexedLocations.map(\.path)
+        return drives.filter { drive in
+            snapshot.folders[drive] == nil && !omitted.contains { SearchVolume.contains(drive, under: $0) }
         }
     }
 
@@ -2281,6 +2309,7 @@ final class FileIndex: ObservableObject {
 
     private func enqueueLocalChanges(_ directories: [String: Bool]) {
         guard !directories.isEmpty else { return }
+        nameCache.attributes.invalidate()
         var recursiveCount = 0
         for (folder, recursive) in directories {
             if recursive { recursiveCount += 1 }
@@ -2343,12 +2372,14 @@ final class FileIndex: ObservableObject {
 
     /// 本程序自己动了这个文件夹里的文件（右键“移到废纸篓”）：马上重新列出来，不等 FSEvents。
     func refresh(folder: String) {
+        nameCache.attributes.invalidate()
         queue.async { self.apply([folder: false]) }
     }
 
     /// 使用从第一条通知算起的固定窗口；连续写入也不会一直推迟搜索结果更新。
     /// 休眠/息屏/锁屏时暂存，唤醒后统一合并。
     private func enqueueDriveChanges(_ batch: FileIndexChanges) {
+        nameCache.attributes.invalidate()
         let schedule = pendingDriveChanges.isEmpty
         pendingDriveChanges.merge(batch)
         if isBackgroundPaused.get() { return }

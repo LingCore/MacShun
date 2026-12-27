@@ -16,6 +16,129 @@ struct FileNameSearchTests {
             .run(in: IndexedFolders(folders), isCancelled: { false }))
     }
 
+    @Test func directoryAndNameRankingMatchFullSortAcrossPages() throws {
+        var folders = IndexedFolders()
+        for i in 0..<96 {
+            folders["/资料/项目\(i)"] = entries((0..<180).map { "item-\(($0 * 37 + i) % 181).pdf" })
+        }
+        let all = try #require(FileNameSearch(query: .init("item"), limit: folders.fileCount, boosts: [:], preferredFolder: nil)
+            .run(in: folders, isCancelled: { false })).results
+        let cache = FileNameCache()
+        for order: FileSearchOrder in [.folder, .folderDescending, .nameAscending, .nameDescending] {
+            let expected = all.sorted(by: order.precedes)
+            for count in [61, 301, 421, 661] {
+                let request = FileNameSearch(query: .init("item"), limit: count, boosts: [:], preferredFolder: nil,
+                                             options: .init(order: order), visibleLimit: count)
+                let page = try #require(request.run(in: folders, cache: cache, isCancelled: { false }))
+                #expect(page.results == Array(expected.prefix(count)))
+            }
+        }
+    }
+
+    @Test func largeDirectorySlicesNeverTreatDisplayNamesAsFiles() throws {
+        var listing = FolderEntries()
+        for i in 0..<IndexedFolders.sliceThreshold {
+            listing.append(FileEntry(name: "file-\(i)", isDirectory: false, isPackage: false,
+                                     displayName: i == 16_383 ? "special-display" : nil))
+        }
+        var index = IndexedFolders(["/group": listing])
+        let search = FileNameSearch(query: .init("special"), limit: 10, boosts: [:], preferredFolder: nil)
+        let hits = try #require(search.run(in: index, isCancelled: { false }))
+        #expect(hits.results.map(\.path) == ["/group/file-16383"])
+        index["/group"] = entries(["special-new"])
+        #expect(index.largeFolders.isEmpty)
+        #expect(search.run(in: index, isCancelled: { false })?.results.map(\.name) == ["special-new"])
+    }
+
+    @Test func attributeCacheDropsInPlaceChangesAndOldSnapshotOffsets() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("a.txt")
+        try Data([1]).write(to: file)
+        try Data([1, 2]).write(to: root.appendingPathComponent("b.txt"))
+        var folders = IndexedFolders([root.path: entries(["a.txt", "b.txt"])])
+        let cache = FileNameCache()
+        let request = FileNameSearch(query: .init("txt"), limit: 1, boosts: [:], preferredFolder: nil, options: .init(order: .largest))
+        func first() throws -> String {
+            try #require(request.run(in: folders, cache: cache, isCancelled: { false })?.results.first?.name)
+        }
+        #expect(try first() == "b.txt")
+        #expect(cache.attributes.attributes(in: root.path).count == 2)
+        try Data([1, 2, 3]).write(to: file)
+        cache.attributes.invalidate()
+        #expect(try first() == "a.txt")
+        folders[root.path] = entries(["b.txt", "a.txt"])
+        #expect(try first() == "a.txt")
+        cache.reset()
+        #expect(cache.attributes.attributes(in: root.path).isEmpty)
+    }
+
+    @Test(arguments: [false, true]) @MainActor func lateContentKeepsTheNavigatedFileAndReturnTarget(expanded: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<60 { try Data().write(to: root.appendingPathComponent("marker-\(i).txt")) }
+        let body = root.appendingPathComponent("body.txt")
+        try Data("marker in body".utf8).write(to: body)
+        let content = ContentIndex(directory: root.appendingPathComponent("db"))
+        content.start()
+        content.sync(files: [body.path], scopes: [.init(folder: root.path, recursive: true)])
+        await content.waitUntilIdleOffMain()
+        let model = FileSearchModel(index: FileIndex(mainRoots: []), contentIndex: content)
+        defer { model.isShown = false; content.stop(deleteData: false) }
+        // 通过正文范围变化控制返回时机，避免依赖机器能在防抖期间跑完文件名查询。
+        content.setSearchRoots([root.appendingPathComponent("other").path])
+        model.isShown = true
+        model.searchesContent = true
+        model.scope = .all
+        if expanded {
+            model.toggleExpanded()
+            model.panelOptions = FileSearchOptions(order: .nameAscending)
+        }
+        model.query = root.path + "/ marker"
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.isLoadingResults && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(model.results.count == 60)
+        model.move(-1)
+        let selected = try #require(model.selectedResult?.path)
+        content.setSearchRoots([root.path])
+        while !model.results.contains(where: { $0.path == body.path }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.results.count == 61)
+        #expect((expanded ? model.results.first : model.results.last)?.path == body.path)
+        #expect(model.selectedResult?.path == selected)
+        var opened: String?
+        model.onAction = { result, _ in opened = result.path }
+        model.openSelected(reveal: false)
+        #expect(opened == selected)
+    }
+
+    @Test @MainActor func emptySearchActionsRetainWordsAndRespectDriveScope() async throws {
+        let mounts = Locked([SearchVolume(path: "/Volumes/A", isLocal: true)])
+        let index = FileIndex(mainRoots: [], mountedVolumes: mounts.get,
+                              externalRoots: { ["/Volumes/A", "/Volumes/B", "/Volumes/C"] }, driveCache: nil)
+        index.includeExternalDrives = false
+        index.setExcludedFolders(["/Volumes/B"])
+        index.setIndexedLocations([.init(id: UUID(), path: "/Volumes/C", share: nil)])
+        #expect(await index.unindexedDrives() == ["/Volumes/A"])
+        #expect(index.isAvailableDrive("/Volumes/A"))
+        mounts.set([])
+        #expect(!index.isAvailableDrive("/Volumes/A"))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = FileSearchModel(index: index, contentIndex: ContentIndex(directory: root))
+        model.isShown = true
+        model.query = "sample"
+        #expect(model.canChooseSearchFolder)
+        model.searchOnce(in: root.path)
+        #expect(model.isExpanded && model.filterFolder?.path == root.path)
+        model.isShown = false
+        #expect(!model.isLoadingResults)
+        model.clearPanelFilters()
+        #expect(!model.hasPanelFilters && model.query == "sample")
+    }
+
     @Test func mixesWordsFromTheNameAndItsAncestorsInEitherOrder() throws {
         let folders = ["/Documents/春季项目/客户": entries(["报价单.xlsx", "说明.txt"]),
                        "/Documents/秋季项目": entries(["报价单.xlsx"]),

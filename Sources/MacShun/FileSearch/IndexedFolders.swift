@@ -14,6 +14,8 @@ struct IndexedFolders: Sequence {
     let directorySetID = UUID()
     private(set) var pathRevisions = Array(repeating: UInt64(0), count: partitionCount)
     private(set) var fileCount = 0
+    static let sliceThreshold = 32_768
+    private(set) var largeFolders = Set<String>()
 
     init(_ folders: Partition = [:]) { merge(folders) }
 
@@ -26,6 +28,8 @@ struct IndexedFolders: Sequence {
             if let newValue { old = partitions[part].updateValue(newValue, forKey: path) }
             else { old = partitions[part].removeValue(forKey: path) }
             if (old == nil) != (newValue == nil) { pathRevisions[part] &+= 1 }
+            if (newValue?.count ?? 0) >= Self.sliceThreshold { largeFolders.insert(path) }
+            else if (old?.count ?? 0) >= Self.sliceThreshold { largeFolders.remove(path) }
             fileCount += (newValue?.count ?? 0) - (old?.count ?? 0)
         }
     }

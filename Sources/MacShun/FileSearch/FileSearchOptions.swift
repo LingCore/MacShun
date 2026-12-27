@@ -38,18 +38,23 @@ enum FileSearchOrder: String, CaseIterable, Codable {
         }
     }
 
+    var ordersByFolder: Bool { self == .folder || self == .folderDescending }
+
     func precedes(_ lhs: FileSearchResult, _ rhs: FileSearchResult) -> Bool {
         let order: ComparisonResult
         switch self {
         case .relevance:
             return BestFileResults.byRelevance(lhs, rhs)
         case .nameAscending:
+            if lhs.name == rhs.name { return lhs.path < rhs.path }
             order = lhs.name.localizedStandardCompare(rhs.name)
         case .nameDescending:
+            if lhs.name == rhs.name { return lhs.path < rhs.path }
             order = rhs.name.localizedStandardCompare(lhs.name)
         case .folder, .folderDescending:
-            let a = (lhs.path as NSString).deletingLastPathComponent
-            let b = (rhs.path as NSString).deletingLastPathComponent
+            let a = lhs.sortFolder ?? (lhs.path as NSString).deletingLastPathComponent
+            let b = rhs.sortFolder ?? (rhs.path as NSString).deletingLastPathComponent
+            if a == b { return lhs.path < rhs.path }
             order = self == .folder ? a.localizedStandardCompare(b) : b.localizedStandardCompare(a)
         case .newest, .oldest:
             order = Self.compare(lhs.metadata?.modified, rhs.metadata?.modified, descending: self == .newest)
