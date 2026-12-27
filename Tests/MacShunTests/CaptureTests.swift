@@ -166,7 +166,7 @@ struct CaptureTests {
             #expect(buttons.contains { $0.accessibilityLabel() == CaptureMark.Kind.ellipse.title })
             for button in buttons { #expect(button.frame.width >= 26 && button.accessibilityLabel() != nil) }
             let redact = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.cover.title })
-            redact.performClick(nil)
+            try redact.sendTestClick()
             try drag(middle, CGPoint(x: middle.x + 30, y: middle.y + 20))
             #expect(canvas.marks.count == 1)
             try key(KeyCode.z, .command)
@@ -341,7 +341,7 @@ struct CaptureTests {
         let checkmark = try #require(toolbar.subviews.compactMap { $0 as? NSButton }.first {
             $0.toolTip == L("复制图片（Enter）")
         })
-        checkmark.performClick(nil)
+        try checkmark.sendTestClick()
         let data = try #require(pb.data(forType: .png))
         let rep = try #require(NSBitmapImageRep(data: data))
         #expect(!panel.isVisible && rep.pixelsWide == 490 && rep.pixelsHigh == 90)
@@ -407,7 +407,7 @@ struct CaptureTests {
         let anchors = try #require(polygonCanvas.toolbar.subviews.compactMap { $0 as? NSButton }.first {
             $0.accessibilityLabel() == L("锚点选区")
         })
-        anchors.performClick(nil)
+        try anchors.sendTestClick()
         try clickWindow(panel, at: vertices[0])
         try press(KeyCode.escape, "\u{1b}", in: panel)
         #expect(panel.isVisible && polygonCanvas.selection == target && polygonCanvas.polygon == nil)
@@ -486,9 +486,9 @@ struct CaptureTests {
         #expect(polygonCanvas.polygon == adjusted)
         try undoEdit()
         expectShape(added)
-        undo.performClick(nil)
+        try undo.sendTestClick()
         expectShape(adjusted)
-        redo.performClick(nil)
+        try redo.sendTestClick()
         expectShape(added)
         try redoEdit()
         expectShape(adjusted)

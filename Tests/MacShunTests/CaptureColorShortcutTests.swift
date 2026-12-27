@@ -175,13 +175,13 @@ struct CaptureColorShortcutTests {
         try press(KeyCode.upArrow, in: window, flags: .shift)
         #expect(canvas.selection == CGRect(x: 37, y: 58, width: 500, height: 301))
         let cover = try #require(canvas.toolbar.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == CaptureMark.Kind.cover.title })
-        cover.performClick(nil)
+        try cover.sendTestClick()
         let a = CGPoint(x: 270, y: 165), b = CGPoint(x: 370, y: 200)
         for (type, point) in [(NSEvent.EventType.leftMouseDown, a), (.leftMouseDragged, b), (.leftMouseUp, b)] {
             try sendMouse(type, at: point, in: window)
         }
         let select = try #require(canvas.toolbar.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("选择标注或调整选区") })
-        select.performClick(nil)
+        try select.sendTestClick()
         #expect(canvas.marks.count == 1)
         mouse = CGPoint(x: retina.midX, y: retina.maxY)
         let previousCount = pb.changeCount

@@ -277,7 +277,7 @@ struct ClipboardImageTests {
         #expect(!close.isHidden && !badge.isHidden && !close.frame.intersects(badge.frame))
         #expect(surface.bounds.contains(close.frame) && surface.bounds.contains(badge.frame))
         let number = first.windowNumber
-        close.performClick(nil)
+        try close.sendTestClick()
         #expect(manager.windows.count == 1 && manager.windows.first === second && ScreenPins.frames.get()[number] == nil)
         manager.closeAll()
         #expect(manager.windows.isEmpty)

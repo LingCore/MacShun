@@ -241,13 +241,13 @@ struct CaptureAnnotationTests {
         let assist = try #require(canvas.toolbar.subviews.compactMap { $0 as? NSButton }
             .first { $0.accessibilityLabel() == L("辅助打码") })
         let status = try #require(canvas.toolbar.subviews.compactMap { $0 as? NSTextField }.first)
-        assist.performClick(nil)
+        try assist.sendTestClick()
         #expect(status.stringValue == L("正在查找需要遮挡的文字…"))
         // 重选之后，后台回来的旧结果不能覆盖新选区的状态。
         canvas.restoreRegion(selection.offsetBy(dx: 0, dy: -10))
         #expect(status.isHidden)
         canvas.restoreRegion(selection)
-        assist.performClick(nil)
+        try assist.sendTestClick()
         try await wait { status.stringValue != L("正在查找需要遮挡的文字…") }
         #expect(status.stringValue == L("点橙框遮挡 · %ld 处待确认", 2))
         #expect(canvas.marks.isEmpty)
@@ -271,7 +271,7 @@ struct CaptureAnnotationTests {
         #expect(canvas.marks.count == 2 && status.stringValue == L("已处理所有提示"))
         let covered = try #require(photo.render(selection, marks: canvas.marks))
         #expect(ContentExtractor.recognizeText(in: covered).isEmpty)
-        assist.performClick(nil)
+        try assist.sendTestClick()
         #expect(status.isHidden && canvas.marks.count == 2)
     }
 
@@ -339,7 +339,7 @@ struct CaptureAnnotationTests {
             for (p, q) in zip(actual, expected) { #expect(hypot(p.x - q.x, p.y - q.y) < 0.001) }
         }
 
-        button.performClick(nil)
+        try button.sendTestClick()
         #expect(canvas.isPlacingPolygonMark)
         #expect(!toolbar.isHidden && !styleButton.isHidden)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -353,7 +353,7 @@ struct CaptureAnnotationTests {
         try key(KeyCode.escape)
         #expect(canvas.marks.isEmpty && canvas.selection == selection && !canvas.isPlacingPolygonMark)
 
-        button.performClick(nil)
+        try button.sendTestClick()
         for p in vertices { try gesture(canvas, from: p) }
         try chooseStyle(AnnotationColor.blue.title, in: toolbar)
         try chooseStyle(AnnotationStroke.Width.heavy.title, in: toolbar)
@@ -548,7 +548,7 @@ struct CaptureAnnotationTests {
         #expect(style.isHidden)
         func activate(_ kind: CaptureMark.Kind) throws {
             let button = try #require(buttons.first { $0.accessibilityLabel() == kind.title })
-            button.performClick(nil)
+            try button.sendTestClick()
             window.contentView?.layoutSubtreeIfNeeded()
             #expect(!style.isHidden && toolbar.bounds.contains(style.frame))
             #expect(buttons.filter { !$0.isHidden && $0 !== style }.allSatisfy { !$0.frame.intersects(style.frame) })
@@ -616,7 +616,7 @@ struct CaptureAnnotationTests {
         let lineButton = try #require(toolbar.subviews.compactMap { $0 as? NSButton }.first {
             $0.accessibilityLabel() == CaptureMark.Kind.line.title
         })
-        lineButton.performClick(nil)
+        try lineButton.sendTestClick()
         #expect(toolbar.makeLineEndsMenu().items.first?.state == .on)
         func choose(_ title: String, from menu: NSMenu) throws {
             let item = try #require(menu.items.first { $0.title == title })
@@ -743,7 +743,7 @@ struct CaptureAnnotationTests {
             $0.accessibilityLabel() == CaptureMark.Kind.ellipse.title
         })
         #expect(ellipseButton.image != nil)
-        ellipseButton.performClick(nil)
+        try ellipseButton.sendTestClick()
         try chooseStyle(AnnotationColor.blue.title, in: canvas.toolbar)
         try chooseStyle(AnnotationStroke.Width.heavy.title, in: canvas.toolbar)
         try gesture(canvas, from: CGPoint(x: 290, y: 608), to: CGPoint(x: 70, y: 486))
@@ -1582,7 +1582,7 @@ struct CaptureAnnotationTests {
         let buttons = toolbar.subviews.compactMap { $0 as? NSButton }
         let cover = try #require(buttons.first { $0.accessibilityLabel() == CaptureMark.Kind.cover.title })
         let style = try #require(buttons.first { $0.accessibilityLabel() == L("标注样式") })
-        cover.performClick(nil)
+        try cover.sendTestClick()
         panel.contentView?.layoutSubtreeIfNeeded()
         #expect(!style.isHidden && toolbar.bounds.contains(style.frame))
         let choices = toolbar.makeStyleMenu().items.filter { $0.action != nil }
@@ -1884,7 +1884,7 @@ struct CaptureAnnotationTests {
         try await wait { button() != nil }
         let hint = try #require(button())
         #expect(board.string(forType: .string) == "previous")
-        hint.performClick(nil)
+        try hint.sendTestClick()
         #expect(board.string(forType: .string) == "sample QR")
         try press(KeyCode.five, on: canvas)
         #expect(button() == nil)
