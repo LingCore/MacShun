@@ -81,7 +81,7 @@ final class FileNameCache {
     }
 }
 
-/// 仅在全局本地属性排序与筛选时按需填充。快照内的项下标稳定，不重复存储完整路径。
+/// 全局本地属性排序和筛选按需填充。快照内的项下标稳定，不重复存储完整路径。
 /// 文件原地改写不一定改变名称快照，因此另由事件撤销，且从首次读取起最多复用两秒。
 final class FileAttributeCache {
     static let capacity = 65_536
@@ -90,6 +90,8 @@ final class FileAttributeCache {
         let expires: ContinuousClock.Instant
         var count = 0
         var folders: [String: [Int: FileSearchMetadata]] = [:]
+        // 列表续页只复用上次已经显示的那段，和查询缓存共享数组存储。
+        var displayed: ArraySlice<FileSearchResult> = []
     }
 
     private let state = Locked<State?>(nil)
@@ -101,6 +103,17 @@ final class FileAttributeCache {
             if let current, current.version === version, current.expires > .now { return }
             current = State(version: version, expires: .now + .seconds(2))
         }
+    }
+
+    func displayedPage() -> ArraySlice<FileSearchResult> {
+        state.withLock { current in
+            guard let current, current.expires > .now else { return [] }
+            return current.displayed
+        }
+    }
+
+    func rememberPage(_ rows: ArraySlice<FileSearchResult>) {
+        state.update { $0?.displayed = rows }
     }
 
     func attributes(in folder: String) -> [Int: FileSearchMetadata] {
