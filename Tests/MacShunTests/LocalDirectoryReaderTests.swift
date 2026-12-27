@@ -53,6 +53,46 @@ struct LocalDirectoryReaderTests {
         #expect(native.entries.index(ofName: "marked") == nil)
     }
 
+    @Test func folderHeavyListingsUseOneFoundationBatchWithoutPublishingAPartialPrefix() throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<145 {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("folder-\(i)"), withIntermediateDirectories: true)
+        }
+        var visits = 0
+        let fast = LocalDirectoryReader.read(root.path, isCancelled: { false }) { _ in visits += 1 }
+        #expect(!fast && visits == 0)
+        let all = try #require(FileSearchDirectory.read(root.path, recordStamp: true, isCancelled: { false }))
+        #expect(all.entries.count == 145)
+        #expect(Set(all.subfolders).count == 145)
+        #expect(all.entries.directoryFingerprint == DirectoryStamp(path: root.path)?.hashValue)
+        let small = root.appendingPathComponent("folder-0")
+        try FileManager.default.createDirectory(at: small.appendingPathComponent("nested"), withIntermediateDirectories: true)
+        let row = try #require(FileSearchDirectory.readLocal(small.path, stamp: nil, isCancelled: { false }))
+        #expect(row.subfolders == [small.appendingPathComponent("nested").path])
+    }
+
+    @Test func largeFolderOnlyDirectoriesStreamAndBufferedVisitsRemainCancellable() throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        func create(_ range: Range<Int>) throws {
+            for index in range {
+                try FileManager.default.createDirectory(at: root.appendingPathComponent("folder-\(index)"), withIntermediateDirectories: true)
+            }
+        }
+        try create(0..<2)
+        var visits = 0
+        let small = LocalDirectoryReader.read(root.path, isCancelled: { visits > 0 }) { _ in visits += 1 }
+        #expect(!small && visits > 0)
+        try create(2..<540)
+        visits = 0
+        let stopped = LocalDirectoryReader.read(root.path, isCancelled: { visits >= 64 }) { _ in visits += 1 }
+        #expect(!stopped && visits == 64)
+        visits = 0
+        let complete = LocalDirectoryReader.read(root.path, isCancelled: { false }) { _ in visits += 1 }
+        #expect(complete && visits == 540)
+    }
+
     @Test func multiBatchReadDiscardsPartialResultsAndReleasesTheDirectory() throws {
         let root = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

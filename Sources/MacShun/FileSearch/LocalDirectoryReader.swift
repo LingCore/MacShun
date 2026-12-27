@@ -27,16 +27,41 @@ enum LocalDirectoryReader {
     }
 
     static func read(_ folder: String, isCancelled: () -> Bool, visit: (Entry) -> Void) -> Bool {
-        enumerate(folder, common: listing, file: 0, fixedSize: flagsOffset + MemoryLayout<UInt32>.size,
-                  isCancelled: isCancelled) { record, bytes, mask in
+        // 连续都是目录、包和链接时，Foundation 一次预取整批属性更快。短暂保留开头
+        // 这一段，首个普通文件出现就转为流式处理，不为普通大目录再分配全量名称表。
+        var special: [Entry] = []
+        var streaming = false
+        func flushSpecial() -> Bool {
+            for (i, entry) in special.enumerated() {
+                if i.isMultiple(of: 64), isCancelled() { return false }
+                visit(entry)
+            }
+            special.removeAll()
+            return !isCancelled()
+        }
+        let complete = enumerate(folder, common: listing, file: 0, fixedSize: flagsOffset + MemoryLayout<UInt32>.size,
+                                 isCancelled: isCancelled) { record, bytes, mask in
             guard let name = String(bytes: bytes, encoding: .utf8) else { return false }
             let type = record.loadUnaligned(fromByteOffset: typeOffset, as: fsobj_type_t.self)
             let flags = record.loadUnaligned(fromByteOffset: flagsOffset, as: UInt32.self)
             let finderFlags = record.loadUnaligned(fromByteOffset: extraOffset + 8, as: UInt16.self)
             let plain = mask.commonattr & listing == listing && type == VREG.rawValue && flags & UInt32(UF_HIDDEN) == 0 && finderFlags == 0
-            visit(Entry(name: name, plainFile: plain))
+            let entry = Entry(name: name, plainFile: plain)
+            if !streaming {
+                if !plain, special.count < 512 {
+                    special.append(entry)
+                    return true
+                }
+                streaming = true
+                if !special.isEmpty, !flushSpecial() { return false }
+            }
+            visit(entry)
             return true
         }
+        // 仅在已经见到目录结尾、确定只有 24…512 个特殊项时交给 Foundation 预取。
+        // 更大的目录保持逐批读取和取消，不能根据一个前缀决定整个目录的开销。
+        guard complete, special.count < 24, !isCancelled() else { return false }
+        return special.isEmpty || flushSpecial()
     }
 
     /// 大量文件需要排序或筛选属性时批量读取。只把原始名字逐字节相同的普通文件写回
