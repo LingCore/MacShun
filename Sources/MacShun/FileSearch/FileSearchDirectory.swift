@@ -92,6 +92,30 @@ struct FileSearchDirectory {
     static func read(_ folder: String, recordStamp: Bool = false, isCancelled: () -> Bool) -> Self? {
         if folder.hasPrefix("/Volumes/") { return readDrive(folder, recordStamp: recordStamp, isCancelled: isCancelled) }
         let stamp = recordStamp ? DirectoryStamp(path: folder) : nil
+        if let listing = readLocal(folder, stamp: stamp, isCancelled: isCancelled) { return listing }
+        // O_NOFOLLOW 也会走到这里。回退时重新核对目录，不能从已替换的链接进入别处。
+        guard !isCancelled(), DirectoryStamp(path: folder) != nil else { return nil }
+        return readUsingFoundation(folder, stamp: stamp, isCancelled: isCancelled)
+    }
+
+    static func readLocal(_ folder: String, stamp: DirectoryStamp?, isCancelled: () -> Bool) -> Self? {
+        var listing = Self()
+        listing.entries.directoryFingerprint = stamp?.hashValue ?? 0
+        let success = LocalDirectoryReader.read(folder, isCancelled: isCancelled) { item in
+            guard !skipsName(item.name) else { return }
+            if item.plainFile {
+                listing.entries.append(FileEntry(name: item.name, isDirectory: false, isPackage: false))
+            } else {
+                let path = folder == "/" ? "/" + item.name : folder + "/" + item.name
+                listing.appendUsingFoundation(URL(fileURLWithPath: path, isDirectory: false), name: item.name, in: folder)
+            }
+        }
+        guard success else { return nil }
+        listing.entries.compact()
+        return listing
+    }
+
+    static func readUsingFoundation(_ folder: String, stamp: DirectoryStamp?, isCancelled: () -> Bool) -> Self? {
         let url = URL(fileURLWithPath: folder, isDirectory: true)
         guard let children = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))
         else { return nil }
@@ -102,21 +126,25 @@ struct FileSearchDirectory {
             if offset.isMultiple(of: 256), isCancelled() { return nil }
             let name = child.lastPathComponent
             guard !skipsName(name) else { continue }
-            let values = try? child.resourceValues(forKeys: keys)
-            // 点号名称可搜索；继续跳过 Finder 隐藏的系统替身（例如 /Applications/Safari.app）。
-            if values?.isHidden == true && !name.hasPrefix(".") { continue }
-            let isDirectory = values?.isDirectory == true
-            let isPackage = values?.isPackage == true
-            var displayName: String?
-            if !name.hasPrefix("."), (isPackage && child.pathExtension == "app") || (isDirectory && folder == FileIndex.home) {
-                let shown = FileManager.default.displayName(atPath: child.path)
-                if shown != name && shown != child.deletingPathExtension().lastPathComponent { displayName = shown }
-            }
-            listing.append(FileEntry(name: name, isDirectory: isDirectory, isPackage: isPackage, displayName: displayName),
-                           in: folder, isSymlink: values?.isSymbolicLink == true)
+            listing.appendUsingFoundation(child, name: name, in: folder)
         }
         listing.entries.compact()
         return listing
+    }
+
+    private mutating func appendUsingFoundation(_ child: URL, name: String, in folder: String) {
+        let values = try? child.resourceValues(forKeys: Self.keys)
+        // 点号名称可搜索；继续跳过 Finder 隐藏的系统替身（例如 /Applications/Safari.app）。
+        if values?.isHidden == true && !name.hasPrefix(".") { return }
+        let isDirectory = values?.isDirectory == true
+        let isPackage = values?.isPackage == true
+        var displayName: String?
+        if !name.hasPrefix("."), (isPackage && child.pathExtension == "app") || (isDirectory && folder == FileIndex.home) {
+            let shown = FileManager.default.displayName(atPath: child.path)
+            if shown != name && shown != child.deletingPathExtension().lastPathComponent { displayName = shown }
+        }
+        append(FileEntry(name: name, isDirectory: isDirectory, isPackage: isPackage, displayName: displayName),
+               in: folder, isSymlink: values?.isSymbolicLink == true)
     }
 
     private static let windowsSystemFolders: Set<String> = [
