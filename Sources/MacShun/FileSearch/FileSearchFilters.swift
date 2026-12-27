@@ -10,10 +10,13 @@ struct FileSearchFilters: Equatable {
     private var modified: [Range<Double>] = []
     private(set) var patterns: [FileNamePattern] = []
     private(set) var types = FileTypeKeywords()
+    private(set) var fuzzy: [FuzzyNamePattern] = []
+    private(set) var requiredFuzzyMask: UInt64 = 0
+    private(set) var fitsQueryCache = true
 
     var needsMetadata: Bool { !sizes.isEmpty || !modified.isEmpty }
-    var hasNameConstraint: Bool { !suffixes.isEmpty || patterns.contains { !$0.excluded } }
-    var filtersNames: Bool { !suffixes.isEmpty || !excluded.isEmpty || !patterns.isEmpty || !types.isEmpty }
+    var hasNameConstraint: Bool { !suffixes.isEmpty || patterns.contains { !$0.excluded } || fuzzy.contains { !$0.excluded } }
+    var filtersNames: Bool { !suffixes.isEmpty || !excluded.isEmpty || !patterns.isEmpty || !types.isEmpty || !fuzzy.isEmpty }
     var isEmpty: Bool { !filtersNames && !needsMetadata }
 
     struct Token: Equatable {
@@ -90,6 +93,7 @@ struct FileSearchFilters: Equatable {
             let words = rawTokens.contains(where: \.isQuoted) ? rawTokens.map(\.text).joined(separator: " ") : text
             return (words, rawTokens, filters)
         }
+        filters.fitsQueryCache = text.utf8.count <= 1024
         var kept: [Token] = []
         for token in rawTokens {
             if token.isQuoted {
@@ -97,8 +101,14 @@ struct FileSearchFilters: Equatable {
                 continue
             }
             let folded = token.text.precomposedStringWithCanonicalMapping.lowercased()
-            if folded.hasPrefix("!"), folded.count > 1 {
-                let value = String(folded.dropFirst())
+            let excluded = folded.hasPrefix("!") && folded.count > 1
+            let value = excluded ? String(folded.dropFirst()) : folded
+            if let pattern = FuzzyNamePattern(value, excluded: excluded) {
+                filters.fuzzy.append(pattern)
+                filters.requiredFuzzyMask |= pattern.requiredMask
+                continue
+            }
+            if excluded {
                 if let pattern = FileNamePattern(value, excluded: true) { filters.patterns.append(pattern) }
                 else { filters.excluded.append(Array(value.utf8)) }
                 continue
@@ -186,24 +196,50 @@ struct FileSearchFilters: Equatable {
         }
     }
 
-    func accepts(_ name: UnsafeBufferPointer<UInt8>, display: UnsafeBufferPointer<UInt8>? = nil, isDirectory: Bool) -> Bool {
+    func nameBonus(_ name: UnsafeBufferPointer<UInt8>, display: UnsafeBufferPointer<UInt8>? = nil, isDirectory: Bool) -> Double? {
         if !suffixes.isEmpty {
             guard !isDirectory, suffixes.contains(where: { name.count > $0.count && name.suffix($0.count).elementsEqual($0) })
-            else { return false }
+            else { return nil }
         }
-        if !types.isEmpty && !types.accepts(name, isDirectory: isDirectory) { return false }
+        if !types.isEmpty && !types.accepts(name, isDirectory: isDirectory) { return nil }
         for pattern in patterns {
             let matches = pattern.matches(name) || display.map(pattern.matches) == true
-            if matches == pattern.excluded { return false }
+            if matches == pattern.excluded { return nil }
         }
-        return !excluded.contains { word in
+        guard !excluded.contains(where: { word in
             FileMatcher.find(word, in: name) != nil || display.map { FileMatcher.find(word, in: $0) != nil } == true
+        }) else { return nil }
+        var bonus = 0.0
+        for pattern in fuzzy {
+            let score = max(pattern.score(name) ?? 0, display.flatMap(pattern.score) ?? 0)
+            if (score > 0) == pattern.excluded { return nil }
+            bonus += score
+        }
+        return bonus
+    }
+
+    /// 或查询的高亮只取当前行适用的名称、类型和属性条件，访达显示名也可命中。
+    func accepts(_ result: FileSearchResult) -> Bool {
+        guard result.metadata == nil || accepts(result.metadata) else { return false }
+        guard filtersNames else { return true }
+        let file = (result.path as NSString).lastPathComponent
+        let raw = SearchPathNormalization.key(file).lowercased()
+        let shown = SearchPathNormalization.key(result.name).lowercased()
+        return Array(raw.utf8).withUnsafeBufferPointer { name in
+            if shown != raw {
+                return Array(shown.utf8).withUnsafeBufferPointer {
+                    nameBonus(name, display: $0, isDirectory: result.isDirectory) != nil
+                }
+            }
+            let hasStem = result.isDirectory && !result.canSearchInside && raw.hasSuffix(".app") && name.count > 4
+            let label = hasStem ? UnsafeBufferPointer(rebasing: name.dropLast(4)) : nil
+            return nameBonus(name, display: label, isDirectory: result.isDirectory) != nil
         }
     }
 
     func accepts(fileAt path: String) -> Bool {
         guard filtersNames else { return true }
         let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
-        return Array(name.utf8).withUnsafeBufferPointer { accepts($0, isDirectory: false) }
+        return Array(name.utf8).withUnsafeBufferPointer { nameBonus($0, isDirectory: false) != nil }
     }
 }

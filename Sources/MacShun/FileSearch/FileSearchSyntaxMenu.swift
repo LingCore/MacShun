@@ -34,6 +34,7 @@ extension FileSearchModel {
         example("^IMG", L("名称开头"))
         example(".md$", L("名称结尾"))
         example("^README.md$", L("完整名称"))
+        example("fz:rpt", L("按顺序跳字，匹配 Report"))
         example(L("报告?.*"), L("问号匹配一个字，星号匹配任意长度"))
         section(L("按类型筛选"))
         example("ext:pdf,docx", L("指定扩展名"))

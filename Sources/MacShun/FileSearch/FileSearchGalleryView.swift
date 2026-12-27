@@ -196,11 +196,9 @@ struct FileSearchGalleryView: View {
                 } else {
                     Text(TextHighlight.attributed(
                         result.name,
-                        terms: model.nameHighlightTerms,
+                        spans: model.nameHighlightRanges(for: result),
                         fontSize: 12,
-                        highlightColor: TextHighlight.highlightColor(for: colorScheme, selected: selected),
-                        weight: .semibold,
-                        includePinyin: true
+                        highlightColor: TextHighlight.highlightColor(for: colorScheme, selected: selected)
                     ))
                     .font(.system(size: 12))
                     .lineLimit(1)

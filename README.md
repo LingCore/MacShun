@@ -97,6 +97,7 @@
 - **筛选文件**。输入 `报价 *.pdf !草稿` 搜 PDF，并排除文件名含“草稿”的结果。`ext:pdf,docx` 可同时选两种格式。切换到“内容”时，关键词搜正文，筛选条件仍作用于文件名。要搜索字面名称 `!重要`，输入 `"!重要"`。
 - **点选搜索语法**。按 **⌘/** 或点展开面板的问号，选例子添加到搜索框。用 `报告 | 总结 2026` 找含“报告”的项目，或同时含“总结”和“2026”的项目。竖线两边要留空格，每组可带自己的筛选条件，最多 32 组。放在开头的目录范围对各组都生效。
 - **按文件名和类型查找**。`^IMG` 限定开头，`.md$` 限定结尾，`^README.md$` 匹配整个名称。`报告?.*` 中的问号匹配一个字符，星号可匹配任意长度。加 `!` 可排除该模式。试试 `:folder`、`:apps`、`:文档`、`:图片,视频`。引号内的特殊字符按原文查找，正文里的带引号词组按短语匹配。
+- **记不全名字时按顺序跳字**。输入 `fz:rpt` 或 `fuzzy:rpt` 能找到 `Report.pdf`，`fz:rpt ext:pdf` 只找 PDF，`!fz:rpt` 排除按该顺序匹配的名字。按相关性排序时，其他条件相同的结果中连续命中优先。普通输入仍按原来的名字和拼音规则匹配。
 - **按修改时间和大小查找**。`dm:yesterday`、`dm:thisweek`、`dm:7d`、`dm:2026-01..2026-03` 分别表示昨天、本周、最近 7 天、一月至三月。`size:empty` 查找空文件，`size:>10mb` 和 `size:1mb..5mb` 可限定大小。范围包括两端。
 - 在文件列表中按住 **⌥ Option** 显示编号，按 **⌥1–9** 打开对应文件。滚动后从第一条完整可见的文件结果重新编号。Enter 打开，Ctrl+Enter 在访达中显示。按 **⌘Y** 或点“快速查看”预览选中项，按 ↑↓ 依次查看，Esc 返回原来的搜索结果。
 - 按 **Ctrl+O / ⌘O** 或点「更多操作」，打开选中结果的操作菜单。用方向键选择操作，按 **Enter** 执行，按 **Esc** 回到搜索框。
@@ -340,6 +341,7 @@ When you open Settings, Software Update, or File Search, the window opens on the
 - **Filter files** with `quote *.pdf !draft` to find PDFs and exclude names containing “draft”. Use `ext:pdf,docx` for either type. In Contents, words match document text while filters apply to the file name. Quote the whole query to search for a literal name such as `"!important"`.
 - **Try search examples** with **⌘/** or the question mark in the expanded panel. Choose an example to append it to your query. `report | summary 2026` finds items matching “report” or both “summary” and “2026”. Leave spaces around the vertical bar. Each of up to 32 alternatives can have its own filters. A leading folder scope applies to them all.
 - **Match names and types** with `^IMG` for a prefix, `.md$` for a suffix or `^README.md$` for the entire name. In `report?.*`, a question mark matches one character and an asterisk matches zero or more. Prefix a pattern with `!` to exclude it. Try `:folder`, `:apps`, `:documents` or `:pictures,videos`. Quoted text keeps special characters literal in names and matches phrases in document text.
+- **Match characters in order** when you only remember part of the name. Use `fz:rpt` or `fuzzy:rpt` to find `Report.pdf`, `fz:rpt ext:pdf` for PDFs only, or `!fz:rpt` to exclude matches. When other ranking factors are equal, consecutive matches come first. Ordinary queries keep their usual name and pinyin rules.
 - **Filter by modification date and size** with `dm:yesterday`, `dm:thisweek`, `dm:7d` or `dm:2026-01..2026-03`. Try `size:empty` for empty files, `size:>10mb` or `size:1mb..5mb`. Ranges include both endpoints.
 - In list view, hold **⌥ Option** to show numbers and press **⌥1–9** to open a result. Numbers follow the first fully visible file rows as you scroll. Enter opens the selection and Ctrl+Enter reveals it in Finder. Press **⌘Y** or click Quick Look to preview it, use ↑↓ to browse matches, and press Esc to return to the selected result.
 - Press **Ctrl+O / ⌘O** or click **More Actions** to open the selected result’s actions. Use the arrow keys to choose an action, press **Enter** to run it, or **Esc** to return to search.

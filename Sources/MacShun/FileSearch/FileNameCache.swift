@@ -28,7 +28,8 @@ final class FileNameCache {
             guard search.network.isEmpty, search.within == nil, q.isPlainName, q.scopedDirectory == nil,
                   q.directoryInput == nil, q.nameTerms == nil, !q.needsMetadata,
                   !search.options.needsMetadata, search.limit <= 2048,
-                  q.branches.allSatisfy({ $0.terms.allSatisfy { $0.pronunciation == nil } && $0.fullName.bytes.count <= 1024 }) else { return nil }
+                  q.branches.allSatisfy({ $0.filters.fitsQueryCache && $0.fullName.bytes.count <= 1024
+                      && $0.terms.allSatisfy { $0.pronunciation == nil } }) else { return nil }
             branches = q.branches.map(Branch.init)
             options = search.options
             boosts = search.boosts

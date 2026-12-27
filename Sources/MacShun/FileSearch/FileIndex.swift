@@ -254,6 +254,7 @@ struct FolderEntries: Equatable {
         let dotNamesOnly = terms.count == 1 && terms[0].bytes == [0x2E]
         let step = max(1, cancelCheckInterval)
         let filtersNames = filters.filtersNames
+        guard asciiCharMask & filters.requiredFuzzyMask == filters.requiredFuzzyMask else { return }
         let acceptsAllTerms = terms.isEmpty && (allowEmpty || !filters.isEmpty)
         let hasNameConstraint = filters.hasNameConstraint
         // 文件夹含汉字时拼音仍可能命中。若字面相邻字节已确定不存在，跳过没有拼音的条目。
@@ -277,6 +278,7 @@ struct FolderEntries: Equatable {
                 i += hasDisplay ? 2 : 1
                 if onlyPinyin && item.pinyinLength == 0 && (display?.pinyinLength ?? 0) == 0 { continue }
                 if dotNamesOnly && (item.nameLength == 0 || buffer[Int(item.nameStart)] != 0x2E) { continue }
+                var bonus = 0.0
                 if filtersNames {
                     func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
                         let start = Int(value.lowerStart)
@@ -284,16 +286,17 @@ struct FolderEntries: Equatable {
                     }
                     let name = lower(item)
                     var label = display.map(lower)
-                    if label == nil, !filters.patterns.isEmpty, item.flags & Self.packageFlag != 0,
+                    if label == nil, !filters.patterns.isEmpty || !filters.fuzzy.isEmpty, item.flags & Self.packageFlag != 0,
                        name.count > 4, name.suffix(4).elementsEqual(".app".utf8) {
                         label = UnsafeBufferPointer(rebasing: name.dropLast(4))
                     }
-                    guard filters.accepts(name, display: label, isDirectory: isDirectory(at: index)) else { continue }
+                    guard let value = filters.nameBonus(name, display: label, isDirectory: isDirectory(at: index)) else { continue }
+                    bonus = value
                 }
-                if acceptsAllTerms { body(index, 1); continue }
+                if acceptsAllTerms { body(index, 1 + bonus); continue }
                 let score = FileMatcher.score(query: terms, item: item, display: display, in: buffer, depth: depth,
                                               folderTerms: folderTerms, matchedExtension: hasNameConstraint)
-                if score > 0 { body(index, score) }
+                if score > 0 { body(index, score + bonus) }
             }
         }
     }

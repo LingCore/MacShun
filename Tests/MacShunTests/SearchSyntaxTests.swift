@@ -53,6 +53,88 @@ struct SearchSyntaxTests {
         #expect(try names("\"a?.txt\"") == ["a?.txt"])
     }
 
+    @Test func fuzzyNamesAreExplicitOrderedAndScopedToEachBranch() throws {
+        let files = ["Report.pdf", "rpt", "draft-rpt.md", "rpt-v2.pdf", "Respiratory.png", "Port.pdf", "abc.md", "r-p-p-t.md"]
+        let entries = IndexedFolders(["/sample": FolderEntries(files.map {
+            FileEntry(name: $0, isDirectory: false, isPackage: false)
+        })])
+        let cache = FileNameCache()
+        func results(_ text: String) throws -> [String] {
+            let request = FileNameSearch(query: .init(text), limit: 20, boosts: [:], preferredFolder: nil)
+            return try #require(request.run(in: entries, cache: cache, isCancelled: { false })).results.map(\.name)
+        }
+        #expect(try results("rpt") == ["rpt", "rpt-v2.pdf", "draft-rpt.md"])
+        let ordered = try results("fz:rpt")
+        #expect(ordered.prefix(3) == ["rpt", "rpt-v2.pdf", "draft-rpt.md"])
+        #expect(ordered.contains("Report.pdf") && !ordered.contains("Port.pdf"))
+        #expect(try results("FuZzY:RPT") == ordered)
+        #expect(try results("fz:rpt ext:pdf") == ["rpt-v2.pdf", "Report.pdf"])
+        #expect(try results("!fz:rpt *.pdf") == ["Port.pdf"])
+        #expect(try results("fz:rppt") == ["r-p-p-t.md"])
+        #expect(try Set(results("fz:rpt *.pdf | ^abc")) == ["Report.pdf", "rpt-v2.pdf", "abc.md"])
+        #expect(try results("fz:rpt fz:rt *.png") == ["Respiratory.png"])
+        // 跳字匹配完整文件名，末尾 p 可以来自扩展名。
+        #expect(try results("fz:rtp *.png") == ["Respiratory.png"])
+        #expect(try results("fz:tpr *.png").isEmpty)
+        #expect(try results("sample fz:rpt *.pdf").count == 2)
+        #expect(try names("fz:示例 :apps") == ["示例"])
+        #expect(try names("fz:报稿") == ["报告草稿.pdf"])
+        #expect(try names("fz:报👩‍💻") == ["报告👩‍💻.docx"])
+        #expect(try names("fz:报👩").isEmpty)
+        for text in ["fz:", "fuzzy:", "\"fz:rpt\""] {
+            #expect(FileMatcher.Query(text).filters.isEmpty)
+        }
+    }
+
+    @Test func fuzzyLabelsUseTheExactMatchedCharacters() throws {
+        let name = "RePort.pdf"
+        let match = try #require(FuzzyNamePattern("fz:rpt", excluded: false))
+        #expect(match.ranges(in: name).map { String(name[$0]) } == ["R", "P", "t"])
+        #expect(match.ranges(in: "Port.pdf").isEmpty)
+        let repeatedWord = "Report.RPT"
+        #expect(match.ranges(in: repeatedWord).map { String(repeatedWord[$0]) } == ["R", "P", "T"])
+        let negative = try #require(FuzzyNamePattern("fz:rpt", excluded: true))
+        #expect(negative.ranges(in: name).isEmpty)
+        let text = "A-Cafe\u{301}-文件.txt"
+        let accented = try #require(FuzzyNamePattern("fz:é件", excluded: false))
+        #expect(accented.ranges(in: text).map { String(text[$0]) } == ["é", "件"])
+        let repeated = try #require(FuzzyNamePattern("fz:pp", excluded: false))
+        #expect(repeated.ranges(in: "p").isEmpty)
+    }
+
+    @Test func fuzzyOverlongTermsAreNeverCachedOrTruncatedToMatches() throws {
+        for length in [1_024, Int(UInt16.max) + 1] {
+            let text = "fz:" + String(repeating: "a", count: length)
+            let request = FileNameSearch(query: .init(text), limit: 60, boosts: [:], preferredFolder: nil)
+            #expect(FileNameCache.Key(request) == nil)
+            #expect(try names(text).isEmpty)
+            #expect(try names("!" + text + " *.png") == ["IMG_10.png"])
+        }
+    }
+
+    @Test func fuzzyMatchingAndHighlightAgreeAcrossRepeatedPrefixes() throws {
+        for token in ["a", "aaa", "aba", "ababa", "aab", "áa", "报a", "1"] {
+            let pattern = try #require(FuzzyNamePattern("fz:" + token, excluded: false))
+            for name in ["a", "baaa", "aabaaaba", "abababaaba", "abxxababa", "bbaa", "bbaaaab", "报告abc", "áaa", "1️⃣", "A1B"] {
+                let low = name.lowercased()
+                var expected = low[...]
+                let possible = token.allSatisfy { ch in
+                    guard let i = expected.firstIndex(of: ch) else { return false }
+                    expected = expected[expected.index(after: i)...]
+                    return true
+                }
+                let score = Array(low.utf8).withUnsafeBufferPointer(pattern.score)
+                #expect((score != nil) == possible)
+                let marks = pattern.ranges(in: name)
+                let spelling = marks.map { String(name[$0]) }.joined().lowercased()
+                #expect(spelling == (possible ? token : ""))
+                if let range = low.range(of: token), possible, let first = marks.first, let last = marks.last {
+                    #expect(first.lowerBound..<last.upperBound == range)
+                }
+            }
+        }
+    }
+
     @Test func typeKeywordsAndExtensionLists() throws {
         #expect(try names(":pictures,videos") == ["IMG_10.png", "img_3.MOV"])
         #expect(try names(":图片") == ["IMG_10.png"])
@@ -144,6 +226,8 @@ struct SearchSyntaxTests {
             content.searchNow(sub.path + "/ " + query, options: .init(order: order)).map { ($0.path as NSString).lastPathComponent }
         }
         #expect(results("annual | spring") == ["alpha.txt", "beta.md", "delta.md", "gamma.txt"])
+        #expect(results("annual fz:alp | spring fz:dlt") == ["alpha.txt", "delta.md"])
+        #expect(results("annual !fz:bt") == ["alpha.txt"])
         #expect(results("annual ext:txt | spring *.md") == ["alpha.txt", "delta.md"])
         #expect(results("annual :folder | spring ^gam") == ["gamma.txt"])
         #expect(results("annual | annual *.txt", order: .relevance).count == 2)
@@ -176,6 +260,19 @@ struct SearchSyntaxTests {
         #expect(try press())
         #expect(menus == 1)
         let menu = model.syntaxMenu()
+        let jump = try #require(menu.items.first { $0.title.hasPrefix("fz:") })
+        #expect(NSApplication.shared.sendAction(try #require(jump.action), to: jump.target, from: jump))
+        #expect(model.query == "invoice fz:rpt")
+        let label = "Report.pdf"
+        let ordinary = FileSearchResult(path: "/sample/" + label, name: label, isDirectory: false, score: 0)
+        #expect(model.nameHighlightRanges(for: ordinary).map { String(label[$0]) } == ["R", "p", "t"])
+        model.query = "fz:rpt *.md | *.pdf"
+        #expect(model.nameHighlightRanges(for: ordinary).isEmpty)
+        model.query = "port fz:rpt"
+        var fromContent = ordinary
+        fromContent.snippet = "sample port"
+        #expect(model.nameHighlightRanges(for: fromContent).map { String(label[$0]) } == ["R", "p", "t"])
+        model.query = "invoice "
         let item = try #require(menu.items.first { $0.title.hasPrefix("ext:") })
         #expect(NSApplication.shared.sendAction(try #require(item.action), to: item.target, from: item))
         #expect(model.query == "invoice ext:pdf,docx")

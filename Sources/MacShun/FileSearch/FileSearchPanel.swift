@@ -1558,6 +1558,26 @@ final class FileSearchModel: ObservableObject {
         }
     }
 
+    func nameHighlightRanges(for result: FileSearchResult) -> [Range<String.Index>] {
+        guard parsedQuery.directoryInput?.listsChildren != true else { return [] }
+        var terms: [String] = []
+        var highlights: [Range<String.Index>] = []
+        for branch in parsedQuery.branches {
+            if !parsedQuery.alternatives.isEmpty && !branch.filters.accepts(result) { continue }
+            // 正文行的普通词匹配摘要。只有明确针对名称的条件才在标题处高亮。
+            if result.snippet == nil { terms += branch.terms.map(\.text) }
+            else if !ContentIndex.qualifies(branch.contentText) { continue }
+            for pattern in branch.filters.patterns { terms += pattern.highlights }
+            for pattern in branch.filters.fuzzy where !pattern.excluded {
+                highlights += pattern.ranges(in: result.name)
+            }
+        }
+        if !terms.isEmpty {
+            highlights += TextHighlight.ranges(in: result.name, terms: terms, includePinyin: result.snippet == nil)
+        }
+        return highlights
+    }
+
     var folderHighlightTerms: [String] {
         parsedQuery.branches.filter(\.usesFolderWords).flatMap { $0.terms.map(\.text) }
     }
@@ -3714,7 +3734,7 @@ struct FileSearchView: View {
             inFileDialog: model.inFileDialog,
             distinctFolder: model.duplicateFolderLabels[result.path],
             wasOpened: model.history?.hasOpened(result.path) == true && !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            nameHighlightTerms: model.nameHighlightTerms,
+            nameHighlights: model.nameHighlightRanges(for: result),
             folderHighlightTerms: model.folderHighlightTerms,
             contentHighlightTerms: result.snippet == nil ? [] : model.contentHighlightTerms(for: result),
             compact: compact,
@@ -4227,7 +4247,7 @@ private struct FileResultRow: View {
     let inFileDialog: Bool
     let distinctFolder: String?
     let wasOpened: Bool
-    let nameHighlightTerms: [String]
+    let nameHighlights: [Range<String.Index>]
     let folderHighlightTerms: [String]
     let contentHighlightTerms: [String]
     let compact: Bool
@@ -4314,11 +4334,7 @@ private struct FileResultRow: View {
                     // 正文命中显示文件名和摘要。没有独立目录列时才在第一行补位置。
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(result.name)
-                                .font(.system(size: 14))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .layoutPriority(1)
+                            highlightedName.layoutPriority(1)
                             if wasOpened { openedBadge }
                             if !columns.showsFolder {
                                 Text(folderText)
@@ -4338,10 +4354,7 @@ private struct FileResultRow: View {
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(highlighted(result.name, terms: nameHighlightTerms, size: 14, includePinyin: true))
-                                .font(.system(size: 14))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            highlightedName
                             if wasOpened { openedBadge }
                             if isEmptyFile && !columns.showsSize {
                                 Text(L("空文件"))
@@ -4441,6 +4454,16 @@ private struct FileResultRow: View {
             .padding(.vertical, 1)
             .background(Color.primary.opacity(0.06), in: Capsule())
             .fixedSize()
+    }
+
+    private var highlightedName: some View {
+        Text(TextHighlight.attributed(
+            result.name, spans: nameHighlights, fontSize: 14,
+            highlightColor: expanded ? TextHighlight.highlightColor(for: colorScheme, selected: isSelected) : .primary
+        ))
+        .font(.system(size: 14))
+        .lineLimit(1)
+        .truncationMode(.middle)
     }
 
     /// 搜索词在文件名、父目录或正文摘要中的实际命中位置（词首优先、重音折叠、支持拼音）。
