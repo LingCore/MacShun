@@ -84,7 +84,7 @@ struct FolderEntries: Equatable {
     }
 
     /// 两个相邻字节散列为一位。缺位可确定排除，碰撞仍交由完整匹配核实。
-    static func pairMask(_ bytes: [UInt8]) -> UInt64 {
+    static func pairMask(_ bytes: ArraySlice<UInt8>) -> UInt64 {
         var mask: UInt64 = 0
         for i in bytes.indices.dropFirst() {
             let pair = UInt32(bytes[i - 1]) << 8 | UInt32(bytes[i])
@@ -300,25 +300,26 @@ struct FolderEntries: Equatable {
 
     private mutating func store(_ text: String, flags: UInt8) -> Item {
         let limit = Int(UInt16.max)
-        let name = Array(text.utf8.prefix(limit))
+        // 直接从最终缓冲区的切片计算掩码，避免每个文件分配原名和小写名两个临时数组。
         let nameStart = bytes.count
-        bytes.append(contentsOf: name)
-        // 小写、合成形式（NFC）：名字可能是分解形式存的（“デ” 存成 “テ” 加浊点），输入法打出来的是合成形式
-        let lower = Array(Self.matchForm(text, isASCII: !name.contains(where: { $0 >= 0x80 })).utf8.prefix(limit))
-        namePairs |= Self.pairMask(lower)
-        asciiCharMask |= Self.charMask(lower)
-        let separateLower = lower != name
+        bytes.append(contentsOf: text.utf8.prefix(limit))
+        let nameLength = bytes.count - nameStart
+        let ascii = bytes[nameStart...].allSatisfy { $0 < 0x80 }
+        let lower = Self.matchForm(text, isASCII: ascii).utf8.prefix(limit)
+        let separateLower = !bytes[nameStart...].elementsEqual(lower)
         if separateLower { bytes.append(contentsOf: lower) }
-        var pinyinLength = 0
-        if name.contains(where: { $0 >= 0x80 }) {
+        let lowerStart = separateLower ? nameStart + nameLength : nameStart
+        namePairs |= Self.pairMask(bytes[lowerStart...])
+        asciiCharMask |= Self.charMask(bytes[lowerStart...])
+        let lowerEnd = bytes.count
+        if !ascii {
             hasPronunciations = true
             let pinyin = Self.encodePinyin(text).prefix(limit)
             asciiCharMask |= Self.charMask(pinyin, mapVToU: true)
-            pinyinLength = pinyin.count
             bytes.append(contentsOf: pinyin)
         }
-        return Item(nameStart: UInt32(nameStart), nameLength: UInt16(name.count), separateLower: separateLower,
-                    lower: lower, pinyinLength: UInt16(pinyinLength), flags: flags)
+        return Item(nameStart: UInt32(nameStart), nameLength: UInt16(nameLength), separateLower: separateLower,
+                    lower: bytes[lowerStart..<lowerEnd], pinyinLength: UInt16(bytes.count - lowerEnd), flags: flags)
     }
 
     /// 比较用的形式：小写，非 ASCII 的再转成合成形式（NFC）
@@ -328,16 +329,33 @@ struct FolderEntries: Equatable {
 
     /// 逐字的拼音，字之间用 0 隔开：汉字是拼音，ASCII 字符是它自己（小写），其他字符记成 0xFF（对不上任何 ASCII 查询）。
     static func encodePinyin(_ text: String) -> [UInt8] {
-        let chars = Array(text.prefix(PinyinIndex.maxIndexedCharacters)).filter { !$0.isWhitespace }
         var out: [UInt8] = []
-        for (position, syllable) in Pinyin.syllables(of: chars).enumerated() {
-            if position > 0 { out.append(0) }
-            if syllable.utf8.allSatisfy({ $0 < 0x80 }) {
-                out.append(contentsOf: syllable.utf8)
-            } else {
-                out.append(0xFF)
-            }
+        out.reserveCapacity(min(text.utf8.count, PinyinIndex.maxIndexedCharacters) * 2)
+        // ASCII 不参与多音词，直接小写写入。空白和原来一样先忽略，不能截断多音词。
+        var group: [Character] = []
+        var first = true
+        func separate() {
+            if first { first = false } else { out.append(0) }
         }
+        func flush() {
+            guard !group.isEmpty else { return }
+            for syllable in Pinyin.syllables(of: group) {
+                separate()
+                if syllable.utf8.allSatisfy({ $0 < 0x80 }) { out.append(contentsOf: syllable.utf8) }
+                else { out.append(0xFF) }
+            }
+            group.removeAll(keepingCapacity: true)
+        }
+        for (i, ch) in text.enumerated() {
+            if i >= PinyinIndex.maxIndexedCharacters { break }
+            if ch.isWhitespace { continue }
+            if let byte = ch.asciiValue {
+                flush()
+                separate()
+                out.append((65...90).contains(byte) ? byte + 32 : byte)
+            } else { group.append(ch) }
+        }
+        flush()
         return out
     }
 }
@@ -464,7 +482,7 @@ enum FileMatcher {
             self.isQuoted = isQuoted
             self.text = FolderEntries.matchForm(text, isASCII: text.utf8.allSatisfy { $0 < 0x80 })
             bytes = Array(self.text.utf8)
-            namePairs = FolderEntries.pairMask(bytes)
+            namePairs = FolderEntries.pairMask(bytes[...])
             asciiCharMask = FolderEntries.charMask(bytes)
             isASCII = bytes.allSatisfy { $0 < 0x80 }
             isDottedSuffix = bytes.count >= 2 && bytes[0] == 0x2E
@@ -1468,7 +1486,11 @@ final class FileIndex: ObservableObject {
             var result: [String: FolderEntries] = [:]
             var denied: [String] = []
             let cancelled = { !self.isCurrentScan(gen) }
-            Self.scanLocalRoots(mainRoots, denied: &denied, isCancelled: cancelled) { batch in
+            Self.scanLocalRoots(mainRoots, denied: &denied, isCancelled: cancelled, canReadInParallel: {
+                let device = ProcessInfo.processInfo
+                return isFirstScan && device.activeProcessorCount >= 4 && !device.isLowPowerModeEnabled
+                    && device.thermalState == .nominal
+            }) { batch in
                 result.merge(batch) { _, new in new }
                 // 冷启动还没有上一轮快照。已经读完的目录先供查询，正文仍在主盘扫描结束后统一核对。
                 if isFirstScan {
@@ -2326,9 +2348,30 @@ final class FileIndex: ObservableObject {
         return listing
     }
 
+    /// 冷启动的下一层最多两路读盘。只并行读取，按输入顺序在扫描队列上归并、发布。
+    /// 限制每组目录数，避免囤积整层的结果或让小目录一直等到整层扫完。
+    private static func readLocalGroup(_ folders: ArraySlice<String>, isCancelled: () -> Bool)
+        -> [(listing: FileSearchDirectory?, denied: String?)] {
+        let cursor = Locked(folders.startIndex)
+        let rows = Locked(Array<(FileSearchDirectory?, String?)>(repeating: (nil, nil), count: folders.count))
+        DispatchQueue.concurrentPerform(iterations: min(2, folders.count)) { _ in
+            while !isCancelled() {
+                let index = cursor.update { value in
+                    defer { value += 1 }
+                    return value
+                }
+                guard index < folders.endIndex else { return }
+                var denied: [String] = []
+                let listing = readLocalFolder(folders[index], denied: &denied, isCancelled: isCancelled)
+                rows.update { $0[index - folders.startIndex] = (listing, denied.first) }
+            }
+        }
+        return rows.get()
+    }
+
     /// 逐层扫描常用目录，再扫描隐藏目录和依赖。首层可立即搜索，后续限频发布。
-    private static func scanLocalRoots(_ roots: [String], denied: inout [String], isCancelled: () -> Bool,
-                                       onBatch: ([String: FolderEntries]) -> Void) {
+    static func scanLocalRoots(_ roots: [String], denied: inout [String], isCancelled: () -> Bool,
+                               canReadInParallel: () -> Bool, onBatch: ([String: FolderEntries]) -> Void) {
         let explicitRoots = Set(roots)
         var level = uniquePaths(roots)
         var deferred: [String] = []
@@ -2344,16 +2387,33 @@ final class FileIndex: ObservableObject {
 
         while !level.isEmpty {
             var next: [String] = []
-            for folder in level {
-                guard !isCancelled() else { return }
-                guard let listed = readLocalFolder(folder, denied: &denied, isCancelled: isCancelled) else { continue }
+            func accept(_ folder: String, _ listed: FileSearchDirectory) {
                 batch[folder] = listed.entries
                 for child in listed.subfolders where !explicitRoots.contains(child) {
                     let name = (child as NSString).lastPathComponent
                     if name.hasPrefix(".") || skippedForContent.contains(name) { deferred.append(child) }
                     else { next.append(child) }
                 }
-                if lastPublish.duration(to: .now) >= .milliseconds(150) { publish() }
+            }
+            if !firstLevel && level.count >= 8 && canReadInParallel() {
+                for start in stride(from: 0, to: level.count, by: 16) {
+                    guard !isCancelled() else { return }
+                    let chunk = level[start..<min(start + 16, level.count)]
+                    let rows = readLocalGroup(chunk, isCancelled: isCancelled)
+                    guard !isCancelled() else { return }
+                    for (folder, row) in zip(chunk, rows) {
+                        if let name = row.denied { denied.append(name) }
+                        if let listing = row.listing { accept(folder, listing) }
+                    }
+                    // 整组都读完了，达到发布间隔时一起可搜，不把后几项拖到下一组。
+                    if lastPublish.duration(to: .now) >= .milliseconds(150) { publish() }
+                }
+            } else {
+                for folder in level {
+                    guard !isCancelled() else { return }
+                    if let listed = readLocalFolder(folder, denied: &denied, isCancelled: isCancelled) { accept(folder, listed) }
+                    if lastPublish.duration(to: .now) >= .milliseconds(150) { publish() }
+                }
             }
             if firstLevel { publish(); firstLevel = false }
             if next.isEmpty { swap(&next, &deferred) }

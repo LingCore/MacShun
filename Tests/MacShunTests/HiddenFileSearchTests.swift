@@ -43,6 +43,44 @@ struct HiddenFileSearchTests {
         }
     }
 
+    @Test func coldScanKeepsTheFirstLevelAndMatchesTheSerialTraversal() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let explicit = root.appendingPathComponent("child-8")
+        for i in 0..<39 {
+            let branch = root.appendingPathComponent("child-\(i)")
+            let child = branch.appendingPathComponent(i.isMultiple(of: 3) ? ".hidden" : "nested")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            try Data().write(to: child.appendingPathComponent("sample-\(i).txt"))
+        }
+        let roots = [root.path, explicit.path, root.path]
+        func scan(parallel: Bool) -> [String: FolderEntries] {
+            var denied = [String](), result = [String: FolderEntries]()
+            FileIndex.scanLocalRoots(roots, denied: &denied, isCancelled: { false }, canReadInParallel: { parallel }) { batch in
+                if result.isEmpty { #expect(batch[root.path] != nil && batch.count <= 2) }
+                #expect(Set(result.keys).isDisjoint(with: batch.keys))
+                result.merge(batch) { original, _ in original }
+            }
+            #expect(denied.isEmpty)
+            #expect(result.count == 79)
+            return result
+        }
+        #expect(scan(parallel: true) == scan(parallel: false))
+
+        let stop = Locked(false)
+        let checks = Locked(0)
+        var denied = [String](), sent = [String]()
+        FileIndex.scanLocalRoots([root.path], denied: &denied, isCancelled: {
+            stop.get() && checks.update { $0 += 1; return $0 > 6 }
+        }, canReadInParallel: { true }) { batch in
+            sent.append(contentsOf: batch.keys)
+            stop.set(true)
+        }
+        #expect(sent == [root.path])
+        #expect(denied.isEmpty)
+        #expect(checks.get() > 6)
+    }
+
     @Test func cancelledDirectoryWalksDiscardIncompleteListingsAndBatches() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

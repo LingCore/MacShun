@@ -187,6 +187,19 @@ struct FolderEntriesTests {
         #expect(folder.items.capacity <= tightItems + 4)
     }
 
+    @Test func packedMixedNamesPreserveSyllableBoundariesAndIndexLimit() {
+        let names = ["银行APril报告3.0", "董事 长_行长", "银A行", "银\t行", "Ke\u{301}Y_👩‍🚀.Txt",
+                     "2025_Q1_重 庆-Summary.PDF", String(repeating: "X", count: PinyinIndex.maxIndexedCharacters - 2) + " 行长"]
+        for name in names {
+            let chars = name.prefix(PinyinIndex.maxIndexedCharacters).filter { !$0.isWhitespace }
+            let syllables = Pinyin.syllables(of: Array(chars))
+            let expected = syllables.map { word -> [UInt8] in
+                word.utf8.allSatisfy { $0 < 128 } ? Array(word.utf8) : [0xFF]
+            }.joined(separator: [0])
+            #expect(FolderEntries.encodePinyin(name) == Array(expected))
+        }
+    }
+
     @Test func byteSyllableMatchAgreesWithCharacterVersion() {
         let names = ["年度报告.docx", "剪贴板", "绿色", "Mac顺 设置", "（草稿）合同"]
         let queries = ["bg", "baogao", "ndbg", "jiantb", "jtb", "lv", "lu", "ls", "macs", "sz", "cght", "xyz", "nd"]
