@@ -6,6 +6,29 @@ import Testing
 @testable import MacShun
 
 struct FileIndexChangesTests {
+    @Test func nativeEventsCopyUnicodeNamesAndRecoverAmbiguousDrops() throws {
+        let roots = ["/example/one", "/example/two"]
+        let name = roots[0] + "/Cafe\u{301}/报告😀.txt"
+        var batch = FileIndexChanges()
+        let write = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+        name.withCString { batch.recordEvent($0, flags: write, roots: roots) }
+        let stored = try #require(batch.files.keys.first)
+        #expect(stored.utf8.elementsEqual(name.utf8))
+        #expect(batch.files[stored] == .contents)
+        batch.recordEvent(nil, flags: UInt32(kFSEventStreamEventFlagHistoryDone), roots: roots)
+        batch.recordEvent(nil, flags: UInt32(kFSEventStreamEventFlagUnmount | kFSEventStreamEventFlagMustScanSubDirs), roots: roots)
+        #expect(batch.directories.isEmpty)
+        let dropped = UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagMustScanSubDirs)
+        "/".withCString { batch.recordEvent($0, flags: dropped, roots: roots) }
+        #expect(batch.directories == [roots[0]: true, roots[1]: true])
+
+        var invalid = FileIndexChanges()
+        let malformed: [CChar] = [-1, 0]
+        malformed.withUnsafeBufferPointer { invalid.recordEvent($0.baseAddress, flags: write, roots: roots) }
+        #expect(invalid.directories == batch.directories)
+        #expect(invalid.files.isEmpty)
+    }
+
     @Test func mergedEventsKeepStructuralChangesAndRecursiveRescans() {
         let folder = "/Volumes/Example/Work"
         let path = folder + "/draft.txt"

@@ -17,6 +17,19 @@ struct FileIndexChanges {
         files.merge(other.files) { $0 == .checkName ? $0 : $1 }
     }
 
+    /// 原生 FSEvents 字符串的寿命只到回调结束。立即复制为 Swift 值，不在接收队列上
+    /// 对整批路径做 CFArray / NSString 桥接。丢失通知的路径可能仅是根斜杠。
+    mutating func recordEvent(_ pointer: UnsafePointer<CChar>?, flags: FSEventStreamEventFlags, roots: [String]) {
+        let ignored = UInt32(kFSEventStreamEventFlagHistoryDone | kFSEventStreamEventFlagUnmount)
+        guard flags & ignored == 0 else { return }
+        let dropped = UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
+        guard flags & dropped == 0, let pointer, let path = String(validatingUTF8: pointer), !path.isEmpty else {
+            for root in roots { directories[root] = true }
+            return
+        }
+        record(path, flags: flags)
+    }
+
     mutating func record(_ rawPath: String, flags: FSEventStreamEventFlags) {
         guard !rawPath.isEmpty else { return }
         // 卷卸载由挂载通知单独处理，不能记成目录删除以免清掉外接盘已收录的正文索引。

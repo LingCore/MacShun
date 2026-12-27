@@ -917,13 +917,13 @@ final class FileIndex: ObservableObject {
     private final class WatchContext {
         weak var index: FileIndex?
         let generation: Int
-        let external: Bool
+        let roots: [String]
         private let pending = Locked(FileIndexChanges())
 
-        init(_ index: FileIndex, external: Bool) {
+        init(_ index: FileIndex, roots: [String]) {
             self.index = index
             generation = index.searchable.withLock { $0.generation }
-            self.external = external
+            self.roots = roots
         }
 
         func submit(_ batch: FileIndexChanges) {
@@ -941,7 +941,7 @@ final class FileIndex: ObservableObject {
                     value = FileIndexChanges()
                     return taken
                 }
-                if external || !changes.files.isEmpty { index.enqueueDriveChanges(changes) }
+                if roots.first?.hasPrefix("/Volumes/") == true || !changes.files.isEmpty { index.enqueueDriveChanges(changes) }
                 else { index.enqueueLocalChanges(changes.directories) }
             }
         }
@@ -2445,7 +2445,7 @@ final class FileIndex: ObservableObject {
 
     private func startWatching(_ roots: [String], fileEvents: Bool, latency: TimeInterval,
                                sinceWhen: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)) -> FSEventStreamRef? {
-        let owner = WatchContext(self, external: roots.first?.hasPrefix("/Volumes/") == true)
+        let owner = WatchContext(self, roots: roots)
         defer { withExtendedLifetime(owner) {} }
         var context = FSEventStreamContext(
             version: 0, info: Unmanaged.passUnretained(owner).toOpaque(),
@@ -2461,12 +2461,12 @@ final class FileIndex: ObservableObject {
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
             guard let info else { return }
             let context = Unmanaged<WatchContext>.fromOpaque(info).takeUnretainedValue()
-            let list = Unmanaged<CFArray>.fromOpaque(paths).takeUnretainedValue() as? [String] ?? []
+            let list = paths.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
             var changes = FileIndexChanges()
-            for i in 0..<min(count, list.count) { changes.record(list[i], flags: flags[i]) }
+            for i in 0..<count { changes.recordEvent(list[i], flags: flags[i], roots: context.roots) }
             context.submit(changes)
         }
-        var flags = UInt32(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot)
+        var flags = UInt32(kFSEventStreamCreateFlagWatchRoot)
         if fileEvents { flags |= UInt32(kFSEventStreamCreateFlagFileEvents) }
         guard let stream = FSEventStreamCreate(
             nil, callback, &context, roots as CFArray,
