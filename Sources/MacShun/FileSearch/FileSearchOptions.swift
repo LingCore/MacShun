@@ -40,6 +40,36 @@ enum FileSearchOrder: String, CaseIterable, Codable {
 
     var ordersByFolder: Bool { self == .folder || self == .folderDescending }
 
+    /// 文件或目录名的公共前缀后，若首先不同的是一段十进制序号，数值就能决定顺序。
+    /// 位数超限、前导零产生的同值序号、非 ASCII 边界等仍交给系统的自然排序。
+    static func naturalOrder(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let fast = lhs.utf8.withContiguousStorageIfAvailable { a in
+            rhs.utf8.withContiguousStorageIfAvailable { b in numberOrder(a, b) } ?? nil
+        }
+        return fast.flatMap { $0 } ?? lhs.localizedStandardCompare(rhs)
+    }
+
+    private static func numberOrder(_ a: UnsafeBufferPointer<UInt8>, _ b: UnsafeBufferPointer<UInt8>) -> ComparisonResult? {
+        let end = min(a.count, b.count)
+        var i = 0
+        while i < end && a[i] == b[i] { i += 1 }
+        var start = i
+        while start > 0 && a[start - 1] &- 48 < 10 { start -= 1 }
+        guard start < end, a[start] &- 48 < 10, b[start] &- 48 < 10,
+              start == 0 || a[start - 1] < 128 else { return nil }
+        var left = i, right = i
+        while left < a.count && a[left] &- 48 < 10 { left += 1 }
+        while right < b.count && b[right] &- 48 < 10 { right += 1 }
+        guard left - start <= 18, right - start <= 18,
+              left == a.count || a[left] < 128, right == b.count || b[right] < 128 else { return nil }
+        if left == right {
+            guard i < left else { return nil }
+            return a[i] < b[i] ? .orderedAscending : .orderedDescending
+        }
+        guard (left - start == 1 || a[start] != 48), (right - start == 1 || b[start] != 48) else { return nil }
+        return left < right ? .orderedAscending : .orderedDescending
+    }
+
     func precedes(_ lhs: FileSearchResult, _ rhs: FileSearchResult) -> Bool {
         let order: ComparisonResult
         switch self {
@@ -47,15 +77,15 @@ enum FileSearchOrder: String, CaseIterable, Codable {
             return BestFileResults.byRelevance(lhs, rhs)
         case .nameAscending:
             if lhs.name == rhs.name { return lhs.path < rhs.path }
-            order = lhs.name.localizedStandardCompare(rhs.name)
+            order = Self.naturalOrder(lhs.name, rhs.name)
         case .nameDescending:
             if lhs.name == rhs.name { return lhs.path < rhs.path }
-            order = rhs.name.localizedStandardCompare(lhs.name)
+            order = Self.naturalOrder(rhs.name, lhs.name)
         case .folder, .folderDescending:
             let a = lhs.sortFolder ?? (lhs.path as NSString).deletingLastPathComponent
             let b = rhs.sortFolder ?? (rhs.path as NSString).deletingLastPathComponent
             if a == b { return lhs.path < rhs.path }
-            order = self == .folder ? a.localizedStandardCompare(b) : b.localizedStandardCompare(a)
+            order = self == .folder ? Self.naturalOrder(a, b) : Self.naturalOrder(b, a)
         case .newest, .oldest:
             order = Self.compare(lhs.metadata?.modified, rhs.metadata?.modified, descending: self == .newest)
         case .largest, .smallest:

@@ -178,10 +178,13 @@ struct DriveCacheSaveGate: Equatable {
     struct Entry: Equatable {
         var mutationsSinceSave: Int = 0
         var lastSaveAt: TimeInterval?
+        var journaledLargeVolume = false
     }
 
     static let mutationThreshold = 50
     static let minRewriteInterval: TimeInterval = 600.0
+    static let largeCacheBytes = 16 * 1024 * 1024
+    static let largeCacheInterval: TimeInterval = 30 * 60
     static let quietDebounce: TimeInterval = 60.0
 
     private var entries: [String: Entry] = [:]
@@ -190,6 +193,20 @@ struct DriveCacheSaveGate: Equatable {
 
     var dirtyRootCount: Int {
         entries.values.filter { $0.mutationsSinceSave > 0 }.count
+    }
+
+    /// 可补追日志的大卷限制整份快照的写入频率。记录的是上次成功落盘时间，
+    /// 不清除正在写入期间新到的变动。断点失效或小盘仍沿用原来的快速刷新策略。
+    mutating func noteJournaledCache(root: String, bytes: Int, savedAt: TimeInterval) {
+        var entry = entries[root] ?? Entry()
+        entry.journaledLargeVolume = bytes >= Self.largeCacheBytes
+        if entry.journaledLargeVolume { entry.lastSaveAt = savedAt }
+        entries[root] = entry
+    }
+
+    func defersQuitSave(root: String, now: TimeInterval) -> Bool {
+        guard let entry = entries[root], entry.journaledLargeVolume, let saved = entry.lastSaveAt else { return false }
+        return now - saved < Self.largeCacheInterval
     }
 
     mutating func noteSaved(root: String, now: TimeInterval) {
@@ -220,16 +237,17 @@ struct DriveCacheSaveGate: Equatable {
         for (root, entry) in entries where entry.mutationsSinceSave > 0 {
             // 没有安全断点或仍在补扫，保留累计变更。下一次通知或补扫完成会重新安排写盘。
             guard eligible(root) else { continue }
+            let interval = entry.journaledLargeVolume ? Self.largeCacheInterval : Self.minRewriteInterval
             let canFlush: Bool
-            if entry.mutationsSinceSave >= Self.mutationThreshold {
+            if !entry.journaledLargeVolume && entry.mutationsSinceSave >= Self.mutationThreshold {
                 canFlush = true
             } else if let last = entry.lastSaveAt {
                 let elapsed = now - last
-                if elapsed >= Self.minRewriteInterval {
+                if elapsed >= interval {
                     canFlush = true
                 } else {
                     canFlush = false
-                    let remaining = max(1.0, Self.minRewriteInterval - elapsed)
+                    let remaining = max(1.0, interval - elapsed)
                     earliestRetry = earliestRetry.map { min($0, remaining) } ?? remaining
                 }
             } else {
@@ -238,7 +256,7 @@ struct DriveCacheSaveGate: Equatable {
 
             if canFlush {
                 ready.append(root)
-                entries[root] = Entry(mutationsSinceSave: 0, lastSaveAt: now)
+                entries[root] = Entry(mutationsSinceSave: 0, lastSaveAt: now, journaledLargeVolume: entry.journaledLargeVolume)
                 flushedSaves += 1
             } else {
                 deferredSaves += 1

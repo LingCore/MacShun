@@ -26,8 +26,12 @@ struct IndexedFolders: Sequence {
             if !isKnownUniquelyReferenced(&version) { version = Version() }
             let part = path.hashValue & (partitions.count - 1)
             let old: FolderEntries?
-            if let newValue { old = partitions[part].updateValue(newValue, forKey: path) }
-            else { old = partitions[part].removeValue(forKey: path) }
+            if var newValue {
+                newValue.pathTraits = FolderSearchTraits(path)
+                old = partitions[part].updateValue(newValue, forKey: path)
+            } else {
+                old = partitions[part].removeValue(forKey: path)
+            }
             if (old == nil) != (newValue == nil) { pathRevisions[part] &+= 1 }
             if (newValue?.count ?? 0) >= Self.sliceThreshold { largeFolders.insert(path) }
             else if (old?.count ?? 0) >= Self.sliceThreshold { largeFolders.remove(path) }

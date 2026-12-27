@@ -296,6 +296,32 @@ struct PinyinIndex {
         let n = q.count
         guard n > 0 else { return true }
         guard n <= s.count else { return false }
+        // 短词的所有可达前缀用一个整数表示，每个音节只尝试上一步可达的位置。
+        // 0 位始终为 1，允许从任一音节开头起拼。跨音节时只保留匹配的前缀，不能跳字。
+        if n <= UInt64.bitWidth {
+            var reachable: UInt64 = 1
+            var start = 0
+            while start < s.count {
+                var next: UInt64 = 1
+                var pending = reachable
+                while pending != 0 {
+                    let i = pending.trailingZeroBitCount
+                    pending &= pending - 1
+                    var k = 0
+                    while start + k < s.count && s[start + k] != 0 {
+                        let letter = s[start + k]
+                        guard q[i + k] == letter || (letter == 0x76 && q[i + k] == 0x75) else { break }
+                        k += 1
+                        if i + k == n { return true }
+                        next |= 1 << (i + k)
+                    }
+                }
+                reachable = next
+                while start < s.count && s[start] != 0 { start += 1 }
+                start += 1
+            }
+            return false
+        }
         return withUnsafeTemporaryAllocation(of: Bool.self, capacity: n + 1) { can in
             can.initialize(repeating: false)
             can[n] = true

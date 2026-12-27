@@ -125,6 +125,11 @@ final class DriveIndexCache {
         return directory.appendingPathComponent(hex + ".msidx", isDirectory: false)
     }
 
+    /// 只从缓存读写队列调用，不在主线程或索引写队列查磁盘。
+    func storedSize(for volumeID: String) -> Int {
+        (try? cacheURL(for: volumeID).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    }
+
     /// 原子保存单个外接卷的目录快照。路径按相对于 `root` 的形式写入，挂载名变化后仍可复用。
     @discardableResult
     func save(

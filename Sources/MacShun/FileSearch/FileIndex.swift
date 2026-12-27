@@ -75,6 +75,7 @@ struct FolderEntries: Equatable {
     /// 让含中文的文件夹也能对 ASCII 查询做 O(1) 位运算剪枝。
     private var asciiCharMask: UInt64 = 0
     private var hasPronunciations = false
+    var pathTraits = FolderSearchTraits()
     /// 读取索引时的目录标记，只用于判断是否要再列一次，不参与名称结果比较。
     var directoryFingerprint = 0
 
@@ -252,6 +253,9 @@ struct FolderEntries: Equatable {
         // 单独输入点号时只列点号开头的名字，避免把所有带扩展名的文件都列出来。
         let dotNamesOnly = terms.count == 1 && terms[0].bytes == [0x2E]
         let step = max(1, cancelCheckInterval)
+        // 文件夹含汉字时拼音仍可能命中。若字面相邻字节已确定不存在，跳过没有拼音的条目。
+        let onlyPinyin = terms.count == 1 && folderTerms.isEmpty && terms[0].isASCII
+            && namePairs & terms[0].namePairs != terms[0].namePairs
         bytes.withUnsafeBufferPointer { buffer in
             let end = itemRange?.upperBound ?? items.count
             var i = itemRange?.lowerBound ?? 0
@@ -268,6 +272,7 @@ struct FolderEntries: Equatable {
                 let item = items[index]
                 let display = hasDisplay ? items[index + 1] : nil
                 i += hasDisplay ? 2 : 1
+                if onlyPinyin && item.pinyinLength == 0 && (display?.pinyinLength ?? 0) == 0 { continue }
                 if dotNamesOnly && (item.nameLength == 0 || buffer[Int(item.nameStart)] != 0x2E) { continue }
                 if !filters.isEmpty {
                     func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
@@ -1237,7 +1242,8 @@ final class FileIndex: ObservableObject {
                 for root in self.dirtyDriveRoots {
                     guard DispatchTime.now() < deadline else { return }
                     guard let identity = self.driveIdentities[root], let eventID = eventIDs[root] ?? self.fullScanStarts[root],
-                          self.canSaveDrive(root) else { continue }
+                          self.canSaveDrive(root),
+                          !self.driveCacheGate.defersQuitSave(root: root, now: ProcessInfo.processInfo.systemUptime) else { continue }
                     let snapshot = self.folders
                     self.driveCacheQueue.async(group: group) {
                         cache.save(root: root, identity: identity, eventID: eventID, index: snapshot, fileLimit: 50_000,
@@ -1626,11 +1632,18 @@ final class FileIndex: ObservableObject {
                     if let eventID = identity.resumableEventID(from: snapshot.header, currentEventID: FSEventsGetCurrentEventId()) {
                         resumeEvents[root] = eventID
                     }
+                    let durable = resumeEvents[root] != nil && snapshot.header.fseventsUUID != nil
+                    let cacheBytes = durable ? cache.storedSize(for: identity.volumeID) : 0
                     self.queue.sync {
                         guard self.isCurrentScan(gen) else { return }
                         let allowed = self.activeDriveRoots([root], token: driveToken).filter { self.plannedRoots.contains($0) }
                         guard !allowed.isEmpty else { return }
                         self.driveIdentities[root] = identity
+                        if durable {
+                            let age = max(0, Date().timeIntervalSince1970 - snapshot.header.savedAt)
+                            self.driveCacheGate.noteJournaledCache(root: root, bytes: cacheBytes,
+                                                                  savedAt: ProcessInfo.processInfo.systemUptime - age)
+                        }
                         // 大盘直接接管已经分区的快照，只复制较小的一侧。缓存恢复不再枚举全部正文属性。
                         if !remaining.isEmpty { remaining = remaining.filter { snapshot.folders[$0] == nil } }
                         self.folders.adopt(&snapshot.folders)
@@ -1760,6 +1773,13 @@ final class FileIndex: ObservableObject {
                 !self.isCurrentScan(gen) || self.driveRootTokens.withLock { $0.byRoot[root] != token }
             }
             if cache.save(root: root, identity: identity, eventID: eventID, index: snapshot, isCancelled: cancelled) {
+                if identity.fseventsUUID != nil && eventID > 0 {
+                    let size = cache.storedSize(for: identity.volumeID)
+                    self.queue.async {
+                        guard !cancelled() else { return }
+                        self.driveCacheGate.noteJournaledCache(root: root, bytes: size, savedAt: ProcessInfo.processInfo.systemUptime)
+                    }
+                }
                 Log.app.notice("文件索引：已保存外接盘缓存，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
             }
         }
