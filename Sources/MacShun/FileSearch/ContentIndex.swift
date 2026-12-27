@@ -1161,11 +1161,7 @@ final class ContentIndex: ObservableObject {
         searchQueue.async {
             guard !cancelled.get() else { return }
             let parsed = FileMatcher.Query(query).resolvingScopedDirectory(in: nil)
-            guard let match = Self.matchExpression(for: parsed.contentText) else {
-                DispatchQueue.main.async { if !cancelled.get() { completion([]) } }
-                return
-            }
-            let hits = self.runSearch(match, query: parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: cancelled)
+            let hits = self.searchBranches(parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: cancelled)
             DispatchQueue.main.async { if !cancelled.get() { completion(hits) } }
         }
     }
@@ -1176,9 +1172,43 @@ final class ContentIndex: ObservableObject {
         let roots = searchRoots.get().map { Scope(folder: $0, recursive: true) }
         return searchQueue.sync {
             let parsed = FileMatcher.Query(query).resolvingScopedDirectory(in: nil)
-            guard let match = Self.matchExpression(for: parsed.contentText) else { return [] }
-            return runSearch(match, query: parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: Locked(false))
+            return searchBranches(parsed, roots: roots, within: folder, limit: limit, options: options, cancelled: Locked(false))
         }
+    }
+
+    /// 每组条件共享一个 FTS 游标。等价的过滤器合并为 OR；相同正文表达式只查一次。
+    private struct SearchGroup {
+        var expressions: [String]
+        var filters: [FileSearchFilters]
+        var terms: [String]
+
+        var expression: String {
+            expressions.count == 1 ? expressions[0] : expressions.map { "(" + $0 + ")" }.joined(separator: " OR ")
+        }
+
+        func accepts(_ path: String, metadata: FileSearchMetadata) -> Bool {
+            filters.contains { $0.accepts(metadata) && $0.accepts(fileAt: path) }
+        }
+    }
+
+    private static func searchGroups(_ query: FileMatcher.Query) -> [SearchGroup] {
+        var groups: [SearchGroup] = []
+        for branch in query.branches {
+            guard branch.filters.types.acceptsDocuments,
+                  let expression = matchExpression(for: branch.contentText, terms: branch.isPlainName ? branch.terms : nil)
+            else { continue }
+            if let i = groups.firstIndex(where: { $0.filters == [branch.filters] }) {
+                if !groups[i].expressions.contains(expression) {
+                    groups[i].expressions.append(expression)
+                    groups[i].terms += branch.contentTerms
+                }
+            } else if let i = groups.firstIndex(where: { $0.expressions == [expression] }) {
+                if !groups[i].filters.contains(branch.filters) { groups[i].filters.append(branch.filters) }
+            } else {
+                groups.append(.init(expressions: [expression], filters: [branch.filters], terms: branch.contentTerms))
+            }
+        }
+        return groups
     }
 
     /// 测试用：等到排队的文件都读完（若因写盘失败/高热退避或延迟恢复，则视为当前批次已空闲）
@@ -1257,10 +1287,12 @@ final class ContentIndex: ObservableObject {
         )
     }
 
-    private func runSearch(_ match: String, query: FileMatcher.Query, roots: [Scope], within folder: String?,
-                           limit: Int, options: FileSearchOptions, cancelled: Locked<Bool>) -> [Hit] {
+    private func searchBranches(_ query: FileMatcher.Query, roots: [Scope], within folder: String?, limit: Int,
+                                options: FileSearchOptions, cancelled: Locked<Bool>) -> [Hit] {
         guard !cancelled.get(), !options.foldersOnly else { return [] }
-        let terms = query.contentText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if let folder, let path = query.scopedDirectory, !SearchVolume.contains(path, under: folder) { return [] }
+        let groups = Self.searchGroups(query)
+        guard !groups.isEmpty else { return [] }
         let selectedFolder = (query.scopedDirectory ?? folder).map { Scope(folder: $0, recursive: true) }
         // 若主动进入或直接指定某个排除目录本身（或其子目录），则解除该条排除规则；但在其上级目录搜索时仍跳过排除的子目录。
         let excluded: [String] = {
@@ -1274,56 +1306,81 @@ final class ContentIndex: ObservableObject {
             guard FileManager.default.fileExists(atPath: databasePath) else { return [] }
             reader = SQLiteDatabase(path: databasePath, create: false)
         }
-        // 排序只读主键、路径和属性。确定这一页后才按主键解压摘要需要的正文。
+        // 只为本页结果按路径唯一索引读取压缩正文。
         let ranksByRelevance = options.order == .relevance
-        guard let reader, let statement = reader.prepare("""
-            SELECT docs.id, path, mtime, size FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid
-            WHERE docs_fts MATCH ? \(ranksByRelevance ? "ORDER BY rank" : "")
-            """), let textStatement = reader.prepare("SELECT text FROM docs WHERE id = ?")
-        else {
-            self.reader = nil   // 可能索引还没建好，下次再试
+        guard let reader, let textStatement = reader.prepare("SELECT text FROM docs WHERE path = ?") else {
+            self.reader = nil
             return []
         }
-        // 按相关性顺次取路径，达到「通过筛选」的条数才停。已拔盘或大量同类文件不会挤掉后面的命中。
         reader.observeCancellation(cancelled)
         defer { withExtendedLifetime(cancelled) { reader.observeCancellation(nil) } }
-        statement.bind(1, match)
-        func makeHit(id: Int64, path: String, metadata: FileSearchMetadata?) -> Hit? {
+        var cursors: [(statement: SQLiteStatement, group: SearchGroup)] = []
+        for group in groups {
+            guard !cancelled.get() else { return [] }
+            guard let statement = reader.prepare("""
+                SELECT path, mtime, size FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid
+                WHERE docs_fts MATCH ? \(ranksByRelevance ? "ORDER BY rank" : "")
+                """) else {
+                self.reader = nil
+                return []
+            }
+            statement.bind(1, group.expression)
+            cursors.append((statement, group))
+        }
+
+        func makeHit(path: String, terms: [String], metadata: FileSearchMetadata?) -> Hit? {
             guard !cancelled.get() else { return nil }
             textStatement.reset()
-            textStatement.bind(1, id)
+            textStatement.bind(1, path)
             guard textStatement.step(), let text = Self.decompress(textStatement.data(0)) else { return nil }
             return Hit(path: path, snippet: Self.snippet(in: text, terms: terms), metadata: metadata)
         }
+        // 相关度按游标轮流取下一个有效命中，够一页立即停。显式排序共享排名器，
+        // 仅解压截断后的候选，不为每个分支同时保存一整页的正文与摘要。
         var hits: [Hit] = []
+        var seen = Set<String>()
         var best = BestFileResults(limit: limit, order: options.order)
-        var idByPath: [String: Int64] = [:]
-        while hits.count < limit && !cancelled.get() && statement.step() {
-            let docID = statement.int(0)
-            let path = statement.string(1)
-            guard selectedFolder?.contains(path) != false, directory?.contains(path) != false, query.filters.accepts(fileAt: path),
-                  excluded.isEmpty || !excluded.contains(where: { SearchVolume.contains(path, under: $0) }),
-                  roots.isEmpty || roots.contains(where: { $0.contains(path) }), options.acceptsKind(path, isFolder: false)
-            else { continue }
-            let metadata = FileSearchMetadata(modified: statement.double(2), size: statement.int(3))
-            guard options.accepts(metadata, since: since), query.filters.accepts(metadata) else { continue }
-            if ranksByRelevance {
-                guard FileManager.default.fileExists(atPath: path) else { continue }
-                if let hit = makeHit(id: docID, path: path, metadata: options.showsMetadata ? metadata : nil) { hits.append(hit) }
-            } else {
-                // 先用堆截止阈值剪枝，仅对能进入前 limit 的候选检查文件存在性，避免死记录挤掉有效结果也避免万级刷盘。
-                let candidate = FileSearchResult(path: path, name: (path as NSString).lastPathComponent, isDirectory: false,
-                                                 score: 0, metadata: metadata)
-                guard best.couldAccept(candidate), FileManager.default.fileExists(atPath: path) else { continue }
-                idByPath[path] = docID
-                best.add(candidate)
+        while !cursors.isEmpty {
+            var index = 0
+            while index < cursors.count {
+                guard !cancelled.get() else { return [] }
+                let (statement, group) = cursors[index]
+                var yielded = false
+                while !cancelled.get(), statement.step() {
+                    let path = statement.string(0)
+                    guard selectedFolder?.contains(path) != false, directory?.contains(path) != false,
+                          excluded.isEmpty || !excluded.contains(where: { SearchVolume.contains(path, under: $0) }),
+                          roots.isEmpty || roots.contains(where: { $0.contains(path) }),
+                          options.acceptsKind(path, isFolder: false) else { continue }
+                    let metadata = FileSearchMetadata(modified: statement.double(1), size: statement.int(2))
+                    guard options.accepts(metadata, since: since), group.accepts(path, metadata: metadata) else { continue }
+                    if ranksByRelevance {
+                        guard groups.count == 1 || !seen.contains(path),
+                              FileManager.default.fileExists(atPath: path),
+                              let hit = makeHit(path: path, terms: group.terms, metadata: options.showsMetadata ? metadata : nil)
+                        else { continue }
+                        if groups.count > 1 { seen.insert(path) }
+                        hits.append(hit)
+                        if hits.count == limit { return hits }
+                        yielded = true
+                        break
+                    }
+                    let candidate = FileSearchResult(path: path, name: (path as NSString).lastPathComponent, isDirectory: false,
+                                                     score: 0, metadata: metadata)
+                    guard best.couldAccept(candidate), FileManager.default.fileExists(atPath: path) else { continue }
+                    best.add(candidate)
+                }
+                if yielded { index += 1 } else { cursors.remove(at: index) }
             }
         }
+        guard !cancelled.get() else { return [] }
         if ranksByRelevance { return hits }
-        return best.sorted().compactMap { row in
-            guard let docID = idByPath[row.path] else { return nil }
-            return makeHit(id: docID, path: row.path, metadata: row.metadata)
+        for row in best.sorted() {
+            guard !cancelled.get(), let metadata = row.metadata else { return [] }
+            let terms = groups.count == 1 ? groups[0].terms : groups.filter { $0.accepts(row.path, metadata: metadata) }.flatMap(\.terms)
+            if let hit = makeHit(path: row.path, terms: terms, metadata: metadata) { hits.append(hit) }
         }
+        return hits
     }
 
     // MARK: - 分词和摘要（纯函数，方便测试）
@@ -1394,19 +1451,21 @@ final class ContentIndex: ObservableObject {
 
     /// 把搜索框里的字变成 FTS5 查询：空格分开的每个词都要出现，一个词里的字要连在一起（短语），
     /// 最后是字母或数字时按前缀找（打 “inv” 能找到 “invoice”）。
-    static func matchExpression(for query: String) -> String? {
+    static func matchExpression(for query: String, terms: [FileMatcher.Term]? = nil) -> String? {
         guard qualifies(query) else { return nil }
         var phrases: [String] = []
         func isLetter(_ scalar: Unicode.Scalar) -> Bool { !isCJK(scalar) && CharacterSet.alphanumerics.contains(scalar) }
-        for term in query.split(whereSeparator: { $0.isWhitespace }) {
+        let tokens = terms?.map { ($0.text, $0.isQuoted) }
+            ?? query.split(whereSeparator: { $0.isWhitespace }).map { (String($0), false) }
+        for (term, quoted) in tokens {
             let scalars = Array(term.unicodeScalars)
             let hasCJK = scalars.contains(where: isCJK)
             // 只有一个字母或数字的词太宽（以它开头的词成千上万），搜起来慢，不参与内容搜索；继续打字就有了
-            guard hasCJK || scalars.filter(isLetter).count >= 2 else { continue }
+            guard hasCJK || scalars.filter(isLetter).count >= (quoted ? 1 : 2) else { continue }
             let escaped = ftsText(String(term)).replacingOccurrences(of: "\"", with: "\"\"")
             var phrase = "\"" + escaped + "\""
             // 结尾至少两个字母或数字时按前缀找
-            if scalars.count >= 2, isLetter(scalars[scalars.count - 1]), isLetter(scalars[scalars.count - 2]) {
+            if !quoted, scalars.count >= 2, isLetter(scalars[scalars.count - 1]), isLetter(scalars[scalars.count - 2]) {
                 phrase += " *"
             }
             phrases.append(phrase)
@@ -1451,8 +1510,28 @@ final class ContentIndex: ObservableObject {
         return (cut ? "…" : "") + line.trimmingCharacters(in: .whitespaces)
     }
 
-    /// FTS5 中文短语允许中间夹硬换行或空格；直接 range(of:) 未命中时回退按去空白字序列查找。
+    /// FTS5 的短语可能跨行。英文词之间仍需有分隔，中文单字可跨空白连续匹配。
     static func findAcrossWhitespace(_ term: String, in text: String) -> String.Index? {
+        if term.contains(where: \.isWhitespace) {
+            let words = term.split(whereSeparator: \.isWhitespace).map(String.init)
+            if words.count > 1, let first = words.first {
+                let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+                var start = text.startIndex
+                while start < text.endIndex, let range = text.range(of: first, options: options, range: start..<text.endIndex) {
+                    var cursor = range.upperBound
+                    var matched = true
+                    for word in words.dropFirst() {
+                        let end = cursor
+                        while cursor < text.endIndex && text[cursor].isWhitespace { cursor = text.index(after: cursor) }
+                        guard cursor > end, let next = text.range(of: word, options: options.union(.anchored),
+                                                                 range: cursor..<text.endIndex) else { matched = false; break }
+                        cursor = next.upperBound
+                    }
+                    if matched { return range.lowerBound }
+                    start = text.index(after: range.lowerBound)
+                }
+            }
+        }
         let chars = term.filter { !$0.isWhitespace }
         guard chars.count >= 2, chars.unicodeScalars.contains(where: isCJK), let first = chars.first else { return nil }
         let tail = Array(chars.dropFirst())

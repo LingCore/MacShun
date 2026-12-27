@@ -51,6 +51,22 @@ struct FileSearchTypeCapsule: View {
     }
 }
 
+struct FileSearchSyntaxButton: View {
+    @ObservedObject var model: FileSearchModel
+
+    var body: some View {
+        Button(action: model.onShowSyntaxMenu) {
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.searchPanelTool())
+        .accessibilityLabel(L("搜索语法"))
+        .help(L("搜索语法") + "  ⌘/")
+        .disabled(model.isRenaming)
+    }
+}
+
 struct FileSearchPanelControls: View {
     @ObservedObject var model: FileSearchModel
     let onTop: Bool

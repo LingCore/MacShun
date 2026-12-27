@@ -253,6 +253,9 @@ struct FolderEntries: Equatable {
         // 单独输入点号时只列点号开头的名字，避免把所有带扩展名的文件都列出来。
         let dotNamesOnly = terms.count == 1 && terms[0].bytes == [0x2E]
         let step = max(1, cancelCheckInterval)
+        let filtersNames = filters.filtersNames
+        let acceptsAllTerms = terms.isEmpty && (allowEmpty || !filters.isEmpty)
+        let hasNameConstraint = filters.hasNameConstraint
         // 文件夹含汉字时拼音仍可能命中。若字面相邻字节已确定不存在，跳过没有拼音的条目。
         let onlyPinyin = terms.count == 1 && folderTerms.isEmpty && terms[0].isASCII
             && namePairs & terms[0].namePairs != terms[0].namePairs
@@ -274,16 +277,22 @@ struct FolderEntries: Equatable {
                 i += hasDisplay ? 2 : 1
                 if onlyPinyin && item.pinyinLength == 0 && (display?.pinyinLength ?? 0) == 0 { continue }
                 if dotNamesOnly && (item.nameLength == 0 || buffer[Int(item.nameStart)] != 0x2E) { continue }
-                if !filters.isEmpty {
+                if filtersNames {
                     func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
                         let start = Int(value.lowerStart)
                         return UnsafeBufferPointer(rebasing: buffer[start ..< start + Int(value.lowerLength)])
                     }
-                    guard filters.accepts(lower(item), display: display.map(lower), isDirectory: isDirectory(at: index)) else { continue }
+                    let name = lower(item)
+                    var label = display.map(lower)
+                    if label == nil, !filters.patterns.isEmpty, item.flags & Self.packageFlag != 0,
+                       name.count > 4, name.suffix(4).elementsEqual(".app".utf8) {
+                        label = UnsafeBufferPointer(rebasing: name.dropLast(4))
+                    }
+                    guard filters.accepts(name, display: label, isDirectory: isDirectory(at: index)) else { continue }
                 }
-                if terms.isEmpty && (allowEmpty || !filters.isEmpty) { body(index, 1); continue }
+                if acceptsAllTerms { body(index, 1); continue }
                 let score = FileMatcher.score(query: terms, item: item, display: display, in: buffer, depth: depth,
-                                              folderTerms: folderTerms, matchedExtension: !filters.suffixes.isEmpty)
+                                              folderTerms: folderTerms, matchedExtension: hasNameConstraint)
                 if score > 0 { body(index, score) }
             }
         }
@@ -449,7 +458,10 @@ enum FileMatcher {
         let isDottedSuffix: Bool
         private(set) var pronunciation: [UInt8]?
 
-        init(_ text: String, pronunciation: [UInt8]? = nil) {
+        let isQuoted: Bool
+
+        init(_ text: String, pronunciation: [UInt8]? = nil, isQuoted: Bool = false) {
+            self.isQuoted = isQuoted
             self.text = FolderEntries.matchForm(text, isASCII: text.utf8.allSatisfy { $0 < 0x80 })
             bytes = Array(self.text.utf8)
             namePairs = FolderEntries.pairMask(bytes)
@@ -481,6 +493,20 @@ enum FileMatcher {
             let folder: String
             /// 末尾的 / 明确要求列出子项。否则最后一段是本层的文件名。
             let listsChildren: Bool
+        }
+
+        /// 仅在有独立竖线时保存各分支（包括首个）。所有分支必须共享同一搜索范围。
+        private(set) var alternatives: [Query] = []
+        var branches: [Query] { alternatives.isEmpty ? [self] : alternatives }
+        var needsMetadata: Bool {
+            alternatives.isEmpty ? filters.needsMetadata : alternatives.contains { $0.filters.needsMetadata }
+        }
+        var matchesByName: Bool {
+            alternatives.isEmpty ? terms.isEmpty : alternatives.allSatisfy { $0.terms.isEmpty }
+        }
+        var usesFolderWords: Bool { isPlainName && (terms.count > 1 || filters.hasNameConstraint) }
+        var contentTerms: [String] {
+            isPlainName ? terms.map(\.text) : contentText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         }
 
         let filters: FileSearchFilters
@@ -565,10 +591,24 @@ enum FileMatcher {
             directoryInput = nil
             scopedDirectory = scopedFolder
             pendingScopedPath = nil
-            terms = parsed.tokens.map { Term($0.text) }
+            terms = parsed.tokens.map { Term($0.text, isQuoted: $0.isQuoted) }
             folders = []
             absolutePath = nil
             nameTerms = nil
+            formAlternatives(rest)
+        }
+
+        private mutating func formAlternatives(_ text: String) {
+            guard !isLiteral, text.contains("|") else { return }
+            let parts = FileSearchFilters.alternatives(text)
+            guard !parts.isEmpty else { return }
+            let queries = parts.map { part in
+                scopedDirectory.map { Self(scopedFolder: $0, rest: part) } ?? Self(part)
+            }
+            guard queries.allSatisfy({ $0.isPlainName && $0.scopedDirectory == scopedDirectory
+                && (!$0.terms.isEmpty || !$0.filters.isEmpty) }) else { return }
+            self = queries[0]
+            alternatives = queries
         }
 
         /// 在后台搜索线程解析主线程延后的候选目录作用域。
@@ -607,7 +647,7 @@ enum FileMatcher {
                 scopedDirectory = nil
                 pendingScopedPath = nil
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                terms = trimmed.isEmpty ? [] : [Term(trimmed)]
+                terms = trimmed.isEmpty ? [] : [Term(trimmed, isQuoted: true)]
                 folders = []
                 absolutePath = nil
                 nameTerms = nil
@@ -617,19 +657,7 @@ enum FileMatcher {
             var deferredScoped: (folder: String, rest: String)?
             if !literal, let scoped = Self.splitScopedPath(text, allowDiskStat: !Thread.isMainThread) {
                 if scoped.confirmed {
-                    let parsed = FileSearchFilters.parseTokens(scoped.rest, literal: false)
-                    filters = parsed.filters
-                    contentText = parsed.words
-                    fullName = Term(parsed.words)
-                    isPlainName = true
-                    isLiteral = false
-                    directoryInput = nil
-                    scopedDirectory = scoped.folder
-                    pendingScopedPath = nil
-                    terms = parsed.tokens.map { Term($0.text) }
-                    folders = []
-                    absolutePath = nil
-                    nameTerms = nil
+                    self = Self(scopedFolder: scoped.folder, rest: scoped.rest)
                     return
                 }
                 deferredScoped = (scoped.folder, scoped.rest)
@@ -646,7 +674,8 @@ enum FileMatcher {
                 contentText = parsed.words
                 fullName = Term(parsed.words)
                 directoryInput = nil
-                (terms, folders, absolutePath, nameTerms) = (parsed.tokens.map { Term($0.text) }, [], nil, nil)
+                (terms, folders, absolutePath, nameTerms) = (parsed.tokens.map { Term($0.text, isQuoted: $0.isQuoted) }, [], nil, nil)
+                formAlternatives(text)
                 return
             }
             var endsInSlash = text.hasSuffix("/")
@@ -692,7 +721,7 @@ enum FileMatcher {
                 directoryInput = nil
             }
             nameTerms = !filters.isEmpty || looksAbsolute || query.contains("\\") ? nil : FileMatcher.terms(of: text.replacingOccurrences(of: "/", with: ":"))
-            terms = parsed.tokens.map { Term($0.text) }
+            terms = parsed.tokens.map { Term($0.text, isQuoted: $0.isQuoted) }
             folders = parts.dropLast().map { part in
                 let form = FolderEntries.matchForm(part, isASCII: part.utf8.allSatisfy { $0 < 0x80 })
                 return Set([form] + (FileMatcher.folderAliases[form].map { [$0] } ?? []))
@@ -700,6 +729,12 @@ enum FileMatcher {
         }
 
         func withHomophones() -> Self? {
+            if !alternatives.isEmpty {
+                let spoken = alternatives.compactMap { $0.withHomophones() }
+                guard var first = spoken.first else { return nil }
+                if spoken.count > 1 { first.alternatives = spoken }
+                return first
+            }
             guard isPlainName, !isLiteral, terms.flatMap({ $0.text.filter(Pinyin.isHan) }).count >= 2 else { return nil }
             let spoken = terms.map { term -> Term in
                 guard term.text.contains(where: Pinyin.isHan) else { return term }
@@ -713,7 +748,9 @@ enum FileMatcher {
 
         /// 各个工作线程反复读取词的字节，独立存储避免在每条记录上争用同一引用计数。
         func workerCopy() -> Self {
-            Self(copying: self, terms: terms.map { $0.workerCopy() })
+            var copy = Self(copying: self, terms: terms.map { $0.workerCopy() })
+            if !alternatives.isEmpty { copy.alternatives = alternatives.map { $0.workerCopy() } }
+            return copy
         }
 
         private init(copying query: Self, terms: [Term]) {
@@ -2189,7 +2226,7 @@ final class FileIndex: ObservableObject {
             // 连续滚动时多取一个批次，下一页直接切片。首屏、路径和元数据排序不增加工作量。
             let lookAhead = limit > 61 && limit <= 1801 && limit % 60 == 1 && folder == nil
                 && query.isPlainName && query.scopedDirectory == nil && snapshot.network.isEmpty
-                && !options.needsMetadata && !query.filters.needsMetadata
+                && !options.needsMetadata && !query.needsMetadata
             let search = FileNameSearch(query: query, limit: lookAhead ? limit + 60 : limit, boosts: boosts, preferredFolder: preferred,
                                         within: folder, options: options, network: Array(snapshot.network.values),
                                         excludedFolders: excluded, visibleLimit: lookAhead ? limit : nil)

@@ -80,14 +80,19 @@ final class FileSearchFolder {
             else { return false }
             parent = parent == "/" ? "/" + part : parent + "/" + part
         }
-        return true
+        // 旧快照中的父目录可能已被替换成指向范围外的链接，换根前再用实际路径复核。
+        return containsOnDisk(directory)
+    }
+
+    private func containsOnDisk(_ directory: String) -> Bool {
+        guard let root = physicalRoot, let actual = Self.physicalPath(directory) else { return false }
+        return actual == root || actual.hasPrefix(root == "/" ? "/" : root + "/")
     }
 
     func entries(in directory: String, snapshot: IndexedFolders, isCancelled: () -> Bool) -> FolderEntries? {
         if let entries = snapshot[directory] { return entries }
         // 快照可能刚好赶上父目录被换成链接。临时读盘前再确认实际位置。
-        guard let root = physicalRoot, let actual = Self.physicalPath(directory),
-              actual == root || actual.hasPrefix(root == "/" ? "/" : root + "/") else { return nil }
+        guard containsOnDisk(directory) else { return nil }
         var info = stat()
         guard lstat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
         lock.lock()

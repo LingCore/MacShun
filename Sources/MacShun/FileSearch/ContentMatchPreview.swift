@@ -103,11 +103,11 @@ enum ContentMatchExtractor {
                     if earliestMatch == nil || range.lowerBound < earliestMatch! {
                         earliestMatch = range.lowerBound
                     }
-                } else if let cjkStart = ContentIndex.findAcrossWhitespace(term, in: rawLine) {
+                } else if let alternateStart = ContentIndex.findAcrossWhitespace(term, in: rawLine) {
                     matchedHere.append(term)
                     perTermHits[tIdx] += 1
-                    if earliestMatch == nil || cjkStart < earliestMatch! {
-                        earliestMatch = cjkStart
+                    if earliestMatch == nil || alternateStart < earliestMatch! {
+                        earliestMatch = alternateStart
                     }
                 }
             }
@@ -242,7 +242,7 @@ struct ContentMatchInspectorView: View {
 
     private var highlightTerms: [String] {
         if let term = model.contentInspectorTermFilter { return [term] }
-        return model.contentHighlightTerms
+        return model.contentHighlightTerms(for: result)
     }
 
     var body: some View {

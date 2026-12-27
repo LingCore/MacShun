@@ -22,3 +22,12 @@ extension FileMatcher {
         return map
     }()
 }
+
+extension FileTypeKeywords {
+    /// 搜索词和文件夹别名一样不随界面语言改变。
+    static let aliases = [
+        "文件": "file", "文件夹": "folder", "应用": "app", "应用程序": "app",
+        "文档": "documents", "图片": "pictures", "视频": "videos",
+        "音频": "audio", "压缩包": "archives", "代码": "code",
+    ]
+}

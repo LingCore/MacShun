@@ -324,6 +324,32 @@
 "只列出文字清晰的档位。改动会一直保留，退出 Mac顺 也不会恢复。" = "Only sharp options are listed. Changes stay in effect, even after you quit MacShun.";
 
 /* 文件搜索 */
+"搜索语法" = "Search Syntax";
+"点选后追加到搜索词" = "Choose to append to your search";
+"点选示例，试试搜索" = "Choose an example to try it";
+"“年度 报告”" = "“annual report”";
+"按短语查找" = "Match a phrase";
+"| 总结" = "| summary";
+"报告 | 总结" = "report | summary";
+"满足任一条件" = "Match either condition";
+"!草稿" = "!draft";
+"排除名称中的词" = "Exclude a word from the name";
+"按名称筛选" = "Filter by name";
+"名称开头" = "Starts with";
+"名称结尾" = "Ends with";
+"完整名称" = "Exact name";
+"报告?.*" = "report?.*";
+"问号匹配一个字，星号匹配任意长度" = "? matches one character, * matches any length";
+"按类型筛选" = "Filter by type";
+"指定扩展名" = "Choose extensions";
+"只看文件夹" = "Folders only";
+"只看应用" = "Applications only";
+"图片或视频" = "Images or videos";
+"按修改时间和大小筛选" = "Filter by date modified and size";
+"本月" = "This month";
+"指定月份范围" = "Range of months";
+"大于 10 MB" = "Larger than 10 MB";
+"指定大小范围" = "Size range";
 "文件搜索" = "File Search";
 "重新建立索引" = "Rebuild Index";
 "连按两下 Ctrl 搜文件或系统功能。试试“耳机连不上”或“谁在占内存”。" = "Press Ctrl twice to find files or system features. Try “no sound” or “task manager.”";

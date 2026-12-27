@@ -6,9 +6,18 @@ import Foundation
 /// 目录集合在排名截断之前采集，不能用前一页的路径代替，否则继续输入会漏掉靠后的文件。
 final class FileNameCache {
     struct Key: Equatable {
-        let terms: [String]
-        let fullName: String
-        let filters: FileSearchFilters
+        private struct Branch: Equatable {
+            let terms: [String]
+            let fullName: String
+            let filters: FileSearchFilters
+
+            init(_ q: FileMatcher.Query) {
+                terms = q.terms.map(\.text)
+                fullName = q.fullName.text
+                filters = q.filters
+            }
+        }
+        private let branches: [Branch]
         let options: FileSearchOptions
         let boosts: [String: Double]
         let preferred: String?
@@ -17,12 +26,10 @@ final class FileNameCache {
         init?(_ search: FileNameSearch) {
             let q = search.query
             guard search.network.isEmpty, search.within == nil, q.isPlainName, q.scopedDirectory == nil,
-                  q.directoryInput == nil, q.nameTerms == nil, q.terms.allSatisfy({ $0.pronunciation == nil }),
-                  !q.filters.needsMetadata, !search.options.needsMetadata, search.limit <= 2048,
-                  q.fullName.bytes.count <= 1024 else { return nil }
-            terms = q.terms.map(\.text)
-            fullName = q.fullName.text
-            filters = q.filters
+                  q.directoryInput == nil, q.nameTerms == nil, !q.needsMetadata,
+                  !search.options.needsMetadata, search.limit <= 2048,
+                  q.branches.allSatisfy({ $0.terms.allSatisfy { $0.pronunciation == nil } && $0.fullName.bytes.count <= 1024 }) else { return nil }
+            branches = q.branches.map(Branch.init)
             options = search.options
             boosts = search.boosts
             preferred = search.preferredFolder
@@ -30,7 +37,9 @@ final class FileNameCache {
         }
 
         var prefix: String? {
-            guard terms.count == 1, filters.isEmpty, terms[0] != ".",
+            guard branches.count == 1, let branch = branches.first, branch.filters.isEmpty else { return nil }
+            let terms = branch.terms
+            guard terms.count == 1, terms[0] != ".",
                   terms[0].utf8.allSatisfy({ $0 < 128 }) else { return nil }
             return terms[0]
         }

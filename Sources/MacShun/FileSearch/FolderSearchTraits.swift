@@ -55,8 +55,7 @@ struct FolderSearchWords {
     var isEmpty: Bool { words.isEmpty }
 
     init(_ query: FileMatcher.Query) {
-        let mixed = query.isPlainName && (query.terms.count > 1 || !query.filters.suffixes.isEmpty)
-        words = mixed ? query.terms.map(Word.init) : []
+        words = query.usesFolderWords ? query.terms.map(Word.init) : []
         asksForDotName = query.terms.contains { $0.bytes.first == 0x2E }
             || query.folders.contains { forms in forms.contains { $0.hasPrefix(".") } }
     }

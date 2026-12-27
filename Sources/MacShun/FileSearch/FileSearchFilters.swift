@@ -7,10 +7,14 @@ struct FileSearchFilters: Equatable {
     private(set) var suffixes: [[UInt8]] = []
     private(set) var excluded: [[UInt8]] = []
     private var sizes: [ClosedRange<Int64>] = []
-    private var modifiedSince: Double?
+    private var modified: [Range<Double>] = []
+    private(set) var patterns: [FileNamePattern] = []
+    private(set) var types = FileTypeKeywords()
 
-    var needsMetadata: Bool { !sizes.isEmpty || modifiedSince != nil }
-    var isEmpty: Bool { suffixes.isEmpty && excluded.isEmpty && !needsMetadata }
+    var needsMetadata: Bool { !sizes.isEmpty || !modified.isEmpty }
+    var hasNameConstraint: Bool { !suffixes.isEmpty || patterns.contains { !$0.excluded } }
+    var filtersNames: Bool { !suffixes.isEmpty || !excluded.isEmpty || !patterns.isEmpty || !types.isEmpty }
+    var isEmpty: Bool { !filtersNames && !needsMetadata }
 
     struct Token: Equatable {
         let text: String
@@ -19,7 +23,7 @@ struct FileSearchFilters: Equatable {
 
     /// 按空白拆词，同时保留成对引号内的字面量（跳过内部空格拆分与过滤器解析）。
     /// 未闭合的孤立引号/撇号（如 `James'`）按普通字符保留。
-    static func tokenize(_ text: String) -> [Token] {
+    static func tokenize(_ text: String, onPipe: ((Range<String.Index>) -> Void)? = nil) -> [Token] {
         let pairs: [Character: Character] = ["\"": "\"", "'": "'", "“": "”", "‘": "’"]
         var tokens: [Token] = []
         var i = text.startIndex
@@ -39,9 +43,29 @@ struct FileSearchFilters: Equatable {
             }
             let start = i
             while i < text.endIndex, !text[i].isWhitespace { i = text.index(after: i) }
-            tokens.append(Token(text: String(text[start..<i]), isQuoted: false))
+            let word = text[start..<i]
+            if word == "|" { onPipe?(start..<i) }
+            tokens.append(Token(text: String(word), isQuoted: false))
         }
         return tokens
+    }
+
+    /// 仅单独成词的竖线表示“或”。带引号的短语和扩展名列表都原样留给各分支解析。
+    static func alternatives(_ text: String) -> [String] {
+        guard text.contains("|") else { return [] }
+        var start = text.startIndex
+        var parts: [String] = []
+        _ = tokenize(text) { separator in
+            parts.append(String(text[start..<separator.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
+            start = separator.upperBound
+        }
+        guard !parts.isEmpty else { return [] }
+        parts.append(String(text[start...]).trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !parts.contains(where: \.isEmpty) else { return [] }
+        var seen = Set<String>()
+        let distinct = parts.filter { seen.insert($0).inserted }
+        // 每个独立条件可能占用一个全文索引游标。超长粘贴退回普通查询，避免同时打开过多游标。
+        return distinct.count <= 32 ? distinct : []
     }
 
     /// 未识别或未写完整的条件保留为普通文字。没有条件时保留原来的空格，供全名精确匹配。
@@ -58,7 +82,10 @@ struct FileSearchFilters: Equatable {
             return (text, tokens, filters)
         }
         let rawTokens = tokenize(text)
-        let hasFilterTrigger = rawTokens.contains { !$0.isQuoted && ($0.text.contains("!") || $0.text.contains("*.") || $0.text.contains(":")) }
+        let hasFilterTrigger = rawTokens.contains { token in
+            !token.isQuoted && (token.text.hasPrefix("!") || token.text.hasPrefix("^") || token.text.hasSuffix("$")
+                || token.text.contains("*") || token.text.contains("?") || token.text.contains(":"))
+        }
         guard hasFilterTrigger else {
             let words = rawTokens.contains(where: \.isQuoted) ? rawTokens.map(\.text).joined(separator: " ") : text
             return (words, rawTokens, filters)
@@ -71,27 +98,31 @@ struct FileSearchFilters: Equatable {
             }
             let folded = token.text.precomposedStringWithCanonicalMapping.lowercased()
             if folded.hasPrefix("!"), folded.count > 1 {
-                filters.excluded.append(Array(folded.dropFirst().utf8))
+                let value = String(folded.dropFirst())
+                if let pattern = FileNamePattern(value, excluded: true) { filters.patterns.append(pattern) }
+                else { filters.excluded.append(Array(value.utf8)) }
                 continue
             }
             if folded.hasPrefix("size:"), let size = sizeRange(folded.dropFirst(5)) {
                 filters.sizes.append(size)
                 continue
             }
-            if folded.hasPrefix("dm:"), let since = modificationStart(folded.dropFirst(3)) {
-                filters.modifiedSince = max(filters.modifiedSince ?? since, since)
+            if folded.hasPrefix("dm:"), let range = FileSearchDate.range(folded.dropFirst(3)) {
+                filters.modified.append(range)
                 continue
             }
+            if filters.types.consume(folded) { continue }
             let extensions: [Substring]
-            if folded.hasPrefix("*.") {
+            if folded.hasPrefix("*."), validExtension(folded.dropFirst(2)) {
                 extensions = [folded.dropFirst(2)]
             } else if folded.hasPrefix("ext:") {
-                extensions = folded.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false)
+                extensions = folded.dropFirst(4).split(omittingEmptySubsequences: false) { $0 == "," || $0 == "|" }
+                guard extensions.allSatisfy(validExtension) else { kept.append(token); continue }
             } else {
-                kept.append(token)
+                if let pattern = FileNamePattern(folded, excluded: false) { filters.patterns.append(pattern) }
+                else { kept.append(token) }
                 continue
             }
-            guard !extensions.isEmpty, extensions.allSatisfy(validExtension) else { kept.append(token); continue }
             for ext in extensions {
                 let suffix = Array(("." + ext).utf8)
                 if !filters.suffixes.contains(suffix) { filters.suffixes.append(suffix) }
@@ -102,14 +133,39 @@ struct FileSearchFilters: Equatable {
     }
 
     func accepts(_ metadata: FileSearchMetadata?) -> Bool {
-        if let modifiedSince, metadata.map({ $0.modified >= modifiedSince }) != true { return false }
+        if !modified.isEmpty {
+            guard let metadata, modified.allSatisfy({ $0.contains(metadata.modified) }) else { return false }
+        }
         return sizes.isEmpty || metadata?.size.map { size in sizes.allSatisfy { $0.contains(size) } } == true
     }
 
     private static func sizeRange(_ expression: Substring) -> ClosedRange<Int64>? {
+        // 与 Win 顺相同，大小档的上界不包含在内，显式范围的两端则都包含。
+        switch expression {
+        case "empty": return 0...0
+        case "tiny": return 0...10_239
+        case "small": return 10_240...102_399
+        case "medium": return 102_400...1_048_575
+        case "large": return 1_048_576...16_777_215
+        case "huge": return 16_777_216...134_217_727
+        case "gigantic": return 134_217_728...Int64.max
+        default: break
+        }
+        if let dots = expression.range(of: "..") {
+            guard let lower = comparisonRange(expression[..<dots.lowerBound], forced: ">=")?.lowerBound,
+                  let upper = comparisonRange(expression[dots.upperBound...], forced: "<=")?.upperBound,
+                  lower <= upper else { return nil }
+            return lower...upper
+        }
+        return comparisonRange(expression)
+    }
+
+    private static func comparisonRange(_ expression: Substring, forced: String? = nil) -> ClosedRange<Int64>? {
         let comparisons = [">=", "<=", ">", "<", "="]
-        let comparison = comparisons.first { expression.hasPrefix($0) } ?? "="
-        let value = expression.dropFirst(expression.hasPrefix(comparison) ? comparison.count : 0)
+        let prefix = comparisons.first { expression.hasPrefix($0) }
+        guard forced == nil || prefix == nil else { return nil }
+        let comparison = forced ?? prefix ?? "="
+        let value = expression.dropFirst(prefix?.count ?? 0)
         let units: [(String, Double)] = [("kb", 1_024), ("mb", 1_048_576), ("gb", 1_073_741_824), ("tb", 1_099_511_627_776), ("b", 1)]
         let unit = units.first { value.hasSuffix($0.0) }
         guard let quantity = Double(value.dropLast(unit?.0.count ?? 0)), quantity >= 0 else { return nil }
@@ -124,17 +180,6 @@ struct FileSearchFilters: Equatable {
         }
     }
 
-    private static func modificationStart(_ expression: Substring) -> Double? {
-        let now = Date()
-        switch expression {
-        case "today": return FileSearchModified.today.since(now)
-        case "thisyear": return FileSearchModified.year.since(now)
-        default:
-            guard expression.last == "d", let days = Int(expression.dropLast()), (1 ... 36_500).contains(days) else { return nil }
-            return Calendar.current.date(byAdding: .day, value: -days, to: now)?.timeIntervalSince1970
-        }
-    }
-
     private static func validExtension(_ ext: Substring) -> Bool {
         !ext.isEmpty && ext.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { part in
             !part.isEmpty && part.allSatisfy { $0.isLetter || $0.isNumber || "_+-".contains($0) }
@@ -146,13 +191,18 @@ struct FileSearchFilters: Equatable {
             guard !isDirectory, suffixes.contains(where: { name.count > $0.count && name.suffix($0.count).elementsEqual($0) })
             else { return false }
         }
+        if !types.isEmpty && !types.accepts(name, isDirectory: isDirectory) { return false }
+        for pattern in patterns {
+            let matches = pattern.matches(name) || display.map(pattern.matches) == true
+            if matches == pattern.excluded { return false }
+        }
         return !excluded.contains { word in
             FileMatcher.find(word, in: name) != nil || display.map { FileMatcher.find(word, in: $0) != nil } == true
         }
     }
 
     func accepts(fileAt path: String) -> Bool {
-        guard !suffixes.isEmpty || !excluded.isEmpty else { return true }
+        guard filtersNames else { return true }
         let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
         return Array(name.utf8).withUnsafeBufferPointer { accepts($0, isDirectory: false) }
     }

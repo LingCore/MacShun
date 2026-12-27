@@ -43,14 +43,23 @@ struct FileNameSearch {
 
     private func isExcluded(_ path: String) -> Bool {
         guard !excludedFolders.isEmpty else { return false }
-        return excludedFolders.contains { SearchVolume.contains(path, under: $0) }
+        let scope = query.scopedDirectory ?? within?.path
+        return excludedFolders.contains { excluded in
+            SearchVolume.contains(path, under: excluded) && scope.map { SearchVolume.contains($0, under: excluded) } != true
+        }
     }
 
     private func matchingPage(in folders: IndexedFolders, cache: FileNameCache? = nil, isCancelled: () -> Bool) -> Page? {
         guard !isCancelled() else { return nil }
         let effectiveWithin: FileSearchFolder?
         if let scoped = query.scopedDirectory {
-            if let within, !within.includes(scoped) { return Page(results: [], directory: .outsideFolder) }
+            if let within {
+                guard within.includes(scoped) else { return Page(results: [], directory: .outsideFolder) }
+                if scoped != within.path, networkSnapshot(for: scoped) == nil,
+                   !within.canBrowse(scoped, in: folders, isCancelled: isCancelled) {
+                    return isCancelled() ? nil : Page(results: [], directory: .unavailable)
+                }
+            }
             effectiveWithin = FileSearchFolder(path: scoped)
         } else {
             effectiveWithin = within
@@ -60,7 +69,7 @@ struct FileNameSearch {
             return Page(results: [], directory: .unavailable)
         }
         let since = options.modified.since(Date())
-        let words = FolderSearchWords(query)
+        let words = query.branches.map(FolderSearchWords.init)
         let emptyQuery = query.terms.isEmpty && query.filters.isEmpty && query.directoryInput == nil
             && !options.hasFilters && !options.recursive
         var input = query.directoryInput
@@ -113,8 +122,9 @@ struct FileNameSearch {
                           folderMaxBoost: boostedFolders[directory] ?? 0, isCancelled: isCancelled)
                 }
                 guard !isCancelled() else { return nil }
-                return Page(results: finish(&best, preferPath: snapshot == nil && within == nil && !input.listsChildren,
-                                            since: since), directory: .listing)
+                guard let rows = finish(&best, preferPath: snapshot == nil && within == nil && !input.listsChildren,
+                                        since: since, isCancelled: isCancelled) else { return nil }
+                return Page(results: rows, directory: .listing)
             }
             if snapshot != nil { return Page(results: [], directory: .unavailable) }
             if within != nil { return Page(results: [], directory: .unavailable) }
@@ -129,7 +139,7 @@ struct FileNameSearch {
             }
             // 复制的路径若包含已改名的上级，继续按原来的方式找同名文件。
         }
-        var best = BestFileResults(limit: limit, byName: query.terms.isEmpty, order: options.order)
+        var best = BestFileResults(limit: limit, byName: query.matchesByName, order: options.order)
         if let within = effectiveWithin {
             var pending = [within.path]
             var partial = false
@@ -153,7 +163,8 @@ struct FileNameSearch {
                     pending.append(Self.child(entries.name(at: i), in: folder))
                 }
             }
-            return Page(results: finish(&best, preferPath: false, since: since), directory: partial ? .partial : nil)
+            guard let rows = finish(&best, preferPath: false, since: since, isCancelled: isCancelled) else { return nil }
+            return Page(results: rows, directory: partial ? .partial : nil)
         }
         let key = cache.flatMap { _ in FileNameCache.Key(self) }
         let prior = key.flatMap { cache?.lookup($0, limit: visibleLimit ?? limit, in: folders) }
@@ -168,8 +179,8 @@ struct FileNameSearch {
         }
         // 连续翻页时按倍数扩展已排好序的候选，首屏不增加工作量。只给请求的行读取展示属性。
         let rankedLimit = key != nil && visibleLimit != nil && limit > 181 ? min(2048, limit * 2) : limit
-        if rankedLimit > limit { best = BestFileResults(limit: rankedLimit, byName: query.terms.isEmpty, order: options.order) }
-        let attributes = network.isEmpty && (options.needsMetadata || query.filters.needsMetadata) ? cache?.attributes : nil
+        if rankedLimit > limit { best = BestFileResults(limit: rankedLimit, byName: query.matchesByName, order: options.order) }
+        let attributes = network.isEmpty && (options.needsMetadata || query.needsMetadata) ? cache?.attributes : nil
         attributes?.prepare(for: folders.version)
         let allowed = prior?.directories
         // 缩小到少数目录后，直接按键取候选，避免在几十万个目录中逐个检查 Set。
@@ -185,7 +196,7 @@ struct FileNameSearch {
             let matcher = Self(query: workers > 1 ? query.workerCopy() : query, limit: limit, boosts: boosts,
                                preferredFolder: preferredFolder, within: within, options: options, network: network,
                                excludedFolders: excludedFolders)
-            var local = BestFileResults(limit: rankedLimit, byName: query.terms.isEmpty, order: options.order)
+            var local = BestFileResults(limit: rankedLimit, byName: query.matchesByName, order: options.order)
             var matches = Set<String>()
             func visit(_ folder: String, _ entries: FolderEntries) {
                 if matcher.isExcluded(folder) { return }
@@ -237,8 +248,8 @@ struct FileNameSearch {
         }
         guard !isCancelled() else { return nil }
         best.mergeSorted(partials.get())
-        let page = Page(results: finish(&best, preferPath: true, since: since))
-        guard !isCancelled() else { return nil }
+        guard let rows = finish(&best, preferPath: true, since: since, isCancelled: isCancelled) else { return nil }
+        let page = Page(results: rows)
         if let key {
             cache?.save(.init(key: key, limit: rankedLimit, rows: page.results, directories: directoryHits.get()))
         }
@@ -246,9 +257,26 @@ struct FileNameSearch {
     }
 
     @discardableResult
-    private func match(_ entries: FolderEntries, in folder: String, words: FolderSearchWords, using best: inout BestFileResults, direct: Bool,
+    private func match(_ entries: FolderEntries, in folder: String, words: [FolderSearchWords], using best: inout BestFileResults, direct: Bool,
                        since: Double?, folderMaxBoost: Double, itemRange: Range<Int>? = nil,
                        attributes: FileAttributeCache? = nil, isCancelled: () -> Bool) -> Bool {
+        // 目录只遍历一次。各分支独立筛选，沿用同一个排名与路径去重器。
+        if query.alternatives.isEmpty {
+            return matchOne(query, entries, in: folder, words: words[0], using: &best, direct: direct, since: since,
+                            folderMaxBoost: folderMaxBoost, itemRange: itemRange, attributes: attributes, isCancelled: isCancelled)
+        }
+        var found = false
+        for i in query.alternatives.indices {
+            if i > 0 && i.isMultiple(of: 4) && isCancelled() { return false }
+            if matchOne(query.alternatives[i], entries, in: folder, words: words[i], using: &best, direct: direct, since: since,
+                        folderMaxBoost: folderMaxBoost, itemRange: itemRange, attributes: attributes, isCancelled: isCancelled) { found = true }
+        }
+        return found
+    }
+
+    private func matchOne(_ query: FileMatcher.Query, _ entries: FolderEntries, in folder: String, words: FolderSearchWords,
+                          using best: inout BestFileResults, direct: Bool, since: Double?, folderMaxBoost: Double,
+                          itemRange: Range<Int>?, attributes: FileAttributeCache?, isCancelled: () -> Bool) -> Bool {
         var matched = false
         if words.isEmpty, query.nameTerms == nil, !query.terms.isEmpty, !query.terms.allSatisfy(entries.mightMatch) { return false }
         // 目录排序只和当前截止目录比较一次。跳过的目录仍放进前缀缓存的候选超集。
@@ -292,7 +320,7 @@ struct FileNameSearch {
             if exact { hit.nameRank = folder == preferredFolder ? .exactInFinder : .exact }
             if options.order.ordersByFolder { hit.sortFolder = folder }
             if acceptsAll { best.add(hit); return }
-            let candidate = accepted(hit, since: since) {
+            let candidate = accepted(hit, filters: query.filters, since: since) {
                 guard attributes != nil else { return metadata(for: path) }
                 if let cached = saved[i] { return cached }
                 let value = FileSearchMetadata.read(path)
@@ -316,19 +344,20 @@ struct FileNameSearch {
     }
 
     private func accepted(_ result: FileSearchResult, since: Double?) -> FileSearchResult? {
-        accepted(result, since: since) { metadata(for: result.path) }
+        accepted(result, filters: query.filters, since: since) { metadata(for: result.path) }
     }
 
-    private func accepted(_ result: FileSearchResult, since: Double?, read: () -> FileSearchMetadata?) -> FileSearchResult? {
+    private func accepted(_ result: FileSearchResult, filters: FileSearchFilters, since: Double?, read: () -> FileSearchMetadata?) -> FileSearchResult? {
         guard options.acceptsKind(result.path, isFolder: result.isDirectory && !result.path.hasSuffix(".app")) else { return nil }
-        if !options.needsMetadata && !query.filters.needsMetadata { return result }
+        if !options.needsMetadata && !filters.needsMetadata { return result }
         var result = result
         result.metadata = read()
-        guard options.accepts(result.metadata, since: since), query.filters.accepts(result.metadata) else { return nil }
+        guard options.accepts(result.metadata, since: since), filters.accepts(result.metadata) else { return nil }
         return result
     }
 
-    private func finish(_ best: inout BestFileResults, preferPath: Bool, since: Double?) -> [FileSearchResult] {
+    private func finish(_ best: inout BestFileResults, preferPath: Bool, since: Double?, isCancelled: () -> Bool) -> [FileSearchResult]? {
+        guard !isCancelled() else { return nil }
         var rows = best.sorted()
         if options.order.ordersByFolder { for i in rows.indices { rows[i].sortFolder = nil } }
         if preferPath, let path = query.absolutePath {
@@ -339,10 +368,13 @@ struct FileNameSearch {
                 rows = Array(matches.prefix(limit))
             }
         }
-        if options.showsMetadata && !options.needsMetadata && !query.filters.needsMetadata {
-            for index in rows.indices.prefix(limit) { rows[index].metadata = metadata(for: rows[index].path) }
+        if options.showsMetadata && !options.needsMetadata {
+            for index in rows.indices.prefix(limit) {
+                if index.isMultiple(of: 32), isCancelled() { return nil }
+                if rows[index].metadata == nil { rows[index].metadata = metadata(for: rows[index].path) }
+            }
         }
-        return rows
+        return isCancelled() ? nil : rows
     }
 
     private func networkSnapshot(for path: String) -> NetworkSearchSnapshot? {

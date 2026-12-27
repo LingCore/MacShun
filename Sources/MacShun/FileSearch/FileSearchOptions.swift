@@ -136,6 +136,7 @@ enum FileSearchKind: String, CaseIterable, Codable {
         }
     }
 
+    private static let pdfExtensions: Set<String> = ["pdf"]
     private static let documentExtensions: Set<String> = [
         "pdf", "doc", "docx", "wps", "odt", "rtf", "pages", "txt", "md", "markdown",
         "xls", "xlsx", "et", "ods", "numbers", "csv", "tsv", "ppt", "pptx", "dps", "odp", "key", "epub",
@@ -149,16 +150,19 @@ enum FileSearchKind: String, CaseIterable, Codable {
     func accepts(_ path: String, isFolder: Bool) -> Bool {
         if self == .any { return true }
         if isFolder { return self == .folders }
-        let ext = (path as NSString).pathExtension.lowercased()
+        return extensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    var extensions: Set<String> {
         switch self {
-        case .any, .folders: return false
-        case .documents: return Self.documentExtensions.contains(ext)
-        case .pdf: return ext == "pdf"
-        case .images: return Self.imageExtensions.contains(ext)
-        case .video: return Self.videoExtensions.contains(ext)
-        case .audio: return Self.audioExtensions.contains(ext)
-        case .archives: return Self.archiveExtensions.contains(ext)
-        case .code: return Self.codeExtensions.contains(ext)
+        case .any, .folders: return []
+        case .documents: return Self.documentExtensions
+        case .pdf: return Self.pdfExtensions
+        case .images: return Self.imageExtensions
+        case .video: return Self.videoExtensions
+        case .audio: return Self.audioExtensions
+        case .archives: return Self.archiveExtensions
+        case .code: return Self.codeExtensions
         }
     }
 }

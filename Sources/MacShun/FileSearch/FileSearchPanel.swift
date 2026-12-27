@@ -444,7 +444,8 @@ final class FileSearchController {
             else { NSSound.beep() }
         }
         model.onClose = { [weak self] in self?.hide() }
-        model.onShowResultMenu = { [weak self] in self?.showResultMenu() }
+        model.onShowResultMenu = { [weak self] in self?.showPanelMenu(syntax: false) }
+        model.onShowSyntaxMenu = { [weak self] in self?.showPanelMenu(syntax: true) }
         model.onChooseFolder = { [weak self] in self?.chooseFolder() }
         model.onAddLocation = { [weak self] path in
             guard let self else { return }
@@ -531,17 +532,18 @@ final class FileSearchController {
         return panel
     }
 
-    private func showResultMenu() {
+    private func showPanelMenu(syntax: Bool) {
         guard !showingModal, panel.isKeyWindow, let view = panel.contentView,
               (panel.firstResponder as? NSTextView)?.hasMarkedText() != true,
-              let menu = model.contextMenuForSelection() else { return }
+              let menu = syntax ? model.syntaxMenu() : model.contextMenuForSelection() else { return }
         let point: NSPoint
         if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.window === panel {
             point = view.convert(event.locationInWindow, from: nil)
         } else {
             let inset = FileSearchView.margin + 12
-            point = NSPoint(x: view.bounds.minX + inset,
-                            y: view.isFlipped ? view.bounds.maxY - inset : view.bounds.minY + inset)
+            let fromTop = FileSearchView.margin + FileSearchView.inputHeaderHeight(expanded: model.isExpanded)
+            let y = syntax ? fromTop : view.bounds.height - inset
+            point = NSPoint(x: view.bounds.minX + inset, y: view.isFlipped ? view.bounds.minY + y : view.bounds.maxY - y)
         }
         showingModal = true
         menu.popUp(positioning: nil, at: point, in: view)
@@ -1268,7 +1270,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     private func updateFeatures() {
-        featureResults = keywordFolder == nil && keywordTarget == nil && includesSystemFeatures && effectiveScope != .contents && parsedQuery.isPlainName && parsedQuery.filters.isEmpty
+        featureResults = keywordFolder == nil && keywordTarget == nil && includesSystemFeatures && effectiveScope != .contents && parsedQuery.isPlainName && parsedQuery.alternatives.isEmpty && parsedQuery.filters.isEmpty
             && (!hasPanelFilters || effectiveScope == .system)
             ? SystemFeature.search(query, browse: effectiveScope == .system) : []
     }
@@ -1321,13 +1323,14 @@ final class FileSearchModel: ObservableObject {
                 pendingStaleClear = nil
                 pendingIndexRefresh?.cancel()
                 pendingIndexRefresh = nil
-                // 临时文件夹（包括整块外接盘）可能仍在递归枚举，关闭后必须立即让出搜索队列。
-                if searchFolder != nil || parsedQuery.scopedDirectory != nil || parsedQuery.pendingScopedPath != nil {
-                    activeNameSearch?.set(true)
-                    activeNameSearch = nil
-                    namesNeedRefresh = false
-                }
+                // 关闭后停止全局属性读取和临时目录枚举。切词时暂留的上一批结果不能带到下次打开。
+                let showingStaleRows = waitingForNames || (searchingContent && contentResultsQuery != query)
+                activeNameSearch?.set(true)
+                activeNameSearch = nil
+                namesNeedRefresh = false
                 invalidateContentSearch()
+                searchingContent = false
+                if showingStaleRows { merge(resetSelection: false) }
                 restoreFolderSelection = nil
                 iconCache.removeAllObjects()
                 thumbnailCache.clear()
@@ -1354,6 +1357,7 @@ final class FileSearchModel: ObservableObject {
     var onFeature: (SystemFeature) -> Void = { _ in }
     var onClose: () -> Void = {}
     var onShowResultMenu: () -> Void = {}
+    var onShowSyntaxMenu: () -> Void = {}
     var onChooseFolder: () -> Void = {}
     var onAddLocation: (String) -> Void = { _ in }
     var onEditKeyword: (PinnedSearchFolder) -> Void = { _ in }
@@ -1530,20 +1534,31 @@ final class FileSearchModel: ObservableObject {
 
     /// 只看内容时，打的字太少还不会搜
     var needsLongerQuery: Bool {
-        effectiveScope == .contents && !query.trimmingCharacters(in: .whitespaces).isEmpty && !ContentIndex.qualifies(parsedQuery.contentText)
+        effectiveScope == .contents && !query.trimmingCharacters(in: .whitespaces).isEmpty && !parsedQuery.branches.contains { ContentIndex.qualifies($0.contentText) }
     }
 
-    var hasOnlyFileFilters: Bool { !parsedQuery.filters.isEmpty && parsedQuery.terms.isEmpty }
+    var hasOnlyFileFilters: Bool { !parsedQuery.filters.isEmpty && parsedQuery.matchesByName }
 
     var nameHighlightTerms: [String] {
-        parsedQuery.directoryInput?.listsChildren == true ? [] : parsedQuery.terms.map(\.text)
+        guard parsedQuery.directoryInput?.listsChildren != true else { return [] }
+        return parsedQuery.branches.flatMap { branch in
+            branch.terms.map(\.text) + branch.filters.patterns.flatMap(\.highlights)
+        }
     }
 
     var folderHighlightTerms: [String] {
-        parsedQuery.isPlainName && (parsedQuery.terms.count > 1 || !parsedQuery.filters.suffixes.isEmpty) ? nameHighlightTerms : []
+        parsedQuery.branches.filter(\.usesFolderWords).flatMap { $0.terms.map(\.text) }
     }
 
-    var contentHighlightTerms: [String] { parsedQuery.contentText.split(whereSeparator: { $0.isWhitespace }).map(String.init) }
+    var contentHighlightTerms: [String] { parsedQuery.branches.flatMap(\.contentTerms) }
+
+    func contentHighlightTerms(for result: FileSearchResult) -> [String] {
+        if parsedQuery.alternatives.isEmpty { return parsedQuery.contentTerms }
+        return parsedQuery.alternatives.filter {
+            $0.filters.types.acceptsDocuments && $0.filters.accepts(fileAt: result.path)
+                && (result.metadata == nil || $0.filters.accepts(result.metadata))
+        }.flatMap(\.contentTerms)
+    }
 
     /// Tab、Shift+Tab 切换范围
     func cycleScope(reverse: Bool) {
@@ -1980,7 +1995,7 @@ final class FileSearchModel: ObservableObject {
             return
         }
         guard showsContentInspector else { return }
-        let terms = contentHighlightTerms
+        let terms = contentHighlightTerms(for: result)
         guard !terms.isEmpty, !result.isDirectory else {
             contentMatches = nil
             contentInspectorMatchIndex = 0
@@ -2120,7 +2135,7 @@ final class FileSearchModel: ObservableObject {
         // 自动滚动时逐步增大批次，减少长列表重排。手动、正文和临时目录仍只取一页。
         let continuous = !refocus && needsNames && !needsContents && searchFolder == nil
             && parsedQuery.isPlainName && parsedQuery.scopedDirectory == nil && !searchOptions.needsMetadata
-            && !parsedQuery.filters.needsMetadata
+            && !parsedQuery.needsMetadata
         pageLimit += continuous ? min(pageLimit, Self.pageSize * 4) : Self.pageSize
         if needsNames { searchNames(resetSelection: false) }
         if needsContents { scheduleContentSearch() }
@@ -2362,7 +2377,7 @@ final class FileSearchModel: ObservableObject {
 
     var canSearchCurrentContent: Bool {
         searchesTextForQuery && !hasConflictingFolders && !appliedPanelOptions.foldersOnly
-            && ContentIndex.qualifies(parsedQuery.contentText)
+            && parsedQuery.branches.contains { $0.filters.types.acceptsDocuments && ContentIndex.qualifies($0.contentText) }
     }
 
     /// 内容搜索稍等一下再发（打字很快时只搜最后一次），旧的结果先留着，新的来了再换，免得列表一闪一闪。
@@ -2447,7 +2462,7 @@ final class FileSearchModel: ObservableObject {
         }
         let dialogAugmentedNames: [FileSearchResult] = {
             guard keywordFolder == nil && inFileDialog && !showsHomeFolders && !nameHighlightTerms.isEmpty,
-                  folder == nil, filterFolder == nil, parsedQuery.filters.isEmpty,
+                  folder == nil, filterFolder == nil, parsedQuery.alternatives.isEmpty, parsedQuery.filters.isEmpty,
                   panelOptions.kinds.isEmpty, panelOptions.modified == .any, panelOptions.size == .any else { return rawNamesFound }
             var existing = Set(rawNamesFound.map(\.path))
             var extras: [FileSearchResult] = []
@@ -2582,6 +2597,10 @@ final class FileSearchModel: ObservableObject {
             if !isPreviewing, recallQueryHistory(older: event.keyCode == KeyCode.upArrow) {
                 return true
             }
+        }
+        if modifiers == .command, event.keyCode == KeyCode.slash, effectiveScope != .system, !isPreviewing {
+            if !event.isARepeat { onShowSyntaxMenu() }
+            return true
         }
         if modifiers.isEmpty && event.keyCode == KeyCode.f2 {
             if !inFileDialog && !isPreviewing && selectedResult != nil {
@@ -3240,11 +3259,13 @@ struct FileSearchView: View {
             let showsFileTools = expanded && model.effectiveScope != .system
             let showsInspectorTool = model.searchesContent && geometry.size.width >= Self.sidebarBreakpoint
             let extraToolWidth: CGFloat = showsFileTools
-                ? CGFloat((model.canUseGalleryView ? 32 : 0) + (showsInspectorTool ? 32 : 0))
+                ? CGFloat((model.canUseGalleryView ? 32 : 0) + (showsInspectorTool ? 32 : 0) + 32)
                 : 0
             let iconThreshold: CGFloat = (showsFileTools ? 535 : (expanded ? 470 : 400)) + extraToolWidth
             let fullThreshold: CGFloat = (showsFileTools ? 710 : 590) + extraToolWidth
-            let scopePresentation: ScopePicker.Presentation = if geometry.size.width < iconThreshold {
+            let scopePresentation: ScopePicker.Presentation = if expanded && geometry.size.width < 535 {
+                .menu
+            } else if geometry.size.width < iconThreshold {
                 .icons
             } else if expanded && geometry.size.width >= fullThreshold {
                 .fullTitles
@@ -3262,7 +3283,7 @@ struct FileSearchView: View {
                     .overlay { FileSearchDragRegion(toggle: model.toggleExpanded) }
                 SearchField(
                     text: $model.query,
-                    placeholder: showsFileTools && scopePresentation == .icons ? L("搜索") : placeholder,
+                    placeholder: showsFileTools && (scopePresentation == .icons || scopePresentation == .menu) ? L("搜索") : placeholder,
                     focusToken: model.focusToken,
                     selectAllToken: model.selectAllToken,
                     fontSize: 20,
@@ -3346,6 +3367,7 @@ struct FileSearchView: View {
         let visible = model.showsPanelFilters
         let title = visible ? L("隐藏筛选") : L("显示筛选")
         return HStack(spacing: tight ? 2 : 4) {
+            FileSearchSyntaxButton(model: model)
             if model.canUseGalleryView {
                 let isGallery = model.expandedViewMode == .gallery
                 let modeHelp = isGallery ? L("切换到列表视图（⌘1）") : L("切换到图片画廊视图（⌘2）")
@@ -3653,7 +3675,7 @@ struct FileSearchView: View {
             wasOpened: model.history?.hasOpened(result.path) == true && !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             nameHighlightTerms: model.nameHighlightTerms,
             folderHighlightTerms: model.folderHighlightTerms,
-            contentHighlightTerms: model.contentHighlightTerms,
+            contentHighlightTerms: result.snippet == nil ? [] : model.contentHighlightTerms(for: result),
             compact: compact,
             columns: columns
         )
@@ -4510,7 +4532,7 @@ struct ContextMenuArea: NSViewRepresentable {
 
 /// 搜索框右边的范围选择器。
 private struct ScopePicker: View {
-    enum Presentation { case fullTitles, shortTitles, icons }
+    enum Presentation { case fullTitles, shortTitles, icons, menu }
 
     let selection: FileSearchScope
     let scopes: [FileSearchScope]
@@ -4519,6 +4541,27 @@ private struct ScopePicker: View {
     let choose: (FileSearchScope) -> Void
 
     var body: some View {
+        if presentation == .menu {
+            let title = selection.title(inFolder: inFolder)
+            Menu {
+                Picker(L("搜索范围"), selection: Binding(get: { selection }, set: choose)) {
+                    ForEach(scopes) { scope in Text(scope.title(inFolder: inFolder)).tag(scope) }
+                }
+            } label: {
+                label(for: selection, title: title)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(L("搜索范围"))
+            .accessibilityValue(title)
+            .help(L("搜索范围") + " · " + title + "  Tab")
+        } else { buttons }
+    }
+
+    private var buttons: some View {
         HStack(spacing: 2) {
             ForEach(scopes) { scope in
                 let selected = scope == selection
@@ -4550,7 +4593,7 @@ private struct ScopePicker: View {
     }
 
     @ViewBuilder private func label(for scope: FileSearchScope, title: String) -> some View {
-        if presentation == .icons {
+        if presentation == .icons || presentation == .menu {
             let symbol = switch scope {
             case .all: "square.grid.2x2"
             case .files: "folder"
