@@ -100,11 +100,19 @@ struct ClipboardScrollingTests {
         }
 
         model.move(direction * (model.results.count - 1))
+        layoutNow(host)
+        try #require(model.rowState.visibleIDs.contains(last.id))
+        let firstAfterJump = try #require(model.results.first { model.rowState.visibleIDs.contains($0.id) })
+        pastedID = nil
+        model.pasteVisibleRow(1)
+        #expect(pastedID == firstAfterJump.id)
         try await settle()
         try #require(model.rowState.visibleIDs.contains(last.id))
         panel.orderOut(nil)
         model.prepareForShow(opensAbove: opensAbove)
         panel.orderFrontRegardless()
+        layoutNow(host)
+        #expect(model.rowState.visibleIDs.contains(first.id))
         try await settle()
         #expect(model.rowState.visibleIDs.contains(first.id))
         #expect(model.results.count == 212)
@@ -304,14 +312,28 @@ struct ClipboardScrollingTests {
         try await settle()
         model.move(-30)
         let target = try #require(model.selectedItem)
+        layoutNow(host)
+        #expect(model.rowState.visibleIDs.contains(target.id))
         try await settle()
         #expect(model.rowState.visibleIDs.contains(target.id))
 
         model.setPreviewOpen(true)
+        layoutNow(host)
+        #expect(findScrollView(in: host) !== scroll)
+        #expect(model.rowState.visibleIDs.isEmpty)
+        var pastedID: UUID?
+        model.onPaste = { pastedID = $0.id }
+        model.pasteVisibleRow(1)
+        #expect(pastedID == nil)
         try await settle()
         #expect(model.rowState.visibleIDs.isEmpty)
 
         model.setPreviewOpen(false)
+        layoutNow(host)
+        #expect(model.rowState.visibleIDs.contains(target.id))
+        let firstAfterPreview = try #require(model.results.first { model.rowState.visibleIDs.contains($0.id) })
+        model.pasteVisibleRow(1)
+        #expect(pastedID == firstAfterPreview.id)
         try await settle()
         #expect(model.rowState.visibleIDs.contains(target.id))
     }
@@ -417,6 +439,12 @@ struct ClipboardScrollingTests {
             #expect(trimmed.spans == nil)
             #expect(trimmed.text.hasPrefix("…") && trimmed.text.hasSuffix("计划"))
         }
+    }
+
+    // 模拟布局刚完成、主队列尚未获得下一次调度时立即使用数字快贴。
+    private func layoutNow(_ host: NSView) {
+        host.needsLayout = true
+        host.layoutSubtreeIfNeeded()
     }
 
     private func findScrollView(in view: NSView) -> NSScrollView? {

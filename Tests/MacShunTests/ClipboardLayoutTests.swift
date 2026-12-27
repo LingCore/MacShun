@@ -76,14 +76,21 @@ struct ClipboardLayoutTests {
         model.prepareForShow(opensAbove: true)
         model.showsQuickPasteNumbers = true
         let rows = model.results
-        model.updateVisibleRows(Set(rows.dropFirst(2).map(\.id)))
+        final class Viewport: ClipboardHistoryViewport {
+            var visibleIDs = Set<UUID>()
+            func scrollingCandidates() -> [UUID] { [] }
+        }
+        let viewport = Viewport()
+        defer { withExtendedLifetime(viewport) {} }
+        model.rowState.viewport = viewport
+        viewport.visibleIDs = Set(rows.dropFirst(2).map(\.id))
         #expect(model.quickPasteNumber(for: rows[0].id) == nil)
         #expect(model.quickPasteNumber(for: rows[2].id) == 1)
         #expect(model.quickPasteNumber(for: rows.last!.id) == nil)
 
         var pasted: ClipboardItem?
         model.onPaste = { pasted = $0 }
-        model.updateVisibleRows(Set(rows.dropFirst(3).map(\.id)))
+        viewport.visibleIDs = Set(rows.dropFirst(3).map(\.id))
         model.pasteVisibleRow(1)
         #expect(pasted == rows[3])
         model.pasteVisibleRow(10)

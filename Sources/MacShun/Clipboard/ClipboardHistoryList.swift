@@ -333,7 +333,7 @@ private enum ClipboardRowHeightEstimator {
 
 extension ClipboardHistoryList {
     @MainActor
-    final class Coordinator {
+    final class Coordinator: ClipboardHistoryViewport {
         private static let margin: CGFloat = 8
         private static let rowSpacing: CGFloat = 1
         private static let overscan: CGFloat = 240
@@ -391,15 +391,13 @@ extension ClipboardHistoryList {
         private var storeRevision: UInt64?
         private var lastScrollTime: TimeInterval = -.infinity
         private var reusePool: [NSHostingView<ClipboardCellContainer>] = []
-        private var visibleIDs: Set<UUID> = []
+        private(set) var visibleIDs: Set<UUID> = []
         private var quickPasteMap: [UUID: Int] = [:]
 
         private var isUpdatingLayout = false
-        private var isInSwiftUIUpdate = false
         private var needsEdgeSnap = true
         private var pendingSelectionScroll = false
         private var userHasScrolled = false
-        private var pendingVisibleCommit = false
         private var hoverHoldSettleWork: DispatchWorkItem?
 
         private final class CellSlot {
@@ -421,7 +419,6 @@ extension ClipboardHistoryList {
         func attach(scrollView: ClipboardHistoryScrollView, documentView: ClipboardHistoryDocumentView) {
             self.scrollView = scrollView
             self.documentView = documentView
-            model.scrollingCandidates = { [weak self] in self?.scrollingCandidates() ?? [] }
 
             scrollView.onLayout = { [weak self] in
                 self?.handleViewportLayout()
@@ -443,20 +440,31 @@ extension ClipboardHistoryList {
                 }
             }
 
+            bindViewport()
+        }
+
+        private func bindViewport() {
+            model.rowState.viewport = self
             hoverSubscription = model.rowState.$hoveredID.sink { [weak self] newHover in
                 self?.handleHoverStateChanged(newHover)
             }
         }
 
+        private func unbindViewport() {
+            // 窄窗预览、列表重建时，新列表可能已经先挂上了。
+            if model.rowState.viewport === self { model.rowState.viewport = nil }
+            hoverSubscription?.cancel()
+            hoverSubscription = nil
+        }
+
         func detach() {
+            unbindViewport()
             hoverHoldSettleWork?.cancel()
             hoverHoldSettleWork = nil
             if let boundsObserver {
                 NotificationCenter.default.removeObserver(boundsObserver)
                 self.boundsObserver = nil
             }
-            hoverSubscription?.cancel()
-            hoverSubscription = nil
             scrollView?.onLayout = nil
             scrollView?.onScrollWheel = nil
             documentView?.onHoverPoint = nil
@@ -471,24 +479,18 @@ extension ClipboardHistoryList {
                 view.removeFromSuperview()
             }
             reusePool.removeAll()
-
-            let model = self.model
-            if model.isPreviewOpen || model.results.isEmpty {
-                DispatchQueue.main.async {
-                    if model.isPreviewOpen || model.results.isEmpty {
-                        model.updateVisibleRows([])
-                    }
-                }
-            }
         }
 
         // MARK: - SwiftUI 同步入口
 
         fileprivate func update(model: ClipboardPanelModel, environment: CellEnvironment, isDisabled: Bool) {
-            isInSwiftUIUpdate = true
-            defer { isInSwiftUIUpdate = false }
-
-            self.model = model
+            if self.model !== model {
+                unbindViewport()
+                self.model = model
+                resultVersion = nil
+                showToken = -1
+                bindViewport()
+            }
             let previousEnv = self.environment
             let previousOpensAbove = self.opensAbove
             let previousShowToken = self.showToken
@@ -658,7 +660,7 @@ extension ClipboardHistoryList {
             let offset: CGFloat
         }
 
-        private func scrollingCandidates() -> [UUID] {
+        func scrollingCandidates() -> [UUID] {
             guard userHasScrolled, CACurrentMediaTime() - lastScrollTime < 0.18,
                   let rect = scrollView?.contentView.bounds, !descriptors.isEmpty,
                   abs(rect.minY - nearestEdgeOriginY(viewportHeight: rect.height)) > 1,
@@ -1284,10 +1286,7 @@ extension ClipboardHistoryList {
                 }
             }
 
-            if newVisible != visibleIDs {
-                visibleIDs = newVisible
-                commitVisibleIDs()
-            }
+            visibleIDs = newVisible
 
             if showsQuickPasteNumbers && !isDisabled {
                 let oldMap = quickPasteMap
@@ -1316,20 +1315,6 @@ extension ClipboardHistoryList {
                 if number > 9 { break }
             }
             quickPasteMap = newMap
-        }
-
-        private func commitVisibleIDs() {
-            if isInSwiftUIUpdate {
-                guard !pendingVisibleCommit else { return }
-                pendingVisibleCommit = true
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.pendingVisibleCommit = false
-                    self.model.updateVisibleRows(self.visibleIDs)
-                }
-            } else {
-                model.updateVisibleRows(visibleIDs)
-            }
         }
 
         // MARK: - 单元复用与更新

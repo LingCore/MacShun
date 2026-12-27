@@ -690,7 +690,15 @@ final class SelfTest {
             return fail("右键菜单测试准备", "没搜到：\(fileSearch.visibleResults.map(\.name))")
         }
         let junkRow = row(junk), selectedBefore = fileSearch.selectedIndex
-        let expected = [L("打开"), L("打开方式"), L("快速查看"), L("在访达中显示"), L("复制"), L("复制路径"), L("移到废纸篓")]
+        // 独立核对普通文件的完整菜单及顺序。“打开方式”取决于本机注册的应用。
+        func expectedFileMenu(for url: URL) -> [String] {
+            var titles = [L("打开")]
+            if !NSWorkspace.shared.urlsForApplications(toOpen: url).isEmpty { titles.append(L("打开方式")) }
+            titles += [L("快速查看"), L("在访达中显示"), L("重命名"), L("复制"), L("复制路径"),
+                       L("不再搜索所在文件夹"), L("移到废纸篓")]
+            return titles
+        }
+        let expected = expectedFileMenu(for: junk)
         let trashMenu = await rightClick(junk, choose: L("移到废纸篓"))
         check("在没选中的一条上点右键：弹出菜单，在搜索框上面，先选中这一条，搜索框不关",
               trashMenu.titles == expected && trashMenu.onTop && junkRow != selectedBefore && trashMenu.selected == junkRow && trashMenu.visible,
@@ -702,9 +710,11 @@ final class SelfTest {
 
         NSPasteboard.general.clearContents()
         let fileRow = row(file)
+        let expectedCopyMenu = expectedFileMenu(for: file)
         let copyMenu = await rightClick(file, choose: L("复制路径"))
         let copied = await waitUntil(timeout: 2) { NSPasteboard.general.string(forType: .string) == file.path }
-        check("右键“复制路径”：完整路径放进剪贴板，搜索框关掉", copied && !fileSearch.isVisible,
+        check("右键“复制路径”：完整路径放进剪贴板，搜索框关掉",
+              copyMenu.titles == expectedCopyMenu && copyMenu.selected == fileRow && copied && !fileSearch.isVisible,
               "剪贴板：\(NSPasteboard.general.string(forType: .string)?.debugDescription ?? "空")，搜索框开着：\(fileSearch.isVisible)，"
                 + "点的第 \(fileRow) 条，菜单：\(copyMenu.titles)，结果：\(fileSearch.visibleResults.map(\.path))")
 

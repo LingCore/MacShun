@@ -50,6 +50,13 @@ final class ClipboardPanel: NSPanel {
     }
 }
 
+/// 数字快贴和连续搜索必须读取当前列表已经排好的那一屏。
+@MainActor
+protocol ClipboardHistoryViewport: AnyObject {
+    var visibleIDs: Set<UUID> { get }
+    func scrollingCandidates() -> [UUID]
+}
+
 /// 面板的数据和操作。
 @MainActor
 final class ClipboardPanelModel: ObservableObject {
@@ -110,7 +117,7 @@ final class ClipboardPanelModel: ObservableObject {
     private var pendingSelectionDelta = 0
     private var anchorAfterTyping = false
     private(set) var scrollAnchor: UUID?
-    var scrollingCandidates: () -> [UUID] = { [] }
+    func scrollingCandidates() -> [UUID] { rowState.viewport?.scrollingCandidates() ?? [] }
     func cancelPendingPaste() { pendingPaste = nil }
     @Published private(set) var searchPending = false
     @Published private(set) var isPreviewOpen = false
@@ -158,10 +165,11 @@ final class ClipboardPanelModel: ObservableObject {
     /// 仅在打开面板时加一，列表据此重置滚动到边缘（关闭预览/备注不重置滚动位置）。
     @Published private(set) var showToken = 0
 
-    /// 滚动时的可见行和悬停只刷新行视图，避免重新布局整个面板。
+    /// 可见行由当前列表持有，避免在 SwiftUI 布局后再异步复制一份过期的快照。
     @MainActor
     final class RowState: ObservableObject {
-        @Published fileprivate(set) var visibleIDs: Set<UUID> = []
+        weak var viewport: (any ClipboardHistoryViewport)?
+        var visibleIDs: Set<UUID> { viewport?.visibleIDs ?? [] }
         @Published fileprivate(set) var hoveredID: UUID?
     }
 
@@ -571,12 +579,9 @@ final class ClipboardPanelModel: ObservableObject {
         onPreviewChange(open)
     }
 
-    func updateVisibleRows(_ ids: Set<UUID>) {
-        if rowState.visibleIDs != ids { rowState.visibleIDs = ids }
-    }
-
     private var quickPasteRows: [ClipboardItem] {
-        Array(results.lazy.filter { self.rowState.visibleIDs.contains($0.id) }.prefix(9))
+        let visible = rowState.visibleIDs
+        return Array(results.lazy.filter { visible.contains($0.id) }.prefix(9))
     }
 
     func quickPasteNumber(for id: UUID) -> Int? {
