@@ -980,7 +980,8 @@ final class FileSearchModel: ObservableObject {
     @Published var query = "" {
         willSet {
             updatingFileQuery = isShown && searchesNames && !changingFolder && !inFileDialog
-                && !isRenaming && !isPreviewing && !newValue.isEmpty && !rows.isEmpty
+                && !isRenaming && !isPreviewing && !query.isEmpty && !newValue.isEmpty && !rows.isEmpty
+                && confirmingDelete == nil && queryHistoryCursor == nil && !hasDeferredRefresh
         }
         didSet {
             defer { updatingFileQuery = false }
@@ -3180,30 +3181,16 @@ final class FileSearchModel: ObservableObject {
 
 // MARK: - 界面
 
-/// 输入框由 AppKit 立即回显，查询也立即发出。旧行的刷新最多合并 32 毫秒，
-/// 结果一到便立即显示，避免中文匹配刚完成时主线程还在排版上一页。
+/// 输入由 AppKit 立即回显。保留上一页时不为旧内容安排第二次排版，
+/// 新结果、等待超时清理旧行或用户操作都会直接通知视图。
 private final class FileSearchViewUpdates: ObservableObject {
     let objectWillChange = ObservableObjectPublisher()
     @MainActor private var subscription: AnyCancellable?
-    @MainActor private var pending: DispatchWorkItem?
 
     @MainActor init(_ model: FileSearchModel) {
         subscription = model.objectWillChange.sink { [weak self, weak model] in
-            guard let self, let model else { return }
-            if model.updatingFileQuery {
-                guard self.pending == nil else { return }
-                let refresh = DispatchWorkItem { [weak self] in
-                    self?.pending = nil
-                    self?.objectWillChange.send()
-                }
-                self.pending = refresh
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(32), execute: refresh)
-            } else {
-                // 结果、选择、关闭面板等变化都直接刷新，不能等下一个定时器。
-                self.pending?.cancel()
-                self.pending = nil
-                self.objectWillChange.send()
-            }
+            guard let model, !model.updatingFileQuery else { return }
+            self?.objectWillChange.send()
         }
     }
 }
@@ -3761,9 +3748,10 @@ struct FileSearchView: View {
 
     private func fileRow(_ result: FileSearchResult, position: Int, compact: Bool, columns: FileResultColumns) -> some View {
         let isRenamingRow = model.renamingPath == result.path
-        let row = FileResultRow(
+        return FileResultRow(
             model: model,
             result: result,
+            position: position,
             isSelected: position == model.selection,
             isRenaming: isRenamingRow,
             renameFocusToken: isRenamingRow ? model.renameFocusToken : 0,
@@ -3777,31 +3765,6 @@ struct FileSearchView: View {
             compact: compact,
             columns: columns
         ).equatable()
-        return Group {
-            if isRenamingRow {
-                row
-            } else if model.isExpanded {
-                row.onTapGesture(count: 2) {
-                    if model.isRenaming { model.cancelRename(refocus: false) }
-                    model.selectRow(at: position)
-                    model.openSelected(clicked: result)
-                }
-                .simultaneousGesture(TapGesture().onEnded {
-                    if model.isRenaming { model.cancelRename(refocus: false) }
-                    model.selectRow(at: position)
-                })
-            } else {
-                row.onTapGesture {
-                    if model.isRenaming { model.cancelRename(refocus: false) }
-                    model.selectRow(at: position)
-                    model.openSelected(clicked: result)
-                }
-            }
-        }
-        .onDrag { model.dragItem(for: result) }
-        .overlay(ContextMenuArea(quickRow: .init(position: position, path: result.path)) {
-            isRenamingRow ? nil : model.contextMenu(for: result)
-        })
     }
 
     private func columnHeaders(_ columns: FileResultColumns) -> some View {
@@ -4453,37 +4416,35 @@ private struct FileResultTitle: View {
     }
 }
 
-/// 普通单行结果沿用表头的固定列宽。查询变化只更新文字，无需根据新文件名重新测量各列。
+/// 列表复用固定大小的文字区。紧凑面板保留两行，展开面板沿用表头列宽。
 private struct FileResultLine: NSViewRepresentable {
     @ObservedObject var updates: FileTitleUpdates
     let model: FileSearchModel
     let result: FileSearchResult
     let selected: Bool
-    let columns: FileResultColumns
+    let expanded: Bool
     let folder: String
-    let modified: String?
-    let size: String?
+    let layout: FileResultLineView.Layout
     @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context: Context) -> FileResultLineView { FileResultLineView() }
 
     func updateNSView(_ view: FileResultLineView, context: Context) {
         let highlights = model.nameHighlightRanges(for: result).map { NSRange($0, in: result.name) }
-        view.update(name: result.name, highlights: highlights,
-                    color: NSColor(TextHighlight.highlightColor(for: colorScheme, selected: selected)),
-                    folder: folder, modified: columns.showsDate ? modified ?? "—" : nil,
-                    size: columns.showsSize ? size ?? "—" : nil)
+        let color = expanded ? NSColor(TextHighlight.highlightColor(for: colorScheme, selected: selected)) : .labelColor
+        view.update(name: result.name, highlights: highlights, color: color, folder: folder, layout: layout)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: FileResultLineView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite else { return nil }
-        return CGSize(width: width, height: FileSearchView.expandedRowHeight)
+        return CGSize(width: width, height: expanded ? FileSearchView.expandedRowHeight : FileSearchView.rowHeight)
     }
 }
 
 private struct FileResultRow: View, Equatable {
     let model: FileSearchModel
     let result: FileSearchResult
+    let position: Int
     let isSelected: Bool
     let isRenaming: Bool
     let renameFocusToken: Int
@@ -4501,7 +4462,8 @@ private struct FileResultRow: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.result == rhs.result && lhs.isSelected == rhs.isSelected
+        lhs.model === rhs.model && lhs.result == rhs.result && lhs.position == rhs.position
+            && lhs.isSelected == rhs.isSelected
             && lhs.isRenaming == rhs.isRenaming && lhs.renameFocusToken == rhs.renameFocusToken
             && lhs.confirmingDelete == rhs.confirmingDelete && lhs.expanded == rhs.expanded
             && lhs.inFileDialog == rhs.inFileDialog && lhs.distinctFolder == rhs.distinctFolder
@@ -4556,7 +4518,36 @@ private struct FileResultRow: View, Equatable {
         TextHighlight.unmatchedTerms(in: result.name, terms: folderHighlightTerms)
     }
 
+    // 同一位置继续命中同一文件时，保留拖放、点按手势和菜单。标题独立更新高亮。
     var body: some View {
+        return Group {
+            if isRenaming {
+                row
+            } else if expanded {
+                row.onTapGesture(count: 2) {
+                    if model.isRenaming { model.cancelRename(refocus: false) }
+                    model.selectRow(at: position)
+                    model.openSelected(clicked: result)
+                }
+                .simultaneousGesture(TapGesture().onEnded {
+                    if model.isRenaming { model.cancelRename(refocus: false) }
+                    model.selectRow(at: position)
+                })
+            } else {
+                row.onTapGesture {
+                    if model.isRenaming { model.cancelRename(refocus: false) }
+                    model.selectRow(at: position)
+                    model.openSelected(clicked: result)
+                }
+            }
+        }
+        .onDrag { model.dragItem(for: result) }
+        .overlay(ContextMenuArea(quickRow: .init(position: position, path: result.path)) {
+            isRenaming ? nil : model.contextMenu(for: result)
+        })
+    }
+
+    private var row: some View {
         let iconSize = FileSearchRowStyle.iconSize(expanded: expanded)
         let fullFolderText = fullFolder
         let folderText = distinctFolder ?? fullFolderText
@@ -4564,6 +4555,7 @@ private struct FileResultRow: View, Equatable {
         let isEmptyFile = !result.isDirectory && result.metadata?.size == 0
         return HoverReader { hovering in
             let wantsHelp = hovering && (expanded || distinctFolder != nil)
+            let showActions = !isRenaming && !expanded && !inFileDialog && (isSelected || hovering || confirmingDelete)
             let modifiedText = (columns.showsDate || wantsHelp) ? modified : nil
             let sizeText = (columns.showsSize || wantsHelp) ? size : nil
             let helpText = wantsHelp
@@ -4571,14 +4563,19 @@ private struct FileResultRow: View, Equatable {
                 : ""
             HStack(spacing: FileSearchRowStyle.spacing) {
                 FileResultIcon(model: model, result: result, size: iconSize)
-                if columns.showsFolder && layoutDirection == .leftToRight && !isRenaming && result.snippet == nil && !wasOpened
+                if layoutDirection == .leftToRight && !isRenaming && result.snippet == nil && !wasOpened
                     && !result.isHomophone && (!isEmptyFile || columns.showsSize) && folderTerms.isEmpty {
+                    let layout: FileResultLineView.Layout = columns.showsFolder
+                        ? .columns(modified: columns.showsDate ? modifiedText ?? "—" : nil,
+                                   size: columns.showsSize ? sizeText ?? "—" : nil)
+                        : .stacked(truncateHead: distinctFolder == nil)
                     FileResultLine(updates: model.titleUpdates, model: model, result: result, selected: isSelected,
-                                   columns: columns, folder: folderText, modified: modifiedText, size: sizeText)
+                                   expanded: expanded, folder: folderText, layout: layout)
                         .frame(maxWidth: .infinity)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel([result.name, fullFolderText, columns.showsDate ? modifiedText : nil,
                                              columns.showsSize ? sizeText : nil].compactMap { $0 }.joined(separator: ", "))
+                    if showActions { actions.fixedSize() }
                 } else {
                     if isRenaming {
                         InlineRenameField(
@@ -4642,7 +4639,7 @@ private struct FileResultRow: View, Equatable {
                     }
                     Spacer(minLength: 0)
                     // 选中的、鼠标停着的、等着确认删除的那条才显示，免得每条都是按钮
-                    if !isRenaming && !expanded && !inFileDialog && (isSelected || hovering || confirmingDelete) {
+                    if showActions {
                         actions
                     }
                     if columns.showsFolder {

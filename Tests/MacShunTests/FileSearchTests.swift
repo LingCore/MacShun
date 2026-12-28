@@ -125,6 +125,17 @@ struct FileMatcherTests {
         #expect(FileMatcher.score(query: terms("notes"), entry: notes, depth: 2) > 0)
     }
 
+    @Test func firstByteCandidatesRespectTheEndOfEachFileName() {
+        for name in ["", "x", "aaabaaaa", "ababacab", "📄年报-报表", String(repeating: "a", count: 63) + "bc"] {
+            let bytes = Array(name.utf8)
+            for key in ["", "x", "a", "aa", "aaa", "aab", "aba", "acab", "abac", "abc", "bc", "年", "报表", "表格"] {
+                let needle = Array(key.utf8)
+                let expected = needle.isEmpty ? 0 : bytes.indices.first { bytes[$0...].starts(with: needle) }
+                #expect(FileMatcher.find(needle, in: bytes) == expected)
+            }
+        }
+    }
+
     @Test func findsSubstring() {
         #expect(FileMatcher.find(Array("lo".utf8), in: Array("hello".utf8)) == 3)
         #expect(FileMatcher.find(Array("xyz".utf8), in: Array("hello".utf8)) == nil)

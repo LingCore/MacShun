@@ -875,14 +875,20 @@ enum FileMatcher {
         let n = needle.count, h = haystack.count
         guard n > 0, n <= h else { return n == 0 ? 0 : nil }
         let first = needle[0]
-        var i = 0
-        while i <= h - n {
-            if haystack[i] == first {
+        // 按字节找首位，检查尾位后才比较中间部分。只读本文件名的有效范围。
+        let base = haystack.baseAddress!
+        let last = needle[n - 1]
+        var start = 0
+        while start <= h - n {
+            guard let hit = memchr(base + start, Int32(first), h - n - start + 1) else { return nil }
+            let i = UnsafeRawPointer(base).distance(to: UnsafeRawPointer(hit))
+            if n == 1 { return i }
+            if haystack[i + n - 1] == last {
                 var j = 1
-                while j < n && haystack[i + j] == needle[j] { j += 1 }
-                if j == n { return i }
+                while j < n - 1 && haystack[i + j] == needle[j] { j += 1 }
+                if j == n - 1 { return i }
             }
-            i += 1
+            start = i + 1
         }
         return nil
     }

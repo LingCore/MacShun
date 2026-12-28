@@ -69,7 +69,8 @@ struct FileSearchLayoutTests {
         #expect(model.selectedResult?.path == original.path)
     }
 
-    @Test func reusedFileLineUpdatesInitialsAndClearsOldHighlights() async throws {
+    @Test(arguments: [true, false])
+    func reusedFileLineUpdatesInitialsAndClearsOldHighlights(_ expanded: Bool) async throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -77,12 +78,12 @@ struct FileSearchLayoutTests {
         let content = ContentIndex(directory: directory)
         let model = FileSearchModel(index: index, contentIndex: content)
         model.isShown = true
-        model.prepareForShow(openExpanded: true, triggersFocus: false)
+        model.prepareForShow(openExpanded: expanded, triggersFocus: false)
         model.scope = .files
         let host = NSHostingView(rootView: FileSearchView(model: model, index: index, contentIndex: content))
         host.sizingOptions = []
         let window = FileSearchPanel()
-        window.setFrame(NSRect(x: -4000, y: 0, width: 880, height: 560), display: false)
+        window.setFrame(NSRect(x: -4000, y: 0, width: expanded ? 880 : 420, height: 560), display: false)
         window.contentView = host
         window.orderFrontRegardless()
         defer { window.orderOut(nil); model.isShown = false }
@@ -106,6 +107,12 @@ struct FileSearchLayoutTests {
             if firstLine == nil { firstLine = item }
             #expect(item.hitTest(NSPoint(x: item.frame.midX, y: item.frame.midY)) == nil)
             #expect(item.title.string == filename)
+            #expect(item.bounds.height == (expanded ? FileSearchView.expandedRowHeight : FileSearchView.rowHeight))
+            if !expanded {
+                let button = try #require(model.buttonFrames[.init(path: result.path, button: .reveal)])
+                let textFrame = item.convert(item.bounds, to: host)
+                #expect(textFrame.width > 0 && textFrame.maxX < button.minX)
+            }
             var marked: [NSRange] = []
             item.title.enumerateAttribute(.font, in: NSRange(location: 0, length: item.title.length)) { font, range, _ in
                 if (font as? NSFont) == NSFont.systemFont(ofSize: 14, weight: .semibold) { marked.append(range) }

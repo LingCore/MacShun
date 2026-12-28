@@ -2,20 +2,26 @@
 
 import AppKit
 
-/// 展开列表中复用的文字区。图标、选择、悬停和鼠标操作仍由外层结果行负责。
+/// 文件列表中复用的文字区。图标、选择、悬停和鼠标操作仍由外层结果行负责。
 final class FileResultLineView: NSView {
+    enum Layout: Equatable {
+        case stacked(truncateHead: Bool)
+        case columns(modified: String?, size: String?)
+    }
+
     private(set) var title = NSAttributedString()
     private var highlights: [NSRange] = []
     private var highlightColor = NSColor.labelColor
     private var folder = ""
-    private var modified: String?
-    private var size: String?
+    private var arrangement: Layout = .stacked(truncateHead: true)
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     private static let titleFont = NSFont.systemFont(ofSize: 14)
     private static let captionFont = NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .caption1).pointSize)
+    private static let pathFont = NSFont.systemFont(ofSize: 11)
+    private static let pathHeight = ceil(pathFont.ascender - pathFont.descender)
     private static let titleHeight = ceil(titleFont.ascender - titleFont.descender)
     private static let captionHeight = ceil(captionFont.ascender - captionFont.descender)
     private static let titleAttributes: [NSAttributedString.Key: Any] = {
@@ -32,13 +38,21 @@ final class FileResultLineView: NSView {
                 .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph]
     }
 
+    private static func pathStyle(_ mode: NSLineBreakMode) -> [NSAttributedString.Key: Any] {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = mode
+        return [.font: pathFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style]
+    }
+
+    private static let fullPath = pathStyle(.byTruncatingHead)
+    private static let distinctPath = pathStyle(.byTruncatingTail)
     private static let folderAttributes = caption(numeric: false)
     private static let dateAttributes = caption(numeric: true)
     private static let sizeAttributes = caption(numeric: true, alignment: .right)
 
-    func update(name: String, highlights: [NSRange], color: NSColor, folder: String, modified: String?, size: String?) {
+    func update(name: String, highlights: [NSRange], color: NSColor, folder: String, layout: Layout) {
         let titleChanged = !title.string.utf8.elementsEqual(name.utf8) || self.highlights != highlights || highlightColor != color
-        guard titleChanged || self.folder != folder || self.modified != modified || self.size != size else { return }
+        guard titleChanged || self.folder != folder || arrangement != layout else { return }
         if titleChanged {
             self.highlights = highlights
             highlightColor = color
@@ -50,17 +64,27 @@ final class FileResultLineView: NSView {
             title = text
         }
         self.folder = folder
-        self.modified = modified
-        self.size = size
+        arrangement = layout
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // 从右向左排，与列标题共用列宽和间距。窗口缩放时只有名称列伸缩。
         // 按字体行高居中，底部留出回退字体的下伸空间。
         func textRect(x: CGFloat, width: CGFloat, height: CGFloat) -> NSRect {
             NSRect(x: x, y: bounds.midY - height / 2, width: width, height: height + 2)
         }
+        if case .stacked(let truncateHead) = arrangement {
+            let gap: CGFloat = 2
+            let top = bounds.midY - (Self.titleHeight + gap + Self.pathHeight) / 2
+            let nameRect = NSRect(x: bounds.minX, y: top, width: bounds.width, height: Self.titleHeight + 2)
+            let pathRect = NSRect(x: bounds.minX, y: top + Self.titleHeight + gap, width: bounds.width, height: Self.pathHeight + 2)
+            title.draw(in: nameRect)
+            (folder as NSString).draw(in: pathRect, withAttributes: truncateHead ? Self.fullPath : Self.distinctPath)
+            return
+        }
+
+        // 从右向左排，与列标题共用列宽和间距。窗口缩放时只有名称列伸缩。
+        guard case .columns(let modified, let size) = arrangement else { return }
         var right = bounds.maxX
         func drawColumn(_ value: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) {
             right -= width

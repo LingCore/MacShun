@@ -224,6 +224,8 @@ struct FileNameSearch {
         // 对大索引分区取各自的前 limit 项，再按同一排序合并，精确匹配、历史加分和分页顺序一致。
         let workers = sources.contains { $0.fileCount >= 16_384 }
             ? min(8, ProcessInfo.processInfo.activeProcessorCount) : 1
+        // 单词查询只扫描本地快照。按需领取分区，避免一个慢线程拖住其余尚未扫描的分区。
+        let nextPartition = Locked(0)
         let partials = Locked([[FileSearchResult]]())
         let directoryHits = Locked<Set<String>?>(collect ? [] : nil)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
@@ -263,12 +265,17 @@ struct FileNameSearch {
                     }
                     continue
                 }
-                for part in stride(from: worker, to: source.partitions.count, by: workers) {
-                    let partition = source.partitions[part]
-                    if useBits {
+                if useBits {
+                    let term = matcher.query.terms[0]
+                    while !isCancelled() {
+                        let part = nextPartition.update { current in
+                            defer { current += 1 }
+                            return current
+                        }
+                        guard part < source.partitions.count else { break }
+                        let partition = source.partitions[part]
                         // 先看目录的掩码，避免为不含汉字或缺少必要字符的目录取路径、查历史加分。
                         let scan = PrefixScan(previous: previous?[part])
-                        let term = matcher.query.terms[0]
                         let values = partition.values
                         var position = 0
                         for (offset, i) in partition.indices.enumerated() {
@@ -289,8 +296,10 @@ struct FileNameSearch {
                             if matched, matches.count <= Self.directoryLimit { matches.append(folder) }
                         }
                         next.update { $0[part] = scan.bits }
-                    } else {
-                        for (offset, pair) in partition.enumerated() {
+                    }
+                } else {
+                    for part in stride(from: worker, to: source.partitions.count, by: workers) {
+                        for (offset, pair) in source.partitions[part].enumerated() {
                             if offset.isMultiple(of: 64), isCancelled() { return }
                             if split && pair.value.count >= IndexedFolders.sliceThreshold { continue }
                             if let allowed, !allowed.contains(pair.key) { continue }
