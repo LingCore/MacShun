@@ -448,8 +448,9 @@ enum FileMatcher {
                 if (end == pinyin.count || pinyin[end] == 0), pinyin[offset..<end].elementsEqual(pronunciation) { return 28 }
                 repeat { offset += 1 } while offset < pinyin.count && pinyin[offset - 1] != 0
             }
-        } else if term.isASCII, !pinyin.isEmpty, PinyinIndex.syllableMatch(term.bytes, encoded: pinyin) {
-            return 30
+        } else if term.isASCII, !pinyin.isEmpty {
+            let matches = term.pattern?.matches(pinyin) ?? PinyinIndex.syllableMatch(term.bytes, encoded: pinyin)
+            if matches { return 30 }
         }
         return 0
     }
@@ -524,6 +525,7 @@ enum FileMatcher {
         /// 类似 `.ts` / `.md` 的扩展名后缀查询（点号开头且后接合法扩展名字符）。
         let isDottedSuffix: Bool
         private(set) var pronunciation: [UInt8]?
+        private(set) var pattern: PinyinIndex.SyllablePattern?
 
         let isQuoted: Bool
 
@@ -539,10 +541,13 @@ enum FileMatcher {
             self.pronunciation = pronunciation
         }
 
-        func workerCopy() -> Self {
+        func workerCopy(preparePinyin: Bool) -> Self {
             var copy = self
             copy.bytes = bytes.withUnsafeBufferPointer { Array($0) }
             copy.pronunciation = pronunciation?.withUnsafeBufferPointer { Array($0) }
+            if preparePinyin && isASCII && pronunciation == nil {
+                copy.pattern = PinyinIndex.SyllablePattern(copy.bytes)
+            }
             return copy
         }
     }
@@ -814,8 +819,8 @@ enum FileMatcher {
         }
 
         /// 各个工作线程反复读取词的字节，独立存储避免在每条记录上争用同一引用计数。
-        func workerCopy() -> Self {
-            var copy = Self(copying: self, terms: terms.map { $0.workerCopy() })
+        func workerCopy(preparePinyin: Bool = false) -> Self {
+            var copy = Self(copying: self, terms: terms.map { $0.workerCopy(preparePinyin: preparePinyin) })
             if !alternatives.isEmpty { copy.alternatives = alternatives.map { $0.workerCopy() } }
             return copy
         }

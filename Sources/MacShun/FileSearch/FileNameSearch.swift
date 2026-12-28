@@ -227,23 +227,17 @@ struct FileNameSearch {
         let partials = Locked([[FileSearchResult]]())
         let directoryHits = Locked<Set<String>?>(collect ? [] : nil)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
-            let matcher = Self(query: workers > 1 ? query.workerCopy() : query, limit: limit, boosts: boosts,
+            let matcher = Self(query: workers > 1 ? query.workerCopy(preparePinyin: useBits) : query, limit: limit, boosts: boosts,
                                preferredFolder: preferredFolder, within: within, options: options, network: network,
                                excludedFolders: excludedFolders)
             var local = BestFileResults(limit: rankedLimit, byName: query.matchesByName, order: options.order)
-            var matches = Set<String>()
-            func visit(_ folder: String, _ entries: FolderEntries, scan: PrefixScan? = nil) {
+            // 每个工作线程只访问同一目录一次。先顺序记录，命中太多而放弃目录缓存时不必逐条散列路径。
+            var matches: [String] = []
+            func visit(_ folder: String, _ entries: FolderEntries) {
                 if matcher.isExcluded(folder) { return }
-                let matched: Bool
-                if let scan {
-                    matched = matcher.matchPrefix(entries, in: folder, scan: scan, using: &local,
-                                                  folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
-                                                  isCancelled: isCancelled)
-                } else {
-                    matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
+                let matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
                                             folderMaxBoost: boostedFolders[folder] ?? 0, attributes: attributes, isCancelled: isCancelled)
-                }
-                if collect, matched, matches.count <= Self.directoryLimit { matches.insert(folder) }
+                if collect, matched, matches.count <= Self.directoryLimit { matches.append(folder) }
             }
             for source in sources {
                 // 一个超大目录也能占用多核。属性查询按目录复用缓存，保持单个写入者。
@@ -257,7 +251,7 @@ struct FileNameSearch {
                         let range = (worker * count / workers)..<((worker + 1) * count / workers)
                         let matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
                                                     folderMaxBoost: boostedFolders[folder] ?? 0, itemRange: range, isCancelled: isCancelled)
-                        if collect, matched, matches.count <= Self.directoryLimit { matches.insert(folder) }
+                        if collect, matched, matches.count <= Self.directoryLimit { matches.append(folder) }
                     }
                 }
                 if let subset {
@@ -270,26 +264,49 @@ struct FileNameSearch {
                     continue
                 }
                 for part in stride(from: worker, to: source.partitions.count, by: workers) {
-                    let scan = useBits ? PrefixScan(previous: previous?[part]) : nil
-                    for (offset, pair) in source.partitions[part].enumerated() {
-                        if offset.isMultiple(of: 64), isCancelled() { return }
-                        if pair.value.count >= IndexedFolders.sliceThreshold {
-                            if !split && allowed?.contains(pair.key) != false { visit(pair.key, pair.value) }
-                            continue
+                    let partition = source.partitions[part]
+                    if useBits {
+                        // 先看目录的掩码，避免为不含汉字或缺少必要字符的目录取路径、查历史加分。
+                        let scan = PrefixScan(previous: previous?[part])
+                        let term = matcher.query.terms[0]
+                        let values = partition.values
+                        var position = 0
+                        for (offset, i) in partition.indices.enumerated() {
+                            if offset.isMultiple(of: 64), isCancelled() { return }
+                            if values[i].count >= IndexedFolders.sliceThreshold {
+                                if !split { visit(partition.keys[i], values[i]) }
+                                continue
+                            }
+                            let start = position
+                            position += values[i].items.count
+                            guard values[i].mightMatch(term) else { continue }
+                            let folder = partition.keys[i]
+                            if matcher.isExcluded(folder) { continue }
+                            scan.offset = start
+                            let matched = matcher.matchPrefix(values[i], in: folder, scan: scan, using: &local,
+                                                              folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                                                              isCancelled: isCancelled)
+                            if matched, matches.count <= Self.directoryLimit { matches.append(folder) }
                         }
-                        if let allowed, !allowed.contains(pair.key) { continue }
-                        visit(pair.key, pair.value, scan: scan)
-                        scan?.offset += pair.value.items.count
+                        next.update { $0[part] = scan.bits }
+                    } else {
+                        for (offset, pair) in partition.enumerated() {
+                            if offset.isMultiple(of: 64), isCancelled() { return }
+                            if split && pair.value.count >= IndexedFolders.sliceThreshold { continue }
+                            if let allowed, !allowed.contains(pair.key) { continue }
+                            visit(pair.key, pair.value)
+                        }
                     }
-                    if let scan { next.update { $0[part] = scan.bits } }
                 }
             }
             let rows = local.sorted()
             partials.update { $0.append(rows) }
             if collect {
                 directoryHits.update { all in
-                    guard let count = all?.count, count + matches.count <= Self.directoryLimit else { all = nil; return }
+                    guard matches.count <= Self.directoryLimit else { all = nil; return }
+                    // 超大目录可能跨线程命中。合并后再判断唯一目录数，不能按切片重复计数。
                     all?.formUnion(matches)
+                    if let count = all?.count, count > Self.directoryLimit { all = nil }
                 }
             }
         }
@@ -354,7 +371,6 @@ struct FileNameSearch {
     private func matchPrefix(_ entries: FolderEntries, in folder: String, scan: PrefixScan, using best: inout BestFileResults,
                              folderMaxBoost: Double, isCancelled: () -> Bool) -> Bool {
         let term = query.terms[0]
-        guard entries.mightMatch(term) else { return false }
         var matched = false
         let traits = entries.pathTraits
         entries.forEachPrefixMatch(term, depth: traits.depth, previous: scan.previous, offset: scan.offset,

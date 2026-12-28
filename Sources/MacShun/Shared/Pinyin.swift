@@ -290,6 +290,39 @@ struct PinyinIndex {
         q == s || (s == "v" && q == "u")
     }
 
+    /// 每个查询线程只构建一次。第 i 位表示这个字节能否接在已匹配的 i 个字母之后。
+    struct SyllablePattern {
+        private let positions: [UInt64]
+        private let last: UInt64
+
+        init?(_ word: [UInt8]) {
+            guard (1...UInt64.bitWidth).contains(word.count), word.allSatisfy({ $0 < 128 }) else { return nil }
+            var map = [UInt64](repeating: 0, count: 256)
+            for i in word.indices { map[Int(word[i])] |= 1 << i }
+            map[0x76] |= map[0x75] // 拼音中的 v 同时接受用户输入的 u
+            positions = map
+            last = 1 << (word.count - 1)
+        }
+
+        func matches(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+            var current: UInt64 = 1
+            var next: UInt64 = 1
+            for byte in bytes {
+                if byte == 0 {
+                    // 允许从任何音节开始，也允许在前一个音节的任意非空前缀后转到这里。
+                    current = next
+                    next = 1
+                } else {
+                    let matched = current & positions[Int(byte)]
+                    if matched & last != 0 { return true }
+                    current = matched << 1
+                    next |= current
+                }
+            }
+            return false
+        }
+    }
+
     /// 和上面一样，只是查询和拼音都是字节：拼音逐字存成 ASCII，字之间用 0 隔开（文件名索引的存法）。
     /// 用临时缓冲区代替二维数组，搜几十万个文件名时少分配很多内存。
     static func syllableMatch(_ q: [UInt8], encoded s: UnsafeBufferPointer<UInt8>) -> Bool {

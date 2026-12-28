@@ -1039,12 +1039,16 @@ final class FileSearchModel: ObservableObject {
             scheduleContentSearch(coalesceWithNames: coalesce)
         }
     }
+    // 标题只跟随已经发布的查询。选择、进度、鼠标悬停等通知不需要重算整屏拼音。
+    fileprivate let titleUpdates = FileTitleUpdates()
+
     /// 明确匹配的系统功能、文件名、文件正文，各自保留类型与操作。
     @Published private(set) var rows: [LauncherRow] = [] {
         didSet {
             displayedQuery = parsedQuery
             displayedText = query
             updateFolderLabels(previous: oldValue)
+            titleUpdates.objectWillChange.send()
         }
     }
     private(set) var duplicateFolderLabels: [String: String] = [:]
@@ -3176,8 +3180,8 @@ final class FileSearchModel: ObservableObject {
 
 // MARK: - 界面
 
-/// 输入框由 AppKit 立即回显，查询也立即发出。缓存首屏很快会回到主线程，
-/// 只给旧列表的刷新留一个短窗口，避免相邻两次完整布局挤在同一帧。
+/// 输入框由 AppKit 立即回显，查询也立即发出。旧行的刷新最多合并 32 毫秒，
+/// 结果一到便立即显示，避免中文匹配刚完成时主线程还在排版上一页。
 private final class FileSearchViewUpdates: ObservableObject {
     let objectWillChange = ObservableObjectPublisher()
     @MainActor private var subscription: AnyCancellable?
@@ -3193,7 +3197,7 @@ private final class FileSearchViewUpdates: ObservableObject {
                     self?.objectWillChange.send()
                 }
                 self.pending = refresh
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(3), execute: refresh)
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(32), execute: refresh)
             } else {
                 // 结果、选择、关闭面板等变化都直接刷新，不能等下一个定时器。
                 self.pending?.cancel()
@@ -3529,7 +3533,10 @@ struct FileSearchView: View {
                 }
                 if showsFileTools {
                     Divider().frame(height: 18).padding(.horizontal, tight ? 1 : 2)
-                    headerTools(showsInspector: showsInspectorTool, tight: tight)
+                    FileSearchHeaderTools(model: model, showsInspector: showsInspectorTool, tight: tight,
+                                          visible: model.showsPanelFilters, hasFilters: model.hasPanelFilters,
+                                          galleryAvailable: model.canUseGalleryView, isGallery: model.expandedViewMode == .gallery,
+                                          inspectorActive: model.showsContentInspector, order: model.panelOptions.order)
                 }
                 panelToggle
             }
@@ -3538,73 +3545,6 @@ struct FileSearchView: View {
             .padding(.top, expanded ? Self.gap : 0)
         }
         .frame(height: height)
-    }
-
-    private func headerTools(showsInspector: Bool, tight: Bool) -> some View {
-        let visible = model.showsPanelFilters
-        let title = visible ? L("隐藏筛选") : L("显示筛选")
-        return HStack(spacing: tight ? 2 : 4) {
-            FileSearchSyntaxButton(model: model)
-            if model.canUseGalleryView {
-                let isGallery = model.expandedViewMode == .gallery
-                let modeHelp = isGallery ? L("切换到列表视图（⌘1）") : L("切换到图片画廊视图（⌘2）")
-                Button {
-                    model.expandedViewMode = isGallery ? .list : .gallery
-                    model.focusSearch()
-                } label: {
-                    Image(systemName: isGallery ? "list.bullet" : "square.grid.2x2")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.searchPanelTool(active: isGallery))
-                .accessibilityLabel(isGallery ? L("列表视图") : L("画廊视图"))
-                .help(modeHelp)
-            }
-
-            if showsInspector {
-                let inspectorActive = model.showsContentInspector
-                let inspectorTitle = inspectorActive ? L("隐藏正文命中预览") : L("正文命中预览")
-                Button {
-                    model.toggleContentInspector()
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.searchPanelTool(active: inspectorActive))
-                .accessibilityLabel(inspectorTitle)
-                .help("\(inspectorTitle)  ⌘I")
-            }
-
-            Menu {
-                Picker(L("排序"), selection: Binding(get: { model.panelOptions.order }, set: { model.panelOptions.order = $0 })) {
-                    ForEach(FileSearchOrder.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(width: 26, height: 28)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel(L("排序"))
-            .accessibilityValue(model.panelOptions.order.title)
-            .help(L("排序"))
-
-            Button {
-                model.showsPanelFilters.toggle()
-                model.focusSearch()
-            } label: {
-                Image(systemName: "line.3.horizontal.decrease")
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.searchPanelTool(active: visible || model.hasPanelFilters))
-            .accessibilityLabel(title)
-            .accessibilityValue(model.hasPanelFilters ? L("筛选已启用") : "")
-            .help(title)
-        }
     }
 
     private var expandedBody: some View {
@@ -3815,30 +3755,8 @@ struct FileSearchView: View {
             .frame(height: Self.footerHeight)
     }
 
-    private enum FooterDensity: Equatable { case detailed, compact, icons }
-
     private var adaptiveResultFooter: some View {
-        ViewThatFits(in: .horizontal) {
-            resultFooter(density: .detailed)
-            resultFooter(density: .compact)
-            resultFooter(density: .icons)
-        }
-    }
-
-    private func pageControls(iconOnly: Bool) -> some View {
-        HStack(spacing: 8) {
-            if !model.rows.isEmpty {
-                Text(model.hasMoreResults ? L("已显示 %ld 项", model.rows.count) : L("%ld 项结果", model.rows.count))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .fixedSize(horizontal: !iconOnly, vertical: false)
-            }
-            if model.hasMoreResults && !model.isPreviewing {
-                // 输入时仍保留上一页，暂时禁用按钮，不反复插入加载指示改变页脚宽度。
-                if model.isLoadingMore { ProgressView().controlSize(.mini) }
-                searchButton(L("继续加载"), key: nil, symbol: "plus", showTitle: !iconOnly) { model.loadMoreResults() }
-                    .disabled(model.isLoadingResults)
-            }
-        }
+        FileSearchFooter(model: model, contentIndex: contentIndex)
     }
 
     private func fileRow(_ result: FileSearchResult, position: Int, compact: Bool, columns: FileResultColumns) -> some View {
@@ -3854,7 +3772,6 @@ struct FileSearchView: View {
             inFileDialog: model.inFileDialog,
             distinctFolder: model.duplicateFolderLabels[result.path],
             wasOpened: model.history?.hasOpened(result.path) == true && !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            nameHighlights: model.nameHighlightRanges(for: result),
             folderHighlightTerms: model.folderHighlightTerms,
             contentHighlightTerms: result.snippet == nil ? [] : model.contentHighlightTerms(for: result),
             compact: compact,
@@ -3933,83 +3850,6 @@ struct FileSearchView: View {
         .help(L("按“%@”排序", title))
     }
 
-    private func resultFooter(density: FooterDensity) -> some View {
-        let detailed = density == .detailed
-        let iconOnly = density == .icons
-        return HStack(spacing: iconOnly ? 6 : 8) {
-            if model.isExpanded { pageControls(iconOnly: iconOnly) }
-            if model.selectedResult != nil || model.canShowResultMenu {
-                searchButton(L("更多操作"), key: "Ctrl+O / ⌘O", symbol: "ellipsis", showKey: false, showTitle: detailed) {
-                    model.onShowResultMenu()
-                }
-                .disabled(!model.canShowResultMenu)
-            }
-            if let result = model.selectedResult {
-                if result.canSearchInside {
-                    searchButton(L("在此搜索"), key: "⌘F", symbol: "magnifyingglass", showKey: detailed, showTitle: !iconOnly) {
-                        model.searchInside(result)
-                    }
-                }
-                searchButton(model.isPreviewing ? L("关闭预览") : L("快速查看"), key: "⌘Y",
-                             symbol: model.isPreviewing ? "eye.slash" : "eye", showKey: detailed, showTitle: !iconOnly) {
-                    model.toggleQuickLook()
-                }
-            } else if case .project(let project) = model.selectedRow {
-                searchButton(L("取消固定"), key: nil, symbol: "pin.slash", showTitle: !iconOnly) { model.unpinProject(project.path) }
-            }
-            Spacer(minLength: 0)
-            if let notice = model.statusNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else if !iconOnly && !model.rows.isEmpty {
-                KeyHint(key: "Enter", action: model.showsPinnedFolders ? L("在此搜索") : model.inFileDialog ? L("前往文件夹") : L("打开"))
-            }
-            if model.statusNotice == nil, detailed, model.selectedResult != nil {
-                KeyHint(key: "Ctrl+Enter", action: L("在访达中显示"))
-            }
-            if model.hasDeferredRefresh {
-                Button {
-                    model.flushDeferredRefresh()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.accentColor).frame(width: 5, height: 5)
-                        Text(iconOnly ? L("刷新") : L("有新变化，移开后刷新"))
-                    }
-                    .font(.caption)
-                    .padding(.horizontal, 7).frame(minHeight: 22).fixedSize()
-                }
-                .buttonStyle(.chip())
-                .help(L("文件有变化；鼠标移开列表或点击此处刷新"))
-            }
-            FileSearchFooterContentStatus(
-                contentIndex: contentIndex,
-                searchesContent: model.searchesContent && [.all, .contents].contains(model.effectiveScope),
-                detailed: detailed,
-                hasMultipleScopes: model.availableScopes.count > 1,
-                isExpanded: model.isExpanded && !model.openedDirectlyExpanded,
-                inFolder: model.folder != nil
-            )
-        }
-    }
-
-    private func searchButton(_ title: String, key: String?, symbol: String, showKey: Bool = true, showTitle: Bool = true,
-                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                if showTitle { Text(title) }
-                if showKey, let key { Text(key).foregroundStyle(.secondary).font(.caption2) }
-            }
-            .font(.caption).padding(.horizontal, 7).frame(minWidth: 26, minHeight: 23).fixedSize()
-        }
-        .buttonStyle(.chip())
-        .accessibilityLabel(title)
-        .help(key.map { "\(title)  \($0)" } ?? title)
-    }
-
     private var homophoneBanner: some View {
         HStack(spacing: 8) {
             Text(L("未直接匹配"))
@@ -4077,6 +3917,236 @@ private struct FileSearchIndexingSpinner: View {
     var body: some View {
         if index.isIndexing {
             ProgressView().controlSize(.small)
+        }
+    }
+}
+
+@MainActor
+private func searchButton(_ title: String, key: String?, symbol: String, showKey: Bool = true, showTitle: Bool = true,
+                          action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+            if showTitle { Text(title) }
+            if showKey, let key { Text(key).foregroundStyle(.secondary).font(.caption2) }
+        }
+        .font(.caption).padding(.horizontal, 7).frame(minWidth: 26, minHeight: 23).fixedSize()
+    }
+    .buttonStyle(.chip())
+    .accessibilityLabel(title)
+    .help(key.map { "\(title)  \($0)" } ?? title)
+}
+
+/// 排序菜单与工具栏只随显示选项变化，不随每次文件名命中重新创建。
+private struct FileSearchHeaderTools: View {
+    let model: FileSearchModel
+    let showsInspector: Bool
+    let tight: Bool
+    let visible: Bool
+    let hasFilters: Bool
+    let galleryAvailable: Bool
+    let isGallery: Bool
+    let inspectorActive: Bool
+    let order: FileSearchOrder
+
+    var body: some View {
+        let title = visible ? L("隐藏筛选") : L("显示筛选")
+        return HStack(spacing: tight ? 2 : 4) {
+            FileSearchSyntaxButton(model: model)
+            if galleryAvailable {
+                let modeHelp = isGallery ? L("切换到列表视图（⌘1）") : L("切换到图片画廊视图（⌘2）")
+                Button {
+                    model.expandedViewMode = isGallery ? .list : .gallery
+                    model.focusSearch()
+                } label: {
+                    Image(systemName: isGallery ? "list.bullet" : "square.grid.2x2")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.searchPanelTool(active: isGallery))
+                .accessibilityLabel(isGallery ? L("列表视图") : L("画廊视图"))
+                .help(modeHelp)
+            }
+
+            if showsInspector {
+                let inspectorTitle = inspectorActive ? L("隐藏正文命中预览") : L("正文命中预览")
+                Button {
+                    model.toggleContentInspector()
+                } label: {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.searchPanelTool(active: inspectorActive))
+                .accessibilityLabel(inspectorTitle)
+                .help("\(inspectorTitle)  ⌘I")
+            }
+
+            Menu {
+                Picker(L("排序"), selection: Binding(get: { model.panelOptions.order }, set: { model.panelOptions.order = $0 })) {
+                    ForEach(FileSearchOrder.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 26, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(L("排序"))
+            .accessibilityValue(order.title)
+            .help(L("排序"))
+
+            Button {
+                model.showsPanelFilters.toggle()
+                model.focusSearch()
+            } label: {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.searchPanelTool(active: visible || hasFilters))
+            .accessibilityLabel(title)
+            .accessibilityValue(hasFilters ? L("筛选已启用") : "")
+            .help(title)
+        }
+    }
+}
+
+/// 三种宽度的按钮只依赖选中项的操作和面板状态。输入和高亮变化不必逐次重新测量。
+private struct FileSearchFooter: View {
+    let model: FileSearchModel
+    let contentIndex: ContentIndex
+    private let count: Int
+    private let hasFile: Bool
+    private let folderResult: FileSearchResult?
+    private let projectPath: String?
+    private let canCollapse: Bool
+    private let searchesContent: Bool
+    private let hasMultipleScopes: Bool
+    private let inFolder: Bool
+    private let hasMoreResults: Bool
+    private let isPreviewing: Bool
+    private let isLoadingMore: Bool
+    private let isLoadingResults: Bool
+    private let isExpanded: Bool
+    private let canShowResultMenu: Bool
+    private let showsPinnedFolders: Bool
+    private let inFileDialog: Bool
+    private let hasDeferredRefresh: Bool
+    private let statusNotice: String?
+
+    init(model: FileSearchModel, contentIndex: ContentIndex) {
+        self.model = model
+        self.contentIndex = contentIndex
+        count = model.rows.count
+        let selected = model.selectedResult
+        hasFile = selected != nil
+        folderResult = selected?.canSearchInside == true ? selected : nil
+        if case .project(let project) = model.selectedRow { projectPath = project.path }
+        else { projectPath = nil }
+        canCollapse = model.isExpanded && !model.openedDirectlyExpanded
+        searchesContent = model.searchesContent && [.all, .contents].contains(model.effectiveScope)
+        hasMultipleScopes = model.availableScopes.count > 1
+        inFolder = model.folder != nil
+        hasMoreResults = model.hasMoreResults
+        isPreviewing = model.isPreviewing
+        isLoadingMore = model.isLoadingMore
+        isLoadingResults = model.isLoadingResults
+        isExpanded = model.isExpanded
+        canShowResultMenu = model.canShowResultMenu
+        showsPinnedFolders = model.showsPinnedFolders
+        inFileDialog = model.inFileDialog
+        hasDeferredRefresh = model.hasDeferredRefresh
+        statusNotice = model.statusNotice
+    }
+
+    private enum FooterDensity: Equatable { case detailed, compact, icons }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            resultFooter(density: .detailed)
+            resultFooter(density: .compact)
+            resultFooter(density: .icons)
+        }
+    }
+
+    private func pageControls(iconOnly: Bool) -> some View {
+        HStack(spacing: 8) {
+            if count > 0 {
+                Text(hasMoreResults ? L("已显示 %ld 项", count) : L("%ld 项结果", count))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .fixedSize(horizontal: !iconOnly, vertical: false)
+            }
+            if hasMoreResults && !isPreviewing {
+                // 输入时仍保留上一页，暂时禁用按钮，不反复插入加载指示改变页脚宽度。
+                if isLoadingMore { ProgressView().controlSize(.mini) }
+                searchButton(L("继续加载"), key: nil, symbol: "plus", showTitle: !iconOnly) { model.loadMoreResults() }
+                    .disabled(isLoadingResults)
+            }
+        }
+    }
+
+    private func resultFooter(density: FooterDensity) -> some View {
+        let detailed = density == .detailed
+        let iconOnly = density == .icons
+        return HStack(spacing: iconOnly ? 6 : 8) {
+            if isExpanded { pageControls(iconOnly: iconOnly) }
+            if hasFile || canShowResultMenu {
+                searchButton(L("更多操作"), key: "Ctrl+O / ⌘O", symbol: "ellipsis", showKey: false, showTitle: detailed) {
+                    model.onShowResultMenu()
+                }
+                .disabled(!canShowResultMenu)
+            }
+            if hasFile {
+                if let result = folderResult {
+                    searchButton(L("在此搜索"), key: "⌘F", symbol: "magnifyingglass", showKey: detailed, showTitle: !iconOnly) {
+                        model.searchInside(result)
+                    }
+                }
+                searchButton(isPreviewing ? L("关闭预览") : L("快速查看"), key: "⌘Y",
+                             symbol: isPreviewing ? "eye.slash" : "eye", showKey: detailed, showTitle: !iconOnly) {
+                    model.toggleQuickLook()
+                }
+            } else if let projectPath {
+                searchButton(L("取消固定"), key: nil, symbol: "pin.slash", showTitle: !iconOnly) { model.unpinProject(projectPath) }
+            }
+            Spacer(minLength: 0)
+            if let notice = statusNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else if !iconOnly && count > 0 {
+                KeyHint(key: "Enter", action: showsPinnedFolders ? L("在此搜索") : inFileDialog ? L("前往文件夹") : L("打开"))
+            }
+            if statusNotice == nil, detailed, hasFile {
+                KeyHint(key: "Ctrl+Enter", action: L("在访达中显示"))
+            }
+            if hasDeferredRefresh {
+                Button {
+                    model.flushDeferredRefresh()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.accentColor).frame(width: 5, height: 5)
+                        Text(iconOnly ? L("刷新") : L("有新变化，移开后刷新"))
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 7).frame(minHeight: 22).fixedSize()
+                }
+                .buttonStyle(.chip())
+                .help(L("文件有变化；鼠标移开列表或点击此处刷新"))
+            }
+            FileSearchFooterContentStatus(
+                contentIndex: contentIndex,
+                searchesContent: searchesContent,
+                detailed: detailed,
+                hasMultipleScopes: hasMultipleScopes,
+                isExpanded: canCollapse,
+                inFolder: inFolder
+            )
         }
     }
 }
@@ -4359,6 +4429,30 @@ struct FileResultIcon: View {
     }
 }
 
+private final class FileTitleUpdates: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+}
+
+/// 同一文件继续命中时，仅标题需要随输入改变高亮。保持行内图标、目录、悬停和按钮不变。
+private struct FileResultTitle: View {
+    @ObservedObject var updates: FileTitleUpdates
+    let model: FileSearchModel
+    let result: FileSearchResult
+    let expanded: Bool
+    let isSelected: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Text(TextHighlight.attributed(
+            result.name, spans: model.nameHighlightRanges(for: result), fontSize: 14,
+            highlightColor: expanded ? TextHighlight.highlightColor(for: colorScheme, selected: isSelected) : .primary
+        ))
+        .font(.system(size: 14))
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+}
+
 private struct FileResultRow: View, Equatable {
     let model: FileSearchModel
     let result: FileSearchResult
@@ -4370,7 +4464,6 @@ private struct FileResultRow: View, Equatable {
     let inFileDialog: Bool
     let distinctFolder: String?
     let wasOpened: Bool
-    let nameHighlights: [Range<String.Index>]
     let folderHighlightTerms: [String]
     let contentHighlightTerms: [String]
     let compact: Bool
@@ -4383,7 +4476,7 @@ private struct FileResultRow: View, Equatable {
             && lhs.isRenaming == rhs.isRenaming && lhs.renameFocusToken == rhs.renameFocusToken
             && lhs.confirmingDelete == rhs.confirmingDelete && lhs.expanded == rhs.expanded
             && lhs.inFileDialog == rhs.inFileDialog && lhs.distinctFolder == rhs.distinctFolder
-            && lhs.wasOpened == rhs.wasOpened && lhs.nameHighlights == rhs.nameHighlights
+            && lhs.wasOpened == rhs.wasOpened
             && lhs.folderHighlightTerms == rhs.folderHighlightTerms && lhs.contentHighlightTerms == rhs.contentHighlightTerms
             && lhs.compact == rhs.compact && lhs.columns == rhs.columns
     }
@@ -4587,13 +4680,7 @@ private struct FileResultRow: View, Equatable {
     }
 
     private var highlightedName: some View {
-        Text(TextHighlight.attributed(
-            result.name, spans: nameHighlights, fontSize: 14,
-            highlightColor: expanded ? TextHighlight.highlightColor(for: colorScheme, selected: isSelected) : .primary
-        ))
-        .font(.system(size: 14))
-        .lineLimit(1)
-        .truncationMode(.middle)
+        FileResultTitle(updates: model.titleUpdates, model: model, result: result, expanded: expanded, isSelected: isSelected)
     }
 
     /// 搜索词在文件名、父目录或正文摘要中的实际命中位置（词首优先、重音折叠、支持拼音）。

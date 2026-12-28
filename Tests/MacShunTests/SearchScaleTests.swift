@@ -58,6 +58,40 @@ struct SearchScaleTests {
         #expect(cache.lookup(key, limit: 61, in: index).rows == nil)
     }
 
+    @Test func chineseAndPinyinPrefixesKeepOffsetsAcrossSkippedAndSplitFolders() throws {
+        func file(_ name: String, display: String? = nil) -> FileEntry {
+            FileEntry(name: name, isDirectory: false, isPackage: false, displayName: display)
+        }
+        let ordinary = FolderEntries([file("notes"), file("readme", display: "manual")])
+        let common = FolderEntries([file("年度计划.pdf"), file("report")])
+        var folders = IndexedFolders()
+        for i in 0..<8400 {
+            folders["/han/\(i)"] = common
+            folders["/other/\(i)"] = ordinary
+        }
+        folders["/label"] = FolderEntries([file("statement", display: "年度报价")])
+        folders["/exclude"] = FolderEntries([file("年度报价.pdf")])
+        var large = FolderEntries()
+        for i in 0..<IndexedFolders.sliceThreshold { large.append(file("part-\(i)")) }
+        large.append(file("年度报价.xlsx"))
+        folders["/split"] = large
+        let cache = FileNameCache()
+        for word in ["年度报价", "ndbj", "niandubj", "niandubaojia"] {
+            cache.reset()
+            for n in 1...word.count {
+                let search = FileNameSearch(query: .init(String(word.prefix(n))), limit: 5,
+                                            boosts: ["/label/statement": 5], preferredFolder: nil,
+                                            excludedFolders: ["/exclude"])
+                let ranked = try #require(search.run(in: folders, cache: cache, isCancelled: { false }))
+                let full = try #require(search.run(in: folders, isCancelled: { false }))
+                #expect(ranked.results == full.results)
+                if n == word.count {
+                    #expect(Set(ranked.results.map(\.path)) == ["/label/statement", "/split/年度报价.xlsx"])
+                }
+            }
+        }
+    }
+
     @Test func typedPrefixesKeepAllFoldersIncludingLargeOnes() throws {
         var index = IndexedFolders()
         let ordinary = FolderEntries([FileEntry(name: "notes.csv", isDirectory: false, isPackage: false)])
@@ -79,6 +113,25 @@ struct SearchScaleTests {
             #expect(actual.results == all.results)
             #expect(actual.results.count == (text == "prefix-x" ? 0 : 3))
         }
+    }
+
+    @Test func matchingSlicesOfTheSameFolderUseOneCacheSlot() throws {
+        let common = FolderEntries([FileEntry(name: "report", isDirectory: false, isPackage: false)])
+        var folders = IndexedFolders()
+        for i in 0..<8191 { folders["/small/\(i)"] = common }
+        var large = FolderEntries()
+        for i in 0..<IndexedFolders.sliceThreshold {
+            large.append(FileEntry(name: i.isMultiple(of: 2048) ? "report-\(i)" : "other-\(i)",
+                                   isDirectory: false, isPackage: false))
+        }
+        folders["/split"] = large
+        let cache = FileNameCache()
+        let request = FileNameSearch(query: .init("rep"), limit: 5, boosts: [:], preferredFolder: nil)
+        _ = try #require(request.run(in: folders, cache: cache, isCancelled: { false }))
+        let key = try #require(FileNameCache.Key(.init(query: .init("repo"), limit: 5, boosts: [:], preferredFolder: nil)))
+        let candidates = try #require(cache.lookup(key, limit: 5, in: folders).directories)
+        #expect(candidates.count == 8192)
+        #expect(candidates.contains("/split"))
     }
 
     @Test func finishedPrefixesKeepSmallPagesWithoutTruncatingLaterRequests() throws {
@@ -187,8 +240,26 @@ struct SearchScaleTests {
                 let reference = PinyinIndex.syllableMatch(Array(term), chars)
                 let actual = bytes.withUnsafeBufferPointer { PinyinIndex.syllableMatch(Array(term.utf8), encoded: $0) }
                 #expect(actual == reference)
+                let compiled = PinyinIndex.SyllablePattern(Array(term.utf8))
+                if let compiled {
+                    #expect(bytes.withUnsafeBufferPointer { compiled.matches($0) } == reference)
+                } else {
+                    #expect(term.utf8.count > 64)
+                }
             }
         }
+    }
+
+    @Test func compiledPinyinDoesNotBridgeAnUnknownSyllableOrSkipLetters() throws {
+        let encoded: [UInt8] = Array("nian\0du\0".utf8) + [0xff, 0] + Array("lv\0se\0a\0b".utf8)
+        for term in ["n", "nd", "niand", "lu", "lv", "lsab", "lseab", "luseab", "ab", "nls", "nida", "dl", "le", "lb", "xx"] {
+            let word = Array(term.utf8)
+            let pattern = try #require(PinyinIndex.SyllablePattern(word))
+            let expected = encoded.withUnsafeBufferPointer { PinyinIndex.syllableMatch(word, encoded: $0) }
+            #expect(encoded.withUnsafeBufferPointer { pattern.matches($0) } == expected)
+        }
+        #expect(PinyinIndex.SyllablePattern([]) == nil)
+        #expect(PinyinIndex.SyllablePattern(Array("报价".utf8)) == nil)
     }
 
     @Test func largeDurableCacheDefersBurstRewritesWithoutLosingChanges() {
