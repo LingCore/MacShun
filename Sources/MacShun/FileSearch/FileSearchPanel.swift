@@ -974,8 +974,13 @@ final class FileSearchModel: ObservableObject {
         var folderName: String { (path as NSString).lastPathComponent }
     }
 
+    private var lastInput: TimeInterval = 0
+
     @Published var query = "" {
         didSet {
+            let now = ProcessInfo.processInfo.systemUptime
+            let interval = now - lastInput
+            if query != oldValue { lastInput = now }
             if !changingFolder { pageLimit = Self.pageSize }
             cancelRename(refocus: false)
             isNavigatingGrid = false
@@ -1006,6 +1011,7 @@ final class FileSearchModel: ObservableObject {
                 if activeNameSearch != nil {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.waitingForNames else { return }
+                        self.pendingStaleClear = nil
                         self.merge(resetSelection: true)
                     }
                     pendingStaleClear = work
@@ -1017,12 +1023,20 @@ final class FileSearchModel: ObservableObject {
                 merge(resetSelection: true)
                 searchNames(resetSelection: false)
             }
-            scheduleContentSearch()
+            // 慢速补字时提前启动已索引正文查询，尽量和文件名一起发布。
+            // 快速连打、首字和只搜正文时保留原有的合并窗口。
+            let coalesce = pendingStaleClear != nil && interval >= 0.09 && interval <= 0.5
+                && !oldValue.isEmpty && query.hasPrefix(oldValue) && query != oldValue
+            scheduleContentSearch(coalesceWithNames: coalesce)
         }
     }
     /// 明确匹配的系统功能、文件名、文件正文，各自保留类型与操作。
     @Published private(set) var rows: [LauncherRow] = [] {
-        didSet { updateFolderLabels(previous: oldValue) }
+        didSet {
+            displayedQuery = parsedQuery
+            displayedText = query
+            updateFolderLabels(previous: oldValue)
+        }
     }
     private(set) var duplicateFolderLabels: [String: String] = [:]
 
@@ -1382,6 +1396,11 @@ final class FileSearchModel: ObservableObject {
     var finderFolder: FinderSearchFolder?
     @Published private(set) var directoryStatus: FileNameSearch.DirectoryStatus?
     private var parsedQuery = FileMatcher.Query("")
+    // 等待新结果的几十毫秒内，旧行保留与它们对应的高亮，不随每一键重排两次。
+    private var displayedQuery = FileMatcher.Query("")
+    private var displayedText = ""
+    var showingPreviousResults: Bool { !rows.isEmpty && displayedText != query }
+    private var rowQuery: FileMatcher.Query { showingPreviousResults ? displayedQuery : parsedQuery }
     private var keywordFolder: FileSearchFolder?
     private var keywordTarget: PinnedSearchFolder?
     private var searchText = ""
@@ -1474,7 +1493,8 @@ final class FileSearchModel: ObservableObject {
                     guard self.searchesNames,
                           !self.query.isEmpty || self.folder != nil || self.hasPanelFilters else { return }
                     // 鼠标停在结果列表上时暂缓重排，避免正要点击的行突然跳走；移开指针后立刻刷新。
-                    if self.hoveredPath != nil && !self.rows.isEmpty {
+                    if self.isRenaming { self.deferredNameRefresh = true; return }
+                    if self.hasHoveredResult {
                         self.deferredNameRefresh = true
                         if !self.hasDeferredRefresh { self.hasDeferredRefresh = true }
                         return
@@ -1487,7 +1507,9 @@ final class FileSearchModel: ObservableObject {
                     }
                 }
                 self.pendingIndexRefresh = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
+                // 首屏尚未命中时，下一帧就补搜。大批初扫和已有列表仍合并通知。
+                let delay = self.rows.isEmpty ? 16 : (self.index.isIndexing || self.index.isScanningDrives ? 120 : 48)
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: work)
             }
             .store(in: &subscriptions)
         // 正文改写、收录范围变化也需要刷新，即使文档总数相同。
@@ -1495,7 +1517,8 @@ final class FileSearchModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.isShown, self.searchesTextForQuery else { return }
-                if self.hoveredPath != nil && !self.rows.isEmpty {
+                if self.isRenaming { self.deferredContentRefresh = true; return }
+                if self.hasHoveredResult {
                     self.deferredContentRefresh = true
                     if !self.hasDeferredRefresh { self.hasDeferredRefresh = true }
                     return
@@ -1506,7 +1529,13 @@ final class FileSearchModel: ObservableObject {
             .store(in: &subscriptions)
     }
 
+    private var hasHoveredResult: Bool {
+        guard let hoveredPath else { return false }
+        return rows.contains { $0.file?.path == hoveredPath }
+    }
+
     func flushDeferredRefresh() {
+        guard !isRenaming else { return }
         let needsNames = deferredNameRefresh
         let needsContent = deferredContentRefresh
         clearDeferredRefresh()
@@ -1559,6 +1588,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     func nameHighlightRanges(for result: FileSearchResult) -> [Range<String.Index>] {
+        let parsedQuery = rowQuery
         guard parsedQuery.directoryInput?.listsChildren != true else { return [] }
         var terms: [String] = []
         var highlights: [Range<String.Index>] = []
@@ -1579,12 +1609,13 @@ final class FileSearchModel: ObservableObject {
     }
 
     var folderHighlightTerms: [String] {
-        parsedQuery.branches.filter(\.usesFolderWords).flatMap { $0.terms.map(\.text) }
+        rowQuery.branches.filter(\.usesFolderWords).flatMap { $0.terms.map(\.text) }
     }
 
     var contentHighlightTerms: [String] { parsedQuery.branches.flatMap(\.contentTerms) }
 
     func contentHighlightTerms(for result: FileSearchResult) -> [String] {
+        let parsedQuery = rowQuery
         if parsedQuery.alternatives.isEmpty { return parsedQuery.contentTerms }
         return parsedQuery.alternatives.filter {
             $0.filters.types.acceptsDocuments && $0.filters.accepts(fileAt: result.path)
@@ -2158,10 +2189,11 @@ final class FileSearchModel: ObservableObject {
     }
 
     var isLoadingResults: Bool { activeNameSearch != nil || searchingContent }
+    var isLoadingMore: Bool { pageLimit > Self.pageSize && isLoadingResults && !waitingForNames }
     var visiblePageRows = 10
 
     func loadMoreResults(refocus: Bool = true) {
-        guard hasMoreResults, !isLoadingResults, refocus || (isShown && isExpanded && !isPreviewing) else { return }
+        guard hasMoreResults, !isLoadingResults, !isRenaming, refocus || (isShown && isExpanded && !isPreviewing) else { return }
         let needsNames = searchesNames && (nameResultsQuery != query || nameResults.count > pageLimit)
         let needsContents = canSearchCurrentContent && (contentResultsQuery != query || contentResults.count > pageLimit)
         // 自动滚动时逐步增大批次，减少长列表重排。手动、正文和临时目录仍只取一页。
@@ -2199,6 +2231,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     func searchInside(_ result: FileSearchResult) {
+        guard !showingPreviousResults else { return }
         guard result.canSearchInside else { return }
         enterFolder(result.path, returningTo: .file(result.path))
     }
@@ -2259,7 +2292,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     func beginRename(_ result: FileSearchResult) {
-        guard !inFileDialog, !isPreviewing,
+        guard !showingPreviousResults, !inFileDialog, !isPreviewing,
               let position = rows.firstIndex(where: { $0.id == .file(result.path) }) else { return }
         selection = position
         cancelDelete()
@@ -2291,6 +2324,13 @@ final class FileSearchModel: ObservableObject {
         renameDraft = ""
         renameError = nil
         if refocus { focusToken += 1 }
+        // 等此次点击、切词或关闭操作完成，再补查编辑期间积累的变化。
+        if deferredNameRefresh || deferredContentRefresh {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isShown else { return }
+                self.flushDeferredRefresh()
+            }
+        }
     }
 
     private func applyRenamedOutcome(_ outcome: FileRename.Outcome) {
@@ -2400,6 +2440,8 @@ final class FileSearchModel: ObservableObject {
             self.activeNameSearch = nil
             self.pendingStaleClear?.cancel()
             self.pendingStaleClear = nil
+            // 开始重命名前发出的查询也不能挪动编辑行。
+            if self.isRenaming { self.deferredNameRefresh = true; return }
             self.directoryStatus = page.directory
             self.nameResults = page.results
             self.nameResultsQuery = self.query
@@ -2431,7 +2473,7 @@ final class FileSearchModel: ObservableObject {
     }
 
     /// 内容搜索稍等一下再发（打字很快时只搜最后一次），旧的结果先留着，新的来了再换，免得列表一闪一闪。
-    private func scheduleContentSearch() {
+    private func scheduleContentSearch(coalesceWithNames: Bool = false) {
         invalidateContentSearch()
         let q = query
         let words = searchText
@@ -2440,7 +2482,10 @@ final class FileSearchModel: ObservableObject {
             searchingContent = false
             if !contentResults.isEmpty {
                 contentResults = []
-                merge(resetSelection: false)
+                contentResultsQuery = nil
+                // 删回一个字母后正文暂时不够长。让已有的短时保留逻辑接管，
+                // 不要在新文件名返回之前清空整张列表。
+                if !waitingForNames { merge(resetSelection: false) }
             }
             return
         }
@@ -2453,6 +2498,11 @@ final class FileSearchModel: ObservableObject {
             self.contentIndex.search(words, limit: limit, within: folderPath, options: options, cancelled: cancelled) { [weak self] hits in
                 // 关键词、范围变了就不要了（只看关键词：文件名重搜不影响内容结果）
                 guard let self, self.isShown, self.contentCancelled === cancelled else { return }
+                if self.isRenaming {
+                    self.searchingContent = false
+                    self.deferredContentRefresh = true
+                    return
+                }
                 // 打开过的文件往前放，其余按相关程度
                 let boosts = self.history?.boosts() ?? [:]
                 self.contentResults = hits.enumerated().map { position, hit in
@@ -2463,6 +2513,10 @@ final class FileSearchModel: ObservableObject {
                 .sorted { $0.score > $1.score }
                 self.contentResultsQuery = q
                 self.searchingContent = false
+                // 文件名回调和原有 100ms 兜底都会合并该批正文。旧行的可操作性
+                // 由已发布的查询校验，不能因为新正文先返回就放行。
+                if coalesceWithNames && self.waitingForNames && self.pendingStaleClear != nil
+                    && self.restoreFolderSelection == nil && !self.contentNeedsRefresh { return }
                 self.merge(resetSelection: false)
                 if let id = self.restoreFolderSelection {
                     self.restoreFolderSelection = nil
@@ -2473,7 +2527,7 @@ final class FileSearchModel: ObservableObject {
             }
         }
         pendingContentSearch = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(coalesceWithNames ? 25 : 80), execute: work)
     }
 
     /// 合并两路结果。同一个文件名字和内容都匹配时只列在文件名里。选中的那条尽量不动。
@@ -2629,7 +2683,7 @@ final class FileSearchModel: ObservableObject {
     func handleFolderKey(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "f",
-           let result = selectedResult, result.canSearchInside {
+           !showingPreviousResults, let result = selectedResult, result.canSearchInside {
             if !event.isARepeat { searchInside(result) }
             return true
         }
@@ -2659,7 +2713,7 @@ final class FileSearchModel: ObservableObject {
             }
         }
         if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "c",
-           let result = selectedResult {
+           !showingPreviousResults, let result = selectedResult {
             if !event.isARepeat {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(result.path, forType: .string)
@@ -2803,7 +2857,8 @@ final class FileSearchModel: ObservableObject {
         let flags = NSApp.currentEvent?.modifierFlags ?? []
         let reveal = flags.contains(.control) || flags.contains(.command)
         if let clicked {
-            guard !waitingForNames || (clicked.snippet != nil && contentResultsQuery == query) else { return }
+            guard !showingPreviousResults,
+                  !waitingForNames || (clicked.snippet != nil && contentResultsQuery == query) else { return }
             pendingSelectionAction = nil
             onAction(clicked, reveal ? .reveal : primaryAction)
         } else {
@@ -2817,12 +2872,13 @@ final class FileSearchModel: ObservableObject {
     }
 
     var waitingForNames: Bool {
-        searchesNames && activeNameSearch != nil && nameResultsQuery != query
+        // A → 关键词 B → A 时，缓存的查询仍可能是 A，屏幕上却是刚同步插入的 B。
+        searchesNames && activeNameSearch != nil && (nameResultsQuery != query || showingPreviousResults)
     }
 
     /// 快速打字后立即回车时，只打开这一轮的结果。全文检索可能比文件名晚返回。
     private func finishSelectionAction() {
-        guard let action = pendingSelectionAction, isShown else { return }
+        guard let action = pendingSelectionAction, isShown, !showingPreviousResults else { return }
         if case .feature(let feature) = selectedRow {
             pendingSelectionAction = nil
             if case .open = action { onFeature(feature) }
@@ -2859,13 +2915,14 @@ final class FileSearchModel: ObservableObject {
     }
 
     func numberedResult(_ row: FileSearchQuickOpen.Row) -> FileSearchResult? {
-        guard canNumberFiles, rows.indices.contains(row.position), let file = rows[row.position].file,
+        guard canNumberFiles, !showingPreviousResults, rows.indices.contains(row.position), let file = rows[row.position].file,
               file.path == row.path else { return nil }
         if file.snippet != nil { return contentResultsQuery == query ? file : nil }
         return waitingForNames ? nil : file
     }
 
     var canShowResultMenu: Bool {
+        guard !showingPreviousResults else { return false }
         switch selectedRow {
         case .file(let result):
             return !waitingForNames && (result.snippet == nil || !searchingContent || contentResultsQuery == query)
@@ -2887,7 +2944,7 @@ final class FileSearchModel: ObservableObject {
 
     /// 右键菜单。先选中这一条（像访达那样），看得出菜单是对哪一条的
     func contextMenu(for result: FileSearchResult) -> NSMenu? {
-        guard let position = rows.firstIndex(where: { $0.id == .file(result.path) }) else { return nil }
+        guard !showingPreviousResults, let position = rows.firstIndex(where: { $0.id == .file(result.path) }) else { return nil }
         selection = position
         let pinItem: NSMenuItem?
         if result.canSearchInside && !inFileDialog {
@@ -2995,8 +3052,13 @@ final class FileSearchModel: ObservableObject {
         } else { merge(resetSelection: false) }
     }
 
+    func dragItem(for result: FileSearchResult) -> NSItemProvider {
+        showingPreviousResults ? NSItemProvider() : NSItemProvider(object: result.fileURL as NSURL)
+    }
+
     /// 结果右边的按钮。定位、复制做完关掉搜索框（和右键菜单一样）；删除要点两下
     func tapped(_ button: FileRowButton, on result: FileSearchResult, clickCount: Int = 1) {
+        guard !showingPreviousResults else { return }
         switch button {
         case .reveal:
             cancelDelete()
@@ -3076,7 +3138,16 @@ final class FileSearchModel: ObservableObject {
     func loadIcon(for result: FileSearchResult) async -> NSImage? {
         if let image = cachedIcon(for: result) { return image }
         do {
-            try await Task.sleep(for: .milliseconds(65))
+            // 连续补字时避免为很快就要消失的中间结果成批请求图标。
+            // 已经停下时仍按原有的滚动节奏加载。
+            var wait = max(0.065, lastInput + 0.20 - ProcessInfo.processInfo.systemUptime)
+            repeat {
+                try await Task.sleep(for: .seconds(wait))
+                try Task.checkCancellation()
+                guard isShown else { return nil }
+                // 文件仍在同一位置时，SwiftUI 不会重启 task，也要等这一轮连续输入结束。
+                wait = lastInput + 0.20 - ProcessInfo.processInfo.systemUptime
+            } while wait > 0
             let request = QLThumbnailGenerator.Request(fileAt: result.fileURL, size: CGSize(width: 48, height: 48),
                                                        scale: 2, representationTypes: .icon)
             let generator = QLThumbnailGenerator.shared
@@ -3594,7 +3665,7 @@ struct FileSearchView: View {
         let position: Int
         let viewportHeight: CGFloat
     }
-    private enum ListAnchor: Hashable { case top }
+    private enum ListAnchor: Hashable { case top, row(Int) }
 
     private func resultList(compact: Bool, viewportHeight: CGFloat, fileColumns: FileResultColumns) -> some View {
         let expanded = model.isExpanded
@@ -3608,7 +3679,8 @@ struct FileSearchView: View {
                         Color.clear.frame(height: Self.listPadding).id(ListAnchor.top)
                         if model.showsHomophoneBanner { homophoneBanner }
                         if model.showsPinnedFolders { sectionHeader(L("常用项目夹")) }
-                        ForEach(Array(model.rows.enumerated()), id: \.element.id) { position, row in
+                        // 复用相同位置的视图。查询结果和选择仍以路径识别，只有滚动锚点使用行号。
+                        ForEach(Array(model.rows.enumerated()), id: \.offset) { position, row in
                             VStack(spacing: 0) {
                                 if position == contentStart { sectionHeader(L("文件内容")) }
                                 switch row {
@@ -3638,7 +3710,7 @@ struct FileSearchView: View {
                                         .onAppear { if expanded { model.approachPageEnd(position, id: row.id) } }
                                 }
                             }
-                            .id(row.id)
+                            .id(ListAnchor.row(position))
                         }
                         if expanded && model.hasMoreResults {
                             FileSearchLoadMoreSentinel(model: model)
@@ -3664,9 +3736,9 @@ struct FileSearchView: View {
                     let selectionChanged = old.selection != new.selection || old.position != new.position
                     let becameVisible = old.viewportHeight < minHeight
                     guard selectionChanged || becameVisible || !expanded else { return }
-                    guard let selected = model.selectedRow else { return }
+                    guard model.selectedRow != nil else { return }
                     if model.selection == 0 { proxy.scrollTo(ListAnchor.top, anchor: .top) }
-                    else { proxy.scrollTo(selected.id) }
+                    else { proxy.scrollTo(ListAnchor.row(model.selection)) }
                     // macOS 15 的 LazyVStack 滚到末行时可能把下方 1pt 哨兵留在视口外，选中到达页尾时主动续页。
                     if expanded && selectionChanged && model.hasMoreResults && !model.rows.isEmpty
                         && model.selection >= model.rows.count - 1 {
@@ -3716,7 +3788,7 @@ struct FileSearchView: View {
             }
             if model.hasMoreResults && !model.isPreviewing {
                 // 输入时仍保留上一页，暂时禁用按钮，不反复插入加载指示改变页脚宽度。
-                if model.isLoadingResults && !model.waitingForNames { ProgressView().controlSize(.mini) }
+                if model.isLoadingMore { ProgressView().controlSize(.mini) }
                 searchButton(L("继续加载"), key: nil, symbol: "plus", showTitle: !iconOnly) { model.loadMoreResults() }
                     .disabled(model.isLoadingResults)
             }
@@ -3730,6 +3802,7 @@ struct FileSearchView: View {
             result: result,
             isSelected: position == model.selection,
             isRenaming: isRenamingRow,
+            renameFocusToken: isRenamingRow ? model.renameFocusToken : 0,
             confirmingDelete: model.confirmingDelete == result.path,
             expanded: model.isExpanded,
             inFileDialog: model.inFileDialog,
@@ -3740,7 +3813,7 @@ struct FileSearchView: View {
             contentHighlightTerms: result.snippet == nil ? [] : model.contentHighlightTerms(for: result),
             compact: compact,
             columns: columns
-        )
+        ).equatable()
         return Group {
             if isRenamingRow {
                 row
@@ -3762,7 +3835,7 @@ struct FileSearchView: View {
                 }
             }
         }
-        .onDrag { NSItemProvider(object: result.fileURL as NSURL) }
+        .onDrag { model.dragItem(for: result) }
         .overlay(ContextMenuArea(quickRow: .init(position: position, path: result.path)) {
             isRenamingRow ? nil : model.contextMenu(for: result)
         })
@@ -4217,11 +4290,12 @@ struct FileSearchLoadMoreSentinel: View {
 /// 单行异步图标：先用零磁盘 I/O 的类型图标占位，后台取真实图标后只刷新这一格。
 @MainActor
 private final class FileIconLoader: ObservableObject {
-    @Published var image: NSImage?
+    @Published private var loaded: (path: String, image: NSImage)?
+    func image(for path: String) -> NSImage? { loaded?.path == path ? loaded?.image : nil }
     func load(model: FileSearchModel, result: FileSearchResult) async {
         let resolved = await model.loadIcon(for: result)
         guard !Task.isCancelled else { return }
-        image = resolved
+        loaded = resolved.map { (result.path, $0) }
     }
 }
 
@@ -4232,18 +4306,19 @@ struct FileResultIcon: View {
     @StateObject private var loader = FileIconLoader()
 
     var body: some View {
-        Image(nsImage: loader.image ?? model.cachedIcon(for: result) ?? model.placeholderIcon(for: result))
+        Image(nsImage: loader.image(for: result.path) ?? model.cachedIcon(for: result) ?? model.placeholderIcon(for: result))
             .resizable()
             .frame(width: size, height: size)
             .task(id: result.path) { await loader.load(model: model, result: result) }
     }
 }
 
-private struct FileResultRow: View {
+private struct FileResultRow: View, Equatable {
     let model: FileSearchModel
     let result: FileSearchResult
     let isSelected: Bool
     let isRenaming: Bool
+    let renameFocusToken: Int
     let confirmingDelete: Bool
     let expanded: Bool
     let inFileDialog: Bool
@@ -4256,6 +4331,16 @@ private struct FileResultRow: View {
     let columns: FileResultColumns
 
     @Environment(\.colorScheme) private var colorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.result == rhs.result && lhs.isSelected == rhs.isSelected
+            && lhs.isRenaming == rhs.isRenaming && lhs.renameFocusToken == rhs.renameFocusToken
+            && lhs.confirmingDelete == rhs.confirmingDelete && lhs.expanded == rhs.expanded
+            && lhs.inFileDialog == rhs.inFileDialog && lhs.distinctFolder == rhs.distinctFolder
+            && lhs.wasOpened == rhs.wasOpened && lhs.nameHighlights == rhs.nameHighlights
+            && lhs.folderHighlightTerms == rhs.folderHighlightTerms && lhs.contentHighlightTerms == rhs.contentHighlightTerms
+            && lhs.compact == rhs.compact && lhs.columns == rhs.columns
+    }
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser.path
     private static let sizeFormatter: ByteCountFormatter = {
@@ -4326,7 +4411,7 @@ private struct FileResultRow: View {
                             isDirectory: result.isDirectory,
                             isPackage: result.isDirectory && !result.canSearchInside
                         ),
-                        focusToken: model.renameFocusToken,
+                        focusToken: renameFocusToken,
                         onCommit: { model.commitRename() },
                         onCancel: { model.cancelRename() },
                         onFocusLost: { model.cancelRename(refocus: false) }
@@ -4347,7 +4432,7 @@ private struct FileResultRow: View {
                                     .accessibilityLabel(fullFolderText)
                             }
                         }
-                        Text(highlighted(snippet, terms: contentHighlightTerms, size: 12, includePinyin: false))
+                        highlighted(snippet, terms: contentHighlightTerms, size: 12, includePinyin: false)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -4369,7 +4454,7 @@ private struct FileResultRow: View {
                             if result.isHomophone { Text(L("同音")).font(.caption2).foregroundStyle(.secondary) }
                         }
                         if !columns.showsFolder {
-                            Text(highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true))
+                            highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -4384,7 +4469,7 @@ private struct FileResultRow: View {
                     actions
                 }
                 if columns.showsFolder {
-                    Text(highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true))
+                    highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true)
                         .frame(width: FileResultColumns.folderWidth, alignment: .leading)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                         .accessibilityLabel(fullFolderText)
@@ -4400,12 +4485,9 @@ private struct FileResultRow: View {
             }
             .modifier(FileSearchRowStyle(expanded: expanded, selected: isSelected, hovering: hovering))
             .help(helpText)
-            .onChange(of: hovering) { _, inside in
-                if inside {
-                    model.hoveredPath = result.path
-                } else if model.hoveredPath == result.path {
-                    model.hoveredPath = nil
-                }
+            .onChange(of: hovering ? result.path : nil) { previous, current in
+                if let current { model.hoveredPath = current }
+                else if model.hoveredPath == previous { model.hoveredPath = nil }
             }
         }
     }
@@ -4469,15 +4551,16 @@ private struct FileResultRow: View {
     }
 
     /// 搜索词在文件名、父目录或正文摘要中的实际命中位置（词首优先、重音折叠、支持拼音）。
-    private func highlighted(_ value: String, terms: [String], size: CGFloat, includePinyin: Bool) -> AttributedString {
-        TextHighlight.attributed(
+    private func highlighted(_ value: String, terms: [String], size: CGFloat, includePinyin: Bool) -> Text {
+        guard !terms.isEmpty else { return Text(verbatim: value) }
+        return Text(TextHighlight.attributed(
             value,
             terms: terms,
             fontSize: size,
             highlightColor: expanded ? TextHighlight.highlightColor(for: colorScheme, selected: isSelected) : .primary,
             weight: .semibold,
             includePinyin: includePinyin
-        )
+        ))
     }
 }
 

@@ -6,6 +6,20 @@ import Testing
 
 @Suite("正文索引快速启动")
 struct ContentStartupTests {
+    @Test func extractionConcurrencyAccountsForScansAndHeavyDocuments() {
+        typealias Job = ContentIndex.PendingDocument
+        #expect(Job(kind: .image, size: 4096).batchLimit(ocr: true, lowPower: false) == 1)
+        let pdf = Job(kind: .pdf, size: 1024)
+        #expect(pdf.batchLimit(ocr: true, lowPower: false) == 1)
+        #expect(pdf.batchLimit(ocr: false, lowPower: false) == 2)
+        #expect(pdf.batchLimit(ocr: false, lowPower: true) == 1)
+        for format in [ContentExtractor.Kind.docx, .xlsx, .pptx, .rtf, .legacyDoc, .epub, .pdf] {
+            #expect(Job(kind: format, size: 16 << 20).batchLimit(ocr: false, lowPower: false) == 1)
+            #expect(Job(kind: format, size: 8192).batchLimit(ocr: false, lowPower: false) == 2)
+        }
+        #expect(Job(kind: .text, size: 32 << 20).batchLimit(ocr: true, lowPower: false) == 16)
+    }
+
     @Test func fastNormalizationCoversOnlyStableUTF8() {
         let basic = String(String.UnicodeScalarView((0x4E00...0x9FFF).compactMap(Unicode.Scalar.init)))
         let key = "/example/" + basic + "/A-123.txt"

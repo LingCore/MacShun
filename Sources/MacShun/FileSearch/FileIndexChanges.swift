@@ -69,3 +69,49 @@ struct FileIndexChanges {
         if type == 0 || type & directory != 0, directories[path] == nil { directories[path] = false }
     }
 }
+
+/// FSEvents 按物理路径报告系统目录，Foundation 可能给出 /var、/tmp 等短路径。
+/// 只对应系统的这几组别名，不解析用户创建的链接，也不改变结果里显示的路径。
+struct LocalWatchPaths {
+    let roots: [String]
+    private let aliases: [String]
+    private let requested: [String]
+
+    init(_ paths: [String]) {
+        let short = paths.filter { path in
+            ["/tmp", "/var", "/etc"].contains { SearchVolume.contains(path, under: $0) }
+        }
+        requested = paths
+        aliases = short
+        roots = short.isEmpty ? paths : Array(Set(paths.map { short.contains($0) ? "/private" + $0 : $0 }))
+    }
+
+    func directories(_ changes: [String: Bool]) -> [String: Bool] {
+        guard !aliases.isEmpty else { return changes }
+        var result = changes
+        for (path, recursive) in changes where path.hasPrefix("/private/") {
+            let short = String(path.dropFirst("/private".count))
+            guard aliases.contains(where: { SearchVolume.contains(short, under: $0) }) else { continue }
+            result[short] = recursive || result[short] == true
+            if !requested.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                result[path] = nil
+            }
+        }
+        return result
+    }
+}
+
+/// FSEvents 可以在一次解压中连续交付多批通知。显示面板时也要留一个短合并窗口，
+/// 后台持续写入则恢复常规合并，避免低于风暴门槛的定时保存反复触发大目录核对。
+struct LocalChangePacing {
+    private var quickBatches = 0
+
+    mutating func delay(visible: Bool, quiet: Bool, small: Bool, stormLevel: Int,
+                        stormDelay: TimeInterval, scheduled: Bool) -> TimeInterval {
+        if quiet { quickBatches = 0 }
+        if visible { return stormLevel == 0 ? 0.012 : 0.05 }
+        guard small, quickBatches < 4, stormLevel == 0 || quiet else { return stormDelay }
+        if !scheduled { quickBatches += 1 }
+        return 0.05
+    }
+}

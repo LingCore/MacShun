@@ -105,6 +105,182 @@ struct HiddenFileSearchTests {
         try #require(condition(), sourceLocation: sourceLocation)
     }
 
+    @Test @MainActor func liveChangesReplaceAnEmptyQueryWithoutReopeningThePanel() async throws {
+        let fm = FileManager.default
+        let root = try makeRoot()
+        defer { try? fm.removeItem(at: root) }
+        let inbox = root.appendingPathComponent("Work/Inbox")
+        try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let index = FileIndex(mainRoots: [root.path], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let model = FileSearchModel(index: index, contentIndex: ContentIndex(directory: root.appendingPathComponent("unused")))
+        index.start()
+        defer { model.isShown = false; index.stop() }
+        try await waitFor { !index.isIndexing && index.fileCount == 2 }
+        model.isShown = true
+        model.query = "draft"
+        try await waitFor { !model.isLoadingResults && model.rows.isEmpty }
+        let file = inbox.appendingPathComponent("draft-1.txt")
+        try Data("one".utf8).write(to: file, options: .atomic)
+        try await waitFor { model.results.map(\.path) == [file.path] }
+
+        // 行已消失时不会保证收到移出事件。原悬停位置不能永久挡住下一次更新。
+        model.hoveredPath = inbox.path
+        let renamed = inbox.appendingPathComponent("draft-2.txt")
+        try fm.moveItem(at: file, to: renamed)
+        try await waitFor { model.results.map(\.path) == [renamed.path] }
+        try fm.removeItem(at: renamed)
+        try await waitFor { model.rows.isEmpty && !model.isLoadingResults }
+        let child = inbox.appendingPathComponent("Archive")
+        try fm.createDirectory(at: child, withIntermediateDirectories: false)
+        let nested = child.appendingPathComponent("draft-3.txt")
+        try Data("three".utf8).write(to: nested)
+        try await waitFor { model.results.map(\.path) == [nested.path] }
+    }
+
+    @Test @MainActor func pendingInputKeepsTheVisibleRowsHighlightUntilResultsArrive() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("report.txt")
+        try Data().write(to: file)
+        let index = FileIndex(mainRoots: [root.path], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let model = FileSearchModel(index: index, contentIndex: ContentIndex(directory: root.appendingPathComponent("unused")))
+        index.start()
+        defer { model.isShown = false; index.stop() }
+        try await waitFor { !index.isIndexing && index.fileCount == 1 }
+        model.isShown = true
+        model.query = "rep"
+        try await waitFor { model.results.first?.path == file.path && !model.isLoadingResults }
+        let row = try #require(model.results.first)
+        func highlights() -> [String] { model.nameHighlightRanges(for: row).map { String(row.name[$0]) } }
+        #expect(highlights() == ["rep"])
+        model.query = "repo"
+        model.query = "report"
+        #expect(model.waitingForNames && highlights() == ["rep"])
+        try await waitFor { !model.isLoadingResults }
+        #expect(highlights() == ["report"])
+    }
+
+    @Test @MainActor func shorteningCombinedQueryDoesNotFlashEmptyOrOpenTheOldDocument() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("old.txt")
+        let destination = root.appendingPathComponent("zebra.txt")
+        try Data("invoice".utf8).write(to: source)
+        try Data("other".utf8).write(to: destination)
+        let index = FileIndex(mainRoots: [root.path], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let content = ContentIndex(directory: root.appendingPathComponent("db"))
+        content.start()
+        content.sync(files: [source.path], scopes: [])
+        await content.waitUntilIdleOffMain()
+        let model = FileSearchModel(index: index, contentIndex: content)
+        index.start()
+        defer { model.isShown = false; index.stop(); content.stop(deleteData: true) }
+        try await waitFor { !index.isIndexing }
+        model.searchesContent = true
+        model.isShown = true
+        model.scope = .all
+        model.query = "invoice"
+        try await waitFor { !model.isLoadingResults && model.results.first?.snippet != nil }
+        var opened: [String] = []
+        model.onAction = { result, _ in opened.append(result.path) }
+        let previous = try #require(model.results.first)
+        model.query = "z"
+        #expect(model.waitingForNames && model.results.first?.path == source.path)
+        #expect(model.showingPreviousResults)
+        model.beginRenameSelected()
+        #expect(!model.isRenaming)
+        #expect(model.contextMenu(for: previous) == nil)
+        #expect(model.numberedResult(.init(position: 0, path: source.path)) == nil)
+        #expect(model.dragItem(for: previous).registeredTypeIdentifiers.isEmpty)
+        model.tapped(.copy, on: previous)
+        model.openSelected(clicked: previous)
+        model.openSelected(reveal: false)
+        #expect(opened.isEmpty)
+        try await waitFor { !model.isLoadingResults && model.results.first?.path == destination.path }
+        #expect(!model.showingPreviousResults)
+        #expect(opened == [destination.path])
+    }
+
+    @Test @MainActor func returningToAnEmptyQueryCannotOpenAnInterveningKeyword() async throws {
+        let suite = "MacShunTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var pins = PinnedSearchFolders(defaults: defaults)
+        pins.pin(.init(path: "/Example/Notes", name: "Notes", keyword: "brief"))
+        let index = FileIndex(mainRoots: [], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let content = ContentIndex(directory: FileManager.default.temporaryDirectory.appendingPathComponent(suite))
+        let model = FileSearchModel(index: index, contentIndex: content, pinDefaults: defaults)
+        model.isShown = true
+        defer { model.isShown = false }
+        model.query = "missing"
+        try await waitFor { !model.isLoadingResults && model.rows.isEmpty }
+        var opened: [String] = []
+        model.onAction = { result, _ in opened.append(result.path) }
+        model.query = "brief"
+        try #require(model.selectedResult?.path == "/Example/Notes")
+        model.query = "missing"
+        #expect(model.showingPreviousResults)
+        model.openSelected(reveal: false)
+        try await waitFor { !model.isLoadingResults && model.rows.isEmpty }
+        #expect(opened.isEmpty)
+        model.query = "brief"
+        model.query = "missing"
+        #expect(model.waitingForNames)
+        model.isShown = false
+        #expect(model.rows.isEmpty)
+    }
+
+    @Test @MainActor func slowNameSearchStillReleasesTheNewContentAndUsesTheFinalReturnTarget() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = root.appendingPathComponent("files")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let note = files.appendingPathComponent("note.txt")
+        let report = files.appendingPathComponent("report.txt")
+        try Data("report".utf8).write(to: note)
+        try Data().write(to: report)
+        let content = ContentIndex(directory: root.appendingPathComponent("db"))
+        content.start()
+        content.sync(files: [note.path], scopes: [])
+        await content.waitUntilIdleOffMain()
+
+        // 只挡住搜索队列核对访达目录的步骤，正文仍可独立返回。
+        let hold = Locked(false)
+        let resume = DispatchSemaphore(value: 0)
+        let index = FileIndex(mainRoots: [files.path], mountedVolumes: {
+            if !Thread.isMainThread && hold.get() { _ = resume.wait(timeout: .now() + 5) }
+            return []
+        }, externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let model = FileSearchModel(index: index, contentIndex: content)
+        index.start()
+        defer {
+            hold.set(false)
+            resume.signal()
+            model.isShown = false
+            index.stop()
+            content.stop(deleteData: true)
+        }
+        try await waitFor { !index.isIndexing }
+        model.isShown = true
+        model.searchesContent = true
+        model.scope = .all
+        model.finderFolder = .init(path: files.path, title: "files")
+        model.query = "rep"
+        try await waitFor { !model.isLoadingResults && model.results.count == 2 }
+        try await Task.sleep(for: .milliseconds(100))
+        hold.set(true)
+        model.query = "repo"
+        var opened: [String] = []
+        model.onAction = { file, _ in opened.append(file.path) }
+        model.openSelected(reveal: false)
+        try await waitFor { !model.showingPreviousResults && model.results.first?.path == note.path }
+        #expect(model.waitingForNames && opened.isEmpty)
+        hold.set(false)
+        resume.signal()
+        try await waitFor { !model.isLoadingResults && model.results.first?.path == report.path }
+        #expect(opened == [report.path])
+    }
+
     @Test @MainActor func typingUsesPublishedNamesWhileIndexUpdatesAreBlocked() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

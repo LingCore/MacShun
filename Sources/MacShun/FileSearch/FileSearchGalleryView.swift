@@ -242,7 +242,7 @@ struct FileSearchGalleryView: View {
             if model.isRenaming { model.cancelRename(refocus: false) }
             model.selectRow(at: position)
         })
-        .onDrag { NSItemProvider(object: result.fileURL as NSURL) }
+        .onDrag { model.dragItem(for: result) }
         .overlay(ContextMenuArea { isRenaming ? nil : model.contextMenu(for: result) })
     }
 }

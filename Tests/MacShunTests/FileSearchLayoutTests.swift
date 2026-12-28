@@ -8,6 +8,67 @@ import Testing
 @Suite("搜索结果布局", .serialized)
 @MainActor
 struct FileSearchLayoutTests {
+    @Test func liveInsertKeepsTheRenameEditorAndDraft() async throws {
+        _ = NSApplication.shared
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let original = root.appendingPathComponent("report-b.txt")
+        try Data().write(to: original)
+        let index = FileIndex(mainRoots: [root.path], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let content = ContentIndex(directory: root.appendingPathComponent("index"))
+        let model = FileSearchModel(index: index, contentIndex: content)
+        index.start()
+        defer { model.isShown = false; index.stop() }
+        model.isShown = true
+        model.prepareForShow(openExpanded: true, triggersFocus: false)
+        model.panelOptions = FileSearchOptions(order: .nameAscending)
+        model.query = "report"
+        let host = NSHostingView(rootView: FileSearchView(model: model, index: index, contentIndex: content))
+        host.sizingOptions = []
+        let window = FileSearchPanel()
+        window.setFrame(NSRect(x: -4000, y: 0, width: 640, height: 500), display: false)
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            try #require(condition())
+        }
+        func editor(_ view: NSView) -> NSTextField? {
+            if let text = view as? NSTextField, text.isEditable, text.isBezeled { return text }
+            for child in view.subviews {
+                if let field = editor(child) { return field }
+            }
+            return nil
+        }
+        try await waitFor { !index.isIndexing && model.selectedResult?.path == original.path }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        model.beginRenameSelected()
+        try await waitFor { editor(host)?.currentEditor() is NSTextView }
+        let field = try #require(editor(host))
+        let text = try #require(field.currentEditor() as? NSTextView)
+        text.insertText("draft", replacementRange: NSRange(location: 0, length: 8))
+        try #require(model.renameDraft == "draft.txt")
+        let insertion = text.selectedRange()
+        try await Task.sleep(for: .milliseconds(80))
+        try #require(model.isRenaming)
+        try Data().write(to: root.appendingPathComponent("report-a.txt"), options: .atomic)
+        try await waitFor { index.fileCount == 2 }
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        #expect(model.renamingPath == original.path && model.renameDraft == "draft.txt")
+        #expect(editor(host) === field && field.stringValue == "draft.txt")
+        #expect(field.currentEditor() === text && text.selectedRange() == insertion)
+        #expect(model.rows.count == 1 && model.selection == 0)
+        model.cancelRename()
+        try await waitFor { model.rows.count == 2 && model.selection == 1 }
+        #expect(model.selectedResult?.path == original.path)
+    }
+
     @Test func duplicateFileNamesShowDistinguishingFolders() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

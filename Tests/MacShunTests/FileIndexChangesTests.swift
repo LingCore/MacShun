@@ -6,6 +6,32 @@ import Testing
 @testable import MacShun
 
 struct FileIndexChangesTests {
+    @Test func quickDeliveryIsBoundedWhenBackgroundSavesKeepComing() {
+        var pacing = LocalChangePacing()
+        for _ in 0..<4 {
+            #expect(pacing.delay(visible: false, quiet: false, small: true, stormLevel: 0,
+                                 stormDelay: 3, scheduled: false) == 0.05)
+        }
+        #expect(pacing.delay(visible: false, quiet: false, small: true, stormLevel: 0,
+                             stormDelay: 3, scheduled: false) == 3)
+        #expect(pacing.delay(visible: false, quiet: false, small: true, stormLevel: 3,
+                             stormDelay: 90, scheduled: false) == 90)
+        #expect(pacing.delay(visible: true, quiet: false, small: false, stormLevel: 3,
+                             stormDelay: 90, scheduled: true) == 0.05)
+        #expect(pacing.delay(visible: false, quiet: true, small: true, stormLevel: 3,
+                             stormDelay: 90, scheduled: false) == 0.05)
+    }
+
+    @Test func localEventsUseTheSameSystemAliasesAsTheIndex() {
+        let paths = LocalWatchPaths(["/tmp/Example", "/var/Work", "/Users/Shared"])
+        #expect(Set(paths.roots) == ["/private/tmp/Example", "/private/var/Work", "/Users/Shared"])
+        #expect(paths.directories(["/private/tmp/Example/A": true, "/private/var/Work": false,
+                                   "/Users/Shared": false]) == ["/tmp/Example/A": true, "/var/Work": false, "/Users/Shared": false])
+        let both = LocalWatchPaths(["/tmp/Example", "/private/tmp/Example"])
+        #expect(both.directories(["/private/tmp/Example": true]) == ["/tmp/Example": true, "/private/tmp/Example": true])
+        #expect(LocalWatchPaths(["/various"]).roots == ["/various"])
+    }
+
     @Test func nativeEventsCopyUnicodeNamesAndRecoverAmbiguousDrops() throws {
         let roots = ["/example/one", "/example/two"]
         let name = roots[0] + "/Cafe\u{301}/报告😀.txt"

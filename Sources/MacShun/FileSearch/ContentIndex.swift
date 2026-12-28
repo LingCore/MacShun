@@ -122,7 +122,7 @@ final class ContentIndex: ObservableObject {
     private var selectTextStmt: SQLiteStatement?
     private var deleteFTSStmt: SQLiteStatement?
     /// 要读的文件。buckets 按种类分开排队，取的时候核对一下 todo，已经不用读的跳过
-    private var todo: [String: ContentExtractor.Kind] = [:]
+    private var todo: [String: PendingDocument] = [:]
     private var buckets: [[String]] = []
     private var textCount = 0
     private var working = false
@@ -678,7 +678,7 @@ final class ContentIndex: ObservableObject {
                         fileChurn[path] = (1, now, 0)
                     }
                 }
-                self.enqueue(path, kind: kind)
+                self.enqueue(path, kind: kind, size: info.size)
             }
         }
     }
@@ -776,9 +776,9 @@ final class ContentIndex: ObservableObject {
         }
     }
 
-    private func enqueue(_ path: String, kind: ContentExtractor.Kind) {
-        guard todo[path] != kind else { return }
-        todo[path] = kind
+    private func enqueue(_ path: String, kind: ContentExtractor.Kind, size: Int) {
+        let previous = todo.updateValue(PendingDocument(kind: kind, size: size), forKey: path)
+        guard previous?.kind != kind else { return }
         while buckets.count <= kind.rawValue { buckets.append([]) }
         buckets[kind.rawValue].append(path)
     }
@@ -889,7 +889,7 @@ final class ContentIndex: ObservableObject {
             } else {
                 // 写事务失败时把已弹出的任务重新放回队列，避免退避重试丢弃这批文件。
                 for task in tasks where todo[task.path] == nil {
-                    todo[task.path] = task.kind
+                    todo[task.path] = task.document
                     buckets[task.kind.rawValue].append(task.path)
                 }
                 writeFailed = true
@@ -923,38 +923,59 @@ final class ContentIndex: ObservableObject {
         }
     }
 
-    private struct Task {
-        let path: String
+    /// 入队时复用已经取得的大小，不在选取批次时重复访问磁盘。
+    struct PendingDocument {
         let kind: ContentExtractor.Kind
+        let large: Bool
+
+        init(kind: ContentExtractor.Kind, size: Int) {
+            self.kind = kind
+            large = kind != .text && size >= 16 << 20
+        }
+
+        func batchLimit(ocr: Bool, lowPower: Bool) -> Int {
+            if large { return 1 }
+            // 图片及扫描 PDF 都会加载 Vision。串行复用同一个后台进程，
+            // 避免同一批压缩得很小的扫描件也分别加载几份识别模型。
+            let limit = switch kind {
+            case .image: 1
+            case .pdf: ocr ? 1 : 2
+            case .text: 16
+            case .rtf, .epub, .legacyDoc, .docx, .pptx, .xlsx: 2
+            }
+            return lowPower ? max(1, limit / 2) : limit
+        }
     }
 
-    /// 下一批：文本一次取 16 个；Office 文档解压 XML 内存较大，限制 4 并发；
-    /// PDF 在子进程里读，一次取 4 个；图片文字最慢，一次 2 张。省电模式下并发减半。
+    private struct Task {
+        let path: String
+        let document: PendingDocument
+        var kind: ContentExtractor.Kind { document.kind }
+    }
+
+    /// 按格式分批。大文档和曾中断的文档单独处理，读完再取下一批。
     private func nextTasks() -> [Task] {
         let lowPower = isLowPowerMode.get()
+        let ocr = ContentExtractor.readsImages.get()
         for rank in buckets.indices {
-            let baseLimit = switch ContentExtractor.Kind(rawValue: rank) {
-            case .docx, .pptx, .xlsx, .pdf: 4
-            case .image: 2
-            default: 16
-            }
-            let limit = lowPower ? max(1, baseLimit / 2) : baseLimit
+            var limit = Int.max
             var tasks: [Task] = []
             var seen = Set<String>()
             var later: [String] = []
             while tasks.count < limit, let path = buckets[rank].popLast() {
-                guard let kind = todo[path], kind.rawValue == rank, seen.insert(path).inserted else { continue }
-                if suspects.contains(path) {
+                guard let document = todo[path], document.kind.rawValue == rank, seen.insert(path).inserted else { continue }
+                limit = document.batchLimit(ocr: ocr, lowPower: lowPower)
+                if limit == 1 || suspects.contains(path) {
                     // 单独一批
                     if tasks.isEmpty {
                         suspects.remove(path)
                         buckets[rank].append(contentsOf: later)
-                        return [Task(path: path, kind: kind)]
+                        return [Task(path: path, document: document)]
                     }
                     later.append(path)
                     continue
                 }
-                tasks.append(Task(path: path, kind: kind))
+                tasks.append(Task(path: path, document: document))
             }
             buckets[rank].append(contentsOf: later)
             if !tasks.isEmpty { return tasks }

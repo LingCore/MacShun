@@ -391,6 +391,7 @@ enum ContentExtractor {
         let path: String
         let ocr: Bool
         var redactionScope: CaptureRedaction.Scope? = nil
+        var indexing = false
     }
 
     struct WorkerResponse: Codable {
@@ -444,7 +445,7 @@ enum ContentExtractor {
     }
 
     /// 可复用短命提取子进程：按行接收 JSON 请求并返回一行 JSON；
-    /// 空闲 15 秒或累计处理 64 次后自动退出，把 Vision/CoreML/PDFKit 模型内存全部还给系统。
+    /// 索引通常成批到达，间隔超过 1.2 秒即归还模型内存。交互操作仍保留 15 秒。
     static func runWorker() -> Never {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
@@ -452,7 +453,7 @@ enum ContentExtractor {
         var buffer = Data()
         var handled = 0
         let maxRequestsPerWorker = 64
-        let idleTimeoutMs: Int32 = 15_000
+        var idleTimeoutMs: Int32 = 15_000
 
         while handled < maxRequestsPerWorker {
             guard let line = readLinePoll(fd: STDIN_FILENO, buffer: &buffer, timeoutMs: idleTimeoutMs) else {
@@ -468,6 +469,7 @@ enum ContentExtractor {
                 }
                 continue
             }
+            idleTimeoutMs = request.indexing ? 1_200 : 15_000
             alarm(90)
             let response = executeWorkerRequest(request)
             alarm(0)
@@ -553,11 +555,14 @@ enum ContentExtractor {
         private let exited = DispatchSemaphore(value: 0)
         private let state = Locked((finished: false, cancelled: false))
 
-        init?(executable: URL, backgroundQoS: Bool) {
+        init?(executable: URL, backgroundQoS: Bool, forIndexing: Bool) {
             let process = Process()
             process.executableURL = executable
             process.arguments = [ContentExtractor.workerArgument]
-            process.qualityOfService = backgroundQoS ? .background : .userInitiated
+            // 串行的索引提取采用 utility，避免单份扫描件长时间等待系统识别资源。
+            // 低电量时仍用后台优先级，截图和剪贴板入口不变。
+            let utility = forIndexing && !ProcessInfo.processInfo.isLowPowerModeEnabled
+            process.qualityOfService = backgroundQoS ? (utility ? .utility : .background) : .userInitiated
             let input = Pipe()
             let output = Pipe()
             process.standardInput = input
@@ -744,7 +749,7 @@ enum ContentExtractor {
             case .stale(let stale):
                 stale.shutdown(forceKill: false)
             case .needNew(let startIndexEpoch, let startGlobalEpoch):
-                guard let fresh = WorkerClient(executable: executable, backgroundQoS: backgroundQoS) else { return nil }
+                guard let fresh = WorkerClient(executable: executable, backgroundQoS: backgroundQoS, forIndexing: forIndexing) else { return nil }
                 let registered: Bool = pool.update { state in
                     if state.globalEpoch != startGlobalEpoch || (forIndexing && state.indexEpoch != startIndexEpoch) {
                         return false
@@ -832,7 +837,7 @@ enum ContentExtractor {
 
     private static func helperText(_ kind: Kind, _ url: URL) -> Outcome {
         let ocr = readsImages.get()
-        let request = WorkerRequest(op: kind == .pdf ? .pdf : .image, path: url.path, ocr: ocr)
+        let request = WorkerRequest(op: kind == .pdf ? .pdf : .image, path: url.path, ocr: ocr, indexing: true)
         switch runViaWorker(request, timeout: 60, backgroundQoS: true, forIndexing: true) {
         case .response(let response):
             guard response.ok, let text = response.text else { return .empty }

@@ -897,6 +897,7 @@ final class FileIndex: ObservableObject {
     private var pendingLocalChanges: [String: Bool] = [:]
     private var pendingLocalFlushWork: DispatchWorkItem?
     private var scheduledLocalDebounce: TimeInterval = 0
+    private var localPacing = LocalChangePacing()
     private var stormGuard = EventStormGuard()
     private var pendingDriveChanges = FileIndexChanges()
     private var driveIdentities: [String: DriveIdentity] = [:]
@@ -939,12 +940,14 @@ final class FileIndex: ObservableObject {
         weak var index: FileIndex?
         let generation: Int
         let roots: [String]
+        let watchPaths: LocalWatchPaths
         private let pending = Locked(FileIndexChanges())
 
         init(_ index: FileIndex, roots: [String]) {
             self.index = index
             generation = index.searchable.withLock { $0.generation }
             self.roots = roots
+            watchPaths = LocalWatchPaths(roots)
         }
 
         func submit(_ batch: FileIndexChanges) {
@@ -963,7 +966,7 @@ final class FileIndex: ObservableObject {
                     return taken
                 }
                 if roots.first?.hasPrefix("/Volumes/") == true || !changes.files.isEmpty { index.enqueueDriveChanges(changes) }
-                else { index.enqueueLocalChanges(changes.directories) }
+                else { index.enqueueLocalChanges(watchPaths.directories(changes.directories)) }
             }
         }
     }
@@ -1259,6 +1262,7 @@ final class FileIndex: ObservableObject {
             self.scheduledLocalDebounce = 0
             self.pendingLocalChanges = [:]
             self.stormGuard.reset()
+            self.localPacing = LocalChangePacing()
             self.pendingDriveChanges = FileIndexChanges()
             self.driveIdentities = [:]
             self.fullScanStarts = [:]
@@ -1462,6 +1466,7 @@ final class FileIndex: ObservableObject {
             self.scheduledLocalDebounce = 0
             self.pendingLocalChanges = [:]
             self.stormGuard.reset()
+            self.localPacing = LocalChangePacing()
             self.pendingDriveChanges = FileIndexChanges()
             self.driveCacheFlushWork?.cancel()
             self.driveCacheFlushWork = nil
@@ -2476,8 +2481,8 @@ final class FileIndex: ObservableObject {
         // APFS 的大量原子保存或改名会挤满逐文件事件队列，丢失一次就需要核对整卷。
         // 按目录合并时只重读受影响目录。NTFS 等列目录昂贵的卷仍优先接收单文件变化。
         let fileEvents = !SearchVolume.coalescesDirectoryEvents(at: root, mounts: mountedVolumes())
-        if let stream = startWatching([root], fileEvents: fileEvents, latency: fileEvents ? 1 : 0.6, sinceWhen: sinceWhen)
-            ?? startWatching([root], fileEvents: !fileEvents, latency: 1, sinceWhen: sinceWhen) {
+        if let stream = startWatching([root], fileEvents: fileEvents, latency: fileEvents ? 0.2 : 0.1, sinceWhen: sinceWhen)
+            ?? startWatching([root], fileEvents: !fileEvents, latency: 0.2, sinceWhen: sinceWhen) {
             externalStreamsByRoot[root] = stream
         } else {
             Log.app.error("文件索引：无法跟踪外接盘变化：\(root, privacy: .public)")
@@ -2501,8 +2506,7 @@ final class FileIndex: ObservableObject {
         let directories = roots.filter { !$0.hasPrefix("/Volumes/") }
         restartExternalWatching(external)
         if !directories.isEmpty {
-            // 1 秒事件合并降低常驻 fseventsd 唤醒；打开搜索面板时会主动冲刷且优先核对最近/访达目录。
-            if let stream = startWatching(directories, fileEvents: false, latency: 1.0) {
+            if let stream = startWatching(directories, fileEvents: false, latency: 0.06) {
                 localStreams.append(stream)
             } else {
                 Log.app.error("文件索引：无法跟踪文件变化")
@@ -2533,14 +2537,11 @@ final class FileIndex: ObservableObject {
             for i in 0..<count { changes.recordEvent(list[i], flags: flags[i], roots: context.roots) }
             context.submit(changes)
         }
-        var flags = UInt32(kFSEventStreamCreateFlagWatchRoot)
+        // 空闲后第一批变化立即交付，持续写入仍由系统按窗口合并。
+        var flags = UInt32(kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagNoDefer)
         if fileEvents { flags |= UInt32(kFSEventStreamCreateFlagFileEvents) }
-        else if roots.first?.hasPrefix("/Volumes/") == true {
-            // 空闲后的第一批变化立即交付，持续写入仍由系统合并。
-            flags |= UInt32(kFSEventStreamCreateFlagNoDefer)
-        }
         guard let stream = FSEventStreamCreate(
-            nil, callback, &context, roots as CFArray,
+            nil, callback, &context, owner.watchPaths.roots as CFArray,
             sinceWhen, latency, FSEventStreamCreateFlags(flags)
         ) else { return nil }
         if !fileEvents && roots.contains(Self.home) {
@@ -2576,14 +2577,15 @@ final class FileIndex: ObservableObject {
         }
         let now = ProcessInfo.processInfo.systemUptime
         let previousLevel = stormGuard.level
-        let debounce = stormGuard.record(
+        let wasQuiet = stormGuard.lastEventAt.map { now - $0 >= 1 } ?? true
+        let stormDelay = stormGuard.record(
             directoryCount: directories.count,
             recursiveCount: recursiveCount,
             pendingTotal: pendingLocalChanges.count,
             now: now
         )
         if stormGuard.level > previousLevel {
-            Log.app.notice("文件索引：检测到目录事件风暴，后台合并防抖升至 \(debounce, format: .fixed(precision: 0), privacy: .public) 秒（档位 \(self.stormGuard.level, privacy: .public)）")
+            Log.app.notice("文件索引：检测到目录事件风暴，后台合并防抖升至 \(stormDelay, format: .fixed(precision: 0), privacy: .public) 秒（档位 \(self.stormGuard.level, privacy: .public)）")
         }
         syncHealthMetrics()
         if isBackgroundPaused.get() {
@@ -2592,11 +2594,22 @@ final class FileIndex: ObservableObject {
             scheduledLocalDebounce = 0
             return
         }
-        if isPanelActive.get() {
-            applyPendingLocalChanges()
-            return
+        let visible = isPanelActive.get()
+        let small = pendingLocalChanges.count <= 8 && !pendingLocalChanges.values.contains(true)
+        // 连续新增少量文件也要及时可查。只有已收录、合计不超过 128 项的小目录
+        // 使用较短的连续合并窗口，避免日志滚动时频繁重读密集目录。
+        let inexpensive = !visible && small && stormGuard.level == 0
+            && pendingLocalChanges.keys.reduce(0) { $0 + (folders[$1]?.count ?? 129) } <= 128
+        let debounce = localPacing.delay(
+            visible: visible, quiet: wasQuiet, small: small, stormLevel: stormGuard.level,
+            stormDelay: inexpensive ? 0.25 : stormDelay, scheduled: pendingLocalFlushWork != nil
+        )
+        if pendingLocalFlushWork != nil {
+            // 首批通知决定期限，连续保存不能反复续期。仅在显示面板或风暴升级时重新调度。
+            let expedite = visible && scheduledLocalDebounce > debounce
+            let backOff = !visible && stormGuard.level > previousLevel && debounce > scheduledLocalDebounce
+            guard expedite || backOff else { return }
         }
-        if pendingLocalFlushWork != nil && debounce <= scheduledLocalDebounce { return }
         pendingLocalFlushWork?.cancel()
         scheduledLocalDebounce = debounce
         let gen = activeGeneration
@@ -2637,7 +2650,7 @@ final class FileIndex: ObservableObject {
         if isBackgroundPaused.get() { return }
         guard schedule, !pendingDriveChanges.isEmpty else { return }
         let gen = activeGeneration
-        let delay = batch.files.isEmpty && !isPanelActive.get() ? 180 : 100
+        let delay = isPanelActive.get() ? 16 : 60
         queue.asyncAfter(deadline: .now() + .milliseconds(delay)) {
             guard self.activeGeneration == gen, !self.isBackgroundPaused.get() else { return }
             self.applyPendingDriveChanges()
