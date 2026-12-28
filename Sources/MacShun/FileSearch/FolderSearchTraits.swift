@@ -54,6 +54,19 @@ struct FolderSearchWords {
     let asksForDotName: Bool
     var isEmpty: Bool { words.isEmpty }
 
+    /// 零分配快速判断：仅凭 8 字节 `FolderSearchTraits` 即可排除此目录时，避免在热循环中触碰路径 String 或复制目录条目。
+    @inline(__always)
+    func cannotMatchFolder(_ traits: FolderSearchTraits) -> Bool {
+        guard !words.isEmpty else { return true }
+        guard traits.isASCII && traits.depth > 0 else { return false }
+        let mask = traits.letters
+        for word in words {
+            if word.alias != nil { return false }
+            if word.ascii != nil && (word.letters & mask) == word.letters { return false }
+        }
+        return true
+    }
+
     init(_ query: FileMatcher.Query) {
         words = query.usesFolderWords ? query.terms.map(Word.init) : []
         asksForDotName = query.terms.contains { $0.bytes.first == 0x2E }

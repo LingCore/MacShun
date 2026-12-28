@@ -2,13 +2,60 @@
 
 import Foundation
 
-/// 发布给查询的值快照。更新一个目录只需复制它所在的分区，各分区也可以独立匹配。
+/// 发布给查询的值快照。更新一个目录只需复制它所在的分区，各分区以连续数组存储，支持 O(1) 下标寻址与无稀疏桶顺序扫描。
 struct IndexedFolders: Sequence {
     typealias Partition = [String: FolderEntries]
+
+    struct PartitionStorage {
+        private(set) var paths: [String] = []
+        private(set) var entries: [FolderEntries] = []
+        private var indexByPath: [String: UInt32] = [:]
+
+        var count: Int { paths.count }
+        var isEmpty: Bool { paths.isEmpty }
+
+        subscript(path: String) -> FolderEntries? {
+            guard let idx = indexByPath[path] else { return nil }
+            return entries[Int(idx)]
+        }
+
+        @discardableResult
+        mutating func updateValue(_ value: FolderEntries, forKey path: String) -> FolderEntries? {
+            if let idx = indexByPath[path] {
+                let i = Int(idx)
+                let old = entries[i]
+                entries[i] = value
+                return old
+            }
+            let i = paths.count
+            paths.append(path)
+            entries.append(value)
+            indexByPath[path] = UInt32(i)
+            return nil
+        }
+
+        @discardableResult
+        mutating func removeValue(forKey path: String) -> FolderEntries? {
+            guard let idx = indexByPath.removeValue(forKey: path) else { return nil }
+            let i = Int(idx)
+            let old = entries[i]
+            let last = paths.count - 1
+            if i != last {
+                let movedPath = paths[last]
+                paths[i] = movedPath
+                entries[i] = entries[last]
+                indexByPath[movedPath] = idx
+            }
+            paths.removeLast()
+            entries.removeLast()
+            return old
+        }
+    }
+
     // 分区数是 2 的幂，插入和查找使用同一个哈希掩码。
     // 频繁发布时只复制涉及的分区。分区过大时改一个文件也会复制数万个目录。
     private static let partitionCount = 256
-    private(set) var partitions = Array(repeating: Partition(), count: partitionCount)
+    private(set) var partitions = Array(repeating: PartitionStorage(), count: partitionCount)
     // 缓存或读快照持有版本时，任何写入（含同目录内改名）都要分离版本。
     final class Version {}
     private(set) var version = Version()
@@ -55,7 +102,31 @@ struct IndexedFolders: Sequence {
         }
     }
 
-    func makeIterator() -> FlattenSequence<[Partition]>.Iterator {
-        partitions.joined().makeIterator()
+    struct Iterator: IteratorProtocol {
+        private let partitions: [PartitionStorage]
+        private var partIndex = 0
+        private var slotIndex = 0
+
+        init(_ partitions: [PartitionStorage]) {
+            self.partitions = partitions
+        }
+
+        mutating func next() -> (key: String, value: FolderEntries)? {
+            while partIndex < partitions.count {
+                let storage = partitions[partIndex]
+                if slotIndex < storage.count {
+                    let result = (key: storage.paths[slotIndex], value: storage.entries[slotIndex])
+                    slotIndex += 1
+                    return result
+                }
+                partIndex += 1
+                slotIndex = 0
+            }
+            return nil
+        }
+    }
+
+    func makeIterator() -> Iterator {
+        Iterator(partitions)
     }
 }

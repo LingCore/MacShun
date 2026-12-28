@@ -4,7 +4,14 @@ import Foundation
 
 /// 文件名和全文共用的过滤条件，只在当前查询中生效。
 struct FileSearchFilters: Equatable {
+    struct SuffixSpec: Equatable {
+        let bloomMask: UInt64
+        let extLength: UInt8
+        let extHash: UInt8
+    }
+
     private(set) var suffixes: [[UInt8]] = []
+    private(set) var suffixSpecs: [SuffixSpec] = []
     private(set) var excluded: [[UInt8]] = []
     private var sizes: [ClosedRange<Int64>] = []
     private var modified: [Range<Double>] = []
@@ -18,6 +25,39 @@ struct FileSearchFilters: Equatable {
     var hasNameConstraint: Bool { !suffixes.isEmpty || patterns.contains { !$0.excluded } || fuzzy.contains { !$0.excluded } }
     var filtersNames: Bool { !suffixes.isEmpty || !excluded.isEmpty || !patterns.isEmpty || !types.isEmpty || !fuzzy.isEmpty }
     var isEmpty: Bool { !filtersNames && !needsMetadata }
+
+    /// 为并发工作线程复制所有内部数组存储，避免扫描期跨核争用共享引用计数。
+    func workerCopy() -> Self {
+        var copy = self
+        copy.suffixes = suffixes.map { $0.withUnsafeBufferPointer { Array($0) } }
+        copy.suffixSpecs = suffixSpecs.withUnsafeBufferPointer { Array($0) }
+        copy.excluded = excluded.map { $0.withUnsafeBufferPointer { Array($0) } }
+        copy.patterns = patterns.map { $0.workerCopy() }
+        copy.fuzzy = fuzzy.map { $0.workerCopy() }
+        return copy
+    }
+
+    @inline(__always)
+    func matchesExtBloom(_ bloom: UInt64) -> Bool {
+        guard !suffixSpecs.isEmpty else { return true }
+        for spec in suffixSpecs where (bloom & spec.bloomMask) == spec.bloomMask {
+            return true
+        }
+        return false
+    }
+
+    /// 在接触文件名 bytes 前仅凭 12 字节 Item 中的 extLength/extHash 淘汰不匹配扩展名。
+    @inline(__always)
+    func quickAcceptsExtension(extLength: UInt8, extHash: UInt8, isDirectory: Bool) -> Bool {
+        guard !suffixSpecs.isEmpty else { return true }
+        guard !isDirectory else { return false }
+        for spec in suffixSpecs {
+            if spec.extLength == 0 || (extLength == spec.extLength && extHash == spec.extHash) {
+                return true
+            }
+        }
+        return false
+    }
 
     struct Token: Equatable {
         let text: String
@@ -135,7 +175,21 @@ struct FileSearchFilters: Equatable {
             }
             for ext in extensions {
                 let suffix = Array(("." + ext).utf8)
-                if !filters.suffixes.contains(suffix) { filters.suffixes.append(suffix) }
+                if !filters.suffixes.contains(suffix) {
+                    filters.suffixes.append(suffix)
+                    // 取最后一个点号之后的片段计算目录 bloom 与条目 extHash（兼容 .tar.gz 等多段后缀）。
+                    if let lastDot = suffix.lastIndex(of: 0x2E) {
+                        let tail = suffix[(lastDot + 1)...]
+                        if tail.count > 0 && tail.count <= 255 {
+                            let (hash, bloom) = tail.withUnsafeBufferPointer {
+                                (FolderEntries.extensionHash($0), FolderEntries.extensionBloom($0))
+                            }
+                            filters.suffixSpecs.append(SuffixSpec(bloomMask: bloom, extLength: UInt8(tail.count), extHash: hash))
+                        } else {
+                            filters.suffixSpecs.append(SuffixSpec(bloomMask: 0, extLength: 0, extHash: 0))
+                        }
+                    }
+                }
             }
         }
         let words = filters.isEmpty && !rawTokens.contains(where: \.isQuoted) ? text : kept.map(\.text).joined(separator: " ")
@@ -196,26 +250,70 @@ struct FileSearchFilters: Equatable {
         }
     }
 
-    func nameBonus(_ name: UnsafeBufferPointer<UInt8>, display: UnsafeBufferPointer<UInt8>? = nil, isDirectory: Bool) -> Double? {
+    @inline(__always)
+    private static func hasASCIIUppercase(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        for b in bytes where b >= 0x41 && b <= 0x5A { return true }
+        return false
+    }
+
+    @inline(__always)
+    private static func withFoldedASCII<R>(_ bytes: UnsafeBufferPointer<UInt8>, needsFold: Bool,
+                                           _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+        guard needsFold && hasASCIIUppercase(bytes) else { return body(bytes) }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: bytes.count) { tmp in
+            for i in 0..<bytes.count {
+                let b = bytes[i]
+                tmp[i] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+            }
+            return body(UnsafeBufferPointer(tmp))
+        }
+    }
+
+    func nameBonus(_ name: UnsafeBufferPointer<UInt8>, display: UnsafeBufferPointer<UInt8>? = nil,
+                   isDirectory: Bool, needsASCIIFold: Bool = true, displayNeedsASCIIFold: Bool = true) -> Double? {
         if !suffixes.isEmpty {
-            guard !isDirectory, suffixes.contains(where: { name.count > $0.count && name.suffix($0.count).elementsEqual($0) })
+            guard !isDirectory, suffixes.contains(where: { name.count > $0.count && FileMatcher.asciiFoldedSuffixEqual(name, suffix: $0) })
             else { return nil }
         }
         if !types.isEmpty && !types.accepts(name, isDirectory: isDirectory) { return nil }
-        for pattern in patterns {
-            let matches = pattern.matches(name) || display.map(pattern.matches) == true
-            if matches == pattern.excluded { return nil }
+        if !excluded.isEmpty {
+            for word in excluded {
+                if FileMatcher.findFolded(word, in: name) != nil { return nil }
+                if let display, FileMatcher.findFolded(word, in: display) != nil { return nil }
+            }
         }
-        guard !excluded.contains(where: { word in
-            FileMatcher.find(word, in: name) != nil || display.map { FileMatcher.find(word, in: $0) != nil } == true
-        }) else { return nil }
-        var bonus = 0.0
-        for pattern in fuzzy {
-            let score = max(pattern.score(name) ?? 0, display.flatMap(pattern.score) ?? 0)
-            if (score > 0) == pattern.excluded { return nil }
-            bonus += score
+        if patterns.isEmpty && fuzzy.isEmpty { return 0 }
+        // 仅含模糊条件时由 FuzzyNamePattern 原地折叠 ASCII 大小写，零额外扫描与临时缓冲拷贝。
+        if patterns.isEmpty {
+            var bonus = 0.0
+            for pattern in fuzzy {
+                let nameScore = pattern.score(name, needsASCIIFold: needsASCIIFold) ?? 0
+                let dispScore = display.flatMap { pattern.score($0, needsASCIIFold: displayNeedsASCIIFold) } ?? 0
+                let score = max(nameScore, dispScore)
+                if (score > 0) == pattern.excluded { return nil }
+                bonus += score
+            }
+            return bonus
         }
-        return bonus
+        return Self.withFoldedASCII(name, needsFold: needsASCIIFold) { foldedName in
+            func eval(_ foldedDisplay: UnsafeBufferPointer<UInt8>?) -> Double? {
+                for pattern in patterns {
+                    let matches = pattern.matches(foldedName) || foldedDisplay.map(pattern.matches) == true
+                    if matches == pattern.excluded { return nil }
+                }
+                var bonus = 0.0
+                for pattern in fuzzy {
+                    let score = max(pattern.score(foldedName) ?? 0, foldedDisplay.flatMap { pattern.score($0) } ?? 0)
+                    if (score > 0) == pattern.excluded { return nil }
+                    bonus += score
+                }
+                return bonus
+            }
+            if let display {
+                return Self.withFoldedASCII(display, needsFold: displayNeedsASCIIFold) { eval($0) }
+            }
+            return eval(nil)
+        }
     }
 
     /// 或查询的高亮只取当前行适用的名称、类型和属性条件，访达显示名也可命中。

@@ -92,20 +92,320 @@ enum Pinyin {
         return map
     }()
 
+    /// 按首字 Unicode 标量分组的短语表 + 20,992 位起首快速位图，供零分配 UTF-8/Scalar 编码与实时匹配使用。
+    struct PhraseEntry {
+        let scalars: [UInt32]
+        let syllables: [String]
+        let utf8: [[UInt8]]
+        let charMask: UInt32
+        let initialMask: UInt32
+    }
+
+    static let phraseEntriesByScalar: [UInt32: [PhraseEntry]] = {
+        var map: [UInt32: [PhraseEntry]] = [:]
+        for (phrase, syllables) in phraseOverrides {
+            let scalars = phrase.unicodeScalars.map(\.value)
+            guard scalars.count == syllables.count, let first = scalars.first else { continue }
+            let utf8 = syllables.map { Array($0.utf8) }
+            var cMask: UInt32 = 0
+            var iMask: UInt32 = 0
+            for bytes in utf8 {
+                if let b0 = bytes.first, b0 >= 0x61 && b0 <= 0x7A {
+                    iMask |= 1 &<< (b0 &- 0x61)
+                }
+                for b in bytes where b >= 0x61 && b <= 0x7A {
+                    cMask |= 1 &<< (b &- 0x61)
+                    if b == 0x76 { cMask |= 1 &<< (0x75 &- 0x61) }
+                }
+            }
+            map[first, default: []].append(
+                PhraseEntry(scalars: scalars, syllables: syllables, utf8: utf8, charMask: cMask, initialMask: iMask)
+            )
+        }
+        for key in map.keys { map[key]?.sort { $0.scalars.count > $1.scalars.count } }
+        return map
+    }()
+
+    static let phraseStartBitmapPtr: UnsafePointer<UInt64> = {
+        let count = Int(PinyinTable.lastHan - PinyinTable.firstHan + 1)
+        let words = (count + 63) / 64
+        let ptr = UnsafeMutablePointer<UInt64>.allocate(capacity: words)
+        ptr.initialize(repeating: 0, count: words)
+        for scalar in phraseEntriesByScalar.keys where scalar >= PinyinTable.firstHan && scalar <= PinyinTable.lastHan {
+            let off = Int(scalar - PinyinTable.firstHan)
+            ptr[off >> 6] |= 1 &<< (off & 63)
+        }
+        return UnsafePointer(ptr)
+    }()
+
+    @inline(__always)
+    static func mayStartPhrase(_ scalar: UInt32) -> Bool {
+        guard scalar >= PinyinTable.firstHan && scalar <= PinyinTable.lastHan else {
+            return phraseEntriesByScalar[scalar] != nil
+        }
+        let off = Int(scalar &- PinyinTable.firstHan)
+        return (phraseStartBitmapPtr[off >> 6] & (1 &<< (off & 63))) != 0
+    }
+
+    /// 从 UTF-8 位置 `pos` 开始匹配多音短语（所有短语均为 2–3 个 BMP 汉字，各占 3 字节）。
+    @inline(__always)
+    static func matchPhrase(in bytes: UnsafeBufferPointer<UInt8>, at pos: Int, firstScalar: UInt32) -> PhraseEntry? {
+        guard let candidates = phraseEntriesByScalar[firstScalar] else { return nil }
+        let count = bytes.count
+        for candidate in candidates {
+            let needed = candidate.scalars.count * 3
+            guard pos + needed <= count else { continue }
+            var ok = true
+            for k in 1..<candidate.scalars.count {
+                let p = pos + k * 3
+                let b0 = bytes[p]
+                guard (b0 & 0xF0) == 0xE0 else { ok = false; break }
+                let sc = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[p + 1] & 0x3F) << 6) | UInt32(bytes[p + 2] & 0x3F)
+                if sc != candidate.scalars[k] { ok = false; break }
+            }
+            if ok { return candidate }
+        }
+        return nil
+    }
+
+    @inline(__always)
+    static func isUnicodeWhitespace(_ scalar: UInt32) -> Bool {
+        scalar == 0x3000 || scalar == 0x00A0 || scalar == 0x0085
+            || (scalar >= 0x2000 && scalar <= 0x200A)
+            || scalar == 0x2028 || scalar == 0x2029 || scalar == 0x202F || scalar == 0x205F
+    }
+
+    /// 零分配扫描 UTF-8 字节中的汉字拼音掩码，用于目录级 O(1) 拼音剪枝（不存任何拼音字节）。
+    static func scanUTF8PinyinMasks(_ bytes: UnsafeBufferPointer<UInt8>) -> (charMask: UInt64, initialMask: UInt32, hasHan: Bool) {
+        let hanIndices = PinyinTable.hanIndicesPtr
+        let sylCharMasks = PinyinTable.syllableCharMasksPtr
+        let sylInitBits = PinyinTable.syllableInitialBitsPtr
+        let phraseBits = phraseStartBitmapPtr
+        let firstHan = PinyinTable.firstHan
+        let lastHan = PinyinTable.lastHan
+
+        var asciiCharMask: UInt64 = 0
+        var asciiInitMask: UInt32 = 0
+        var hanCharMask: UInt32 = 0
+        var hanInitMask: UInt32 = 0
+        var hasHan = false
+
+        let count = bytes.count
+        var pos = 0
+        var chars = 0
+        while pos < count && chars < PinyinIndex.maxIndexedCharacters {
+            let b0 = bytes[pos]
+            if b0 < 0x80 {
+                pos += 1
+                chars += 1
+                if b0 == 0x20 || b0 == 0x09 || b0 == 0x0A || b0 == 0x0D || b0 == 0x0B || b0 == 0x0C { continue }
+                let lb = (b0 >= 0x41 && b0 <= 0x5A) ? (b0 | 0x20) : b0
+                if lb >= 0x61 && lb <= 0x7A {
+                    let bit = UInt32(1) &<< (lb &- 0x61)
+                    asciiCharMask |= UInt64(bit)
+                    asciiInitMask |= bit
+                } else if lb >= 0x30 && lb <= 0x39 {
+                    asciiCharMask |= 1 &<< UInt64(26 + (lb &- 0x30))
+                } else if lb == 0x2E {
+                    asciiCharMask |= 1 &<< 36
+                } else if lb == 0x2D {
+                    asciiCharMask |= 1 &<< 37
+                } else if lb == 0x5F {
+                    asciiCharMask |= 1 &<< 38
+                }
+                continue
+            }
+            if (b0 & 0xF0) == 0xE0 && pos + 2 < count {
+                let scalar = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[pos + 1] & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
+                if scalar >= firstHan && scalar <= lastHan {
+                    hasHan = true
+                    let off = Int(scalar &- firstHan)
+                    if (phraseBits[off >> 6] & (1 &<< (off & 63))) != 0,
+                       let phrase = matchPhrase(in: bytes, at: pos, firstScalar: scalar) {
+                        hanCharMask |= phrase.charMask
+                        hanInitMask |= phrase.initialMask
+                        pos += phrase.scalars.count * 3
+                        chars += phrase.scalars.count
+                        continue
+                    }
+                    let idx = Int(hanIndices[off])
+                    if idx > 0 {
+                        hanCharMask |= sylCharMasks[idx]
+                        hanInitMask |= sylInitBits[idx]
+                    }
+                    pos += 3
+                    chars += 1
+                    continue
+                }
+                if isHanScalar(scalar) {
+                    hasHan = true
+                    if let us = UnicodeScalar(scalar) {
+                        let syl = syllable(for: Character(us))
+                        if let firstByte = syl.utf8.first, firstByte >= 0x61 && firstByte <= 0x7A {
+                            hanInitMask |= 1 &<< (firstByte &- 0x61)
+                        }
+                        for b in syl.utf8 where b >= 0x61 && b <= 0x7A {
+                            hanCharMask |= 1 &<< (b &- 0x61)
+                            if b == 0x76 { hanCharMask |= 1 &<< (0x75 &- 0x61) }
+                        }
+                    }
+                }
+                pos += 3
+                chars += 1
+            } else if (b0 & 0xE0) == 0xC0 && pos + 1 < count {
+                pos += 2
+                chars += 1
+            } else if (b0 & 0xF8) == 0xF0 && pos + 3 < count {
+                let scalar = (UInt32(b0 & 0x07) << 18)
+                    | (UInt32(bytes[pos + 1] & 0x3F) << 12)
+                    | (UInt32(bytes[pos + 2] & 0x3F) << 6)
+                    | UInt32(bytes[pos + 3] & 0x3F)
+                if isHanScalar(scalar) {
+                    hasHan = true
+                    if let us = UnicodeScalar(scalar) {
+                        let syl = syllable(for: Character(us))
+                        if let firstByte = syl.utf8.first, firstByte >= 0x61 && firstByte <= 0x7A {
+                            hanInitMask |= 1 &<< (firstByte &- 0x61)
+                        }
+                        for b in syl.utf8 where b >= 0x61 && b <= 0x7A {
+                            hanCharMask |= 1 &<< (b &- 0x61)
+                            if b == 0x76 { hanCharMask |= 1 &<< (0x75 &- 0x61) }
+                        }
+                    }
+                }
+                pos += 4
+                chars += 1
+            } else {
+                pos += 1
+            }
+        }
+        guard hasHan else { return (0, 0, false) }
+        return (asciiCharMask | UInt64(hanCharMask), asciiInitMask | hanInitMask, true)
+    }
+
+    /// 直接把原始 UTF-8 字节编码为紧凑的 `0` 分隔 ASCII 拼音字节（供罕见同音词回退与超长查询使用）。
+    static func encodeUTF8(_ bytes: UnsafeBufferPointer<UInt8>, maxCharacters: Int, into out: inout [UInt8]) {
+        let hanIndices = PinyinTable.hanIndices
+        let spans = PinyinTable.syllableSpans
+        let sylBytes = PinyinTable.syllableBytes
+        let firstHan = PinyinTable.firstHan
+        let lastHan = PinyinTable.lastHan
+
+        var first = true
+        @inline(__always) func separate() {
+            if first { first = false } else { out.append(0) }
+        }
+
+        let count = bytes.count
+        var pos = 0
+        var chars = 0
+        while pos < count && chars < maxCharacters {
+            let b0 = bytes[pos]
+            if b0 < 0x80 {
+                pos += 1
+                chars += 1
+                if b0 == 0x20 || b0 == 0x09 || b0 == 0x0A || b0 == 0x0D || b0 == 0x0B || b0 == 0x0C { continue }
+                separate()
+                out.append((b0 >= 0x41 && b0 <= 0x5A) ? (b0 | 0x20) : b0)
+                continue
+            }
+            if (b0 & 0xF0) == 0xE0 && pos + 2 < count {
+                let scalar = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[pos + 1] & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
+                if scalar >= firstHan && scalar <= lastHan {
+                    if mayStartPhrase(scalar), let phrase = matchPhrase(in: bytes, at: pos, firstScalar: scalar) {
+                        for pBytes in phrase.utf8 {
+                            separate()
+                            out.append(contentsOf: pBytes)
+                        }
+                        pos += phrase.scalars.count * 3
+                        chars += phrase.scalars.count
+                        continue
+                    }
+                    let idx = Int(hanIndices[Int(scalar &- firstHan)])
+                    separate()
+                    if idx > 0 {
+                        let meta = spans[idx]
+                        let start = Int(meta >> 8)
+                        let len = Int(meta & 0xFF)
+                        out.append(contentsOf: sylBytes[start..<(start + len)])
+                    } else {
+                        out.append(0xFF)
+                    }
+                    pos += 3
+                    chars += 1
+                    continue
+                }
+                if isUnicodeWhitespace(scalar) { pos += 3; chars += 1; continue }
+                if isHanScalar(scalar), let us = UnicodeScalar(scalar) {
+                    let syl = syllable(for: Character(us))
+                    separate()
+                    if !syl.isEmpty && syl.utf8.allSatisfy({ $0 > 0 && $0 < 0x80 }) {
+                        out.append(contentsOf: syl.utf8)
+                    } else {
+                        out.append(0xFF)
+                    }
+                } else {
+                    separate()
+                    out.append(0xFF)
+                }
+                pos += 3
+                chars += 1
+            } else if (b0 & 0xE0) == 0xC0 && pos + 1 < count {
+                let scalar = (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[pos + 1] & 0x3F)
+                if !isUnicodeWhitespace(scalar) {
+                    separate()
+                    out.append(0xFF)
+                }
+                pos += 2
+                chars += 1
+            } else if (b0 & 0xF8) == 0xF0 && pos + 3 < count {
+                let scalar = (UInt32(b0 & 0x07) << 18)
+                    | (UInt32(bytes[pos + 1] & 0x3F) << 12)
+                    | (UInt32(bytes[pos + 2] & 0x3F) << 6)
+                    | UInt32(bytes[pos + 3] & 0x3F)
+                if isHanScalar(scalar), let us = UnicodeScalar(scalar) {
+                    let syl = syllable(for: Character(us))
+                    separate()
+                    if !syl.isEmpty && syl.utf8.allSatisfy({ $0 > 0 && $0 < 0x80 }) {
+                        out.append(contentsOf: syl.utf8)
+                    } else {
+                        out.append(0xFF)
+                    }
+                } else {
+                    separate()
+                    out.append(0xFF)
+                }
+                pos += 4
+                chars += 1
+            } else {
+                pos += 1
+            }
+        }
+    }
+
     private static let cache = Locked<[Character: String]>([:])
+
+    @inline(__always)
+    static func isHanScalar(_ value: UInt32) -> Bool {
+        (value >= 0x4E00 && value <= 0x9FFF)
+            || (value >= 0x3400 && value <= 0x4DBF)
+            || (value >= 0x20000 && value <= 0x2A6DF)
+            || (value >= 0xF900 && value <= 0xFAFF)
+    }
 
     static func isHan(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first else { return false }
-        switch scalar.value {
-        case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0xF900...0xFAFF:
-            return true
-        default:
-            return false
-        }
+        return isHanScalar(scalar.value)
     }
 
     /// 一个汉字的拼音，不带声调，小写。ü 写成 v（和输入法的习惯一致）。
     static func syllable(for ch: Character) -> String {
+        if let first = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 {
+            let v = first.value
+            if v >= PinyinTable.firstHan && v <= PinyinTable.lastHan {
+                return PinyinTable.syllable(forScalar: v) ?? String(ch)
+            }
+        }
         if let override = charOverrides[ch] { return override }
         if let cached = cache.withLock({ $0[ch] }) { return cached }
         let result = computeSyllable(for: ch)
@@ -126,57 +426,191 @@ enum Pinyin {
         return (plain as String).filter { $0.isLetter }
     }
 
-    /// 文字逐字对应的拼音。汉字给出拼音，其他字符原样（小写）。
-    /// 批量查缓存以减少并发扫盘时的锁争用。
+    /// 常见 ASCII + BMP 汉字全部走零锁静态表；仅扩展区/罕见汉字回退系统转换并缓存。
     static func syllables(of chars: [Character]) -> [String] {
         var result = [String](repeating: "", count: chars.count)
-        var missingIndices: [Int] = []
-        cache.withLock { map in
-            for i in chars.indices {
-                let ch = chars[i]
-                if !isHan(ch) {
-                    result[i] = String(ch).lowercased()
-                } else if let override = charOverrides[ch] {
-                    result[i] = override
-                } else if let cached = map[ch] {
-                    result[i] = cached
-                } else {
-                    missingIndices.append(i)
+        var rareIndices: [Int] = []
+        var hasPhraseCandidate = false
+        for i in chars.indices {
+            let ch = chars[i]
+            let scalars = ch.unicodeScalars
+            guard let first = scalars.first else { continue }
+            let v = first.value
+            if scalars.count == 1 {
+                if v < 0x80 {
+                    let lower = (v >= 65 && v <= 90) ? v + 32 : v
+                    result[i] = String(UnicodeScalar(lower)!)
+                    continue
+                }
+                if v >= PinyinTable.firstHan && v <= PinyinTable.lastHan {
+                    result[i] = PinyinTable.syllable(forScalar: v) ?? String(ch)
+                    if mayStartPhrase(v) { hasPhraseCandidate = true }
+                    continue
+                }
+            }
+            if !isHanScalar(v) {
+                result[i] = String(ch).lowercased()
+            } else if let override = charOverrides[ch] {
+                result[i] = override
+                if mayStartPhrase(v) { hasPhraseCandidate = true }
+            } else {
+                rareIndices.append(i)
+                if mayStartPhrase(v) { hasPhraseCandidate = true }
+            }
+        }
+        if !rareIndices.isEmpty {
+            var missingIndices: [Int] = []
+            cache.withLock { map in
+                for i in rareIndices {
+                    let ch = chars[i]
+                    if let cached = map[ch] { result[i] = cached }
+                    else { missingIndices.append(i) }
+                }
+            }
+            if !missingIndices.isEmpty {
+                var computed: [Character: String] = [:]
+                for i in missingIndices {
+                    let ch = chars[i]
+                    if let existing = computed[ch] {
+                        result[i] = existing
+                    } else {
+                        let s = computeSyllable(for: ch)
+                        computed[ch] = s
+                        result[i] = s
+                    }
+                }
+                cache.update { map in
+                    for (ch, s) in computed { map[ch] = s }
                 }
             }
         }
-        if !missingIndices.isEmpty {
-            var computed: [Character: String] = [:]
-            for i in missingIndices {
-                let ch = chars[i]
-                if let existing = computed[ch] {
-                    result[i] = existing
-                } else {
-                    let s = computeSyllable(for: ch)
-                    computed[ch] = s
-                    result[i] = s
+        if hasPhraseCandidate {
+            var i = 0
+            while i < chars.count {
+                var advanced = false
+                if let first = chars[i].unicodeScalars.first?.value, mayStartPhrase(first),
+                   let candidates = phrasesByFirstChar[chars[i]] {
+                    for (phrase, syllables) in candidates where i + phrase.count <= chars.count {
+                        if chars[i..<(i + phrase.count)].elementsEqual(phrase) {
+                            for (k, s) in syllables.enumerated() { result[i + k] = s }
+                            i += phrase.count
+                            advanced = true
+                            break
+                        }
+                    }
                 }
-            }
-            cache.update { map in
-                for (ch, s) in computed { map[ch] = s }
+                if !advanced { i += 1 }
             }
         }
+        return result
+    }
+
+    /// 直接把文本编码为紧凑的 `0` 分隔 ASCII 拼音字节（跳过空白），零 `[Character]` / `[String]` 分配、零锁争用。
+    static func encodeUTF8(_ text: String, maxCharacters: Int, into out: inout [UInt8]) {
+        let hanIndices = PinyinTable.hanIndices
+        let spans = PinyinTable.syllableSpans
+        let sylBytes = PinyinTable.syllableBytes
+        let firstHan = PinyinTable.firstHan
+        let lastHan = PinyinTable.lastHan
+
+        var first = true
+        @inline(__always) func separate() {
+            if first { first = false } else { out.append(0) }
+        }
+        @inline(__always) func appendSyllableIndex(_ idx: Int) {
+            separate()
+            if idx > 0 {
+                let meta = spans[idx]
+                let start = Int(meta >> 8)
+                let len = Int(meta & 0xFF)
+                out.append(contentsOf: sylBytes[start..<(start + len)])
+            } else {
+                out.append(0xFF)
+            }
+        }
+
+        // 快速路径：先检查整串是否需要多音词匹配；绝大多数文件名不含短语起首字，直接流式扫标量即可。
+        // 为保持与 Character 级截断/空白跳过完全一致，仅对纯单标量字符（ASCII + BMP 汉字，无组合符/代理对异常）走直通扫描。
+        var scalars: [UInt32] = []
+        scalars.reserveCapacity(min(text.utf8.count, maxCharacters))
+        var hasPhraseStart = false
+        var hasComplexGrapheme = false
+        var charCount = 0
+        for ch in text {
+            if charCount >= maxCharacters { break }
+            charCount += 1
+            if ch.isWhitespace { continue }
+            let sc = ch.unicodeScalars
+            if sc.count != 1 {
+                hasComplexGrapheme = true
+                break
+            }
+            let v = sc.first!.value
+            if v >= firstHan && v <= lastHan {
+                if mayStartPhrase(v) { hasPhraseStart = true }
+            }
+            scalars.append(v)
+        }
+        if hasComplexGrapheme {
+            let chars = Array(text.prefix(maxCharacters)).filter { !$0.isWhitespace }
+            guard !chars.isEmpty else { return }
+            for syllable in syllables(of: chars) {
+                separate()
+                if !syllable.isEmpty && syllable.utf8.allSatisfy({ $0 > 0 && $0 < 0x80 }) {
+                    out.append(contentsOf: syllable.utf8)
+                } else {
+                    out.append(0xFF)
+                }
+            }
+            return
+        }
+
         var i = 0
-        while i < chars.count {
-            var advanced = false
-            if let candidates = phrasesByFirstChar[chars[i]] {
-                for (phrase, syllables) in candidates where i + phrase.count <= chars.count {
-                    if chars[i..<(i + phrase.count)].elementsEqual(phrase) {
-                        for (k, s) in syllables.enumerated() { result[i + k] = s }
-                        i += phrase.count
-                        advanced = true
+        let count = scalars.count
+        while i < count {
+            let v = scalars[i]
+            if v < 0x80 {
+                separate()
+                out.append(UInt8((v >= 65 && v <= 90) ? v + 32 : v))
+                i += 1
+                continue
+            }
+            if hasPhraseStart, mayStartPhrase(v), let candidates = phraseEntriesByScalar[v] {
+                var matchedPhrase = false
+                for candidate in candidates where i + candidate.scalars.count <= count {
+                    var ok = true
+                    for k in 1..<candidate.scalars.count where scalars[i + k] != candidate.scalars[k] {
+                        ok = false
+                        break
+                    }
+                    if ok {
+                        for bytes in candidate.utf8 {
+                            separate()
+                            out.append(contentsOf: bytes)
+                        }
+                        i += candidate.scalars.count
+                        matchedPhrase = true
                         break
                     }
                 }
+                if matchedPhrase { continue }
             }
-            if !advanced { i += 1 }
+            if v >= firstHan && v <= lastHan {
+                appendSyllableIndex(Int(hanIndices[Int(v - firstHan)]))
+            } else if isHanScalar(v) {
+                let syl = syllable(for: Character(UnicodeScalar(v)!))
+                separate()
+                if !syl.isEmpty && syl.utf8.allSatisfy({ $0 > 0 && $0 < 0x80 }) {
+                    out.append(contentsOf: syl.utf8)
+                } else {
+                    out.append(0xFF)
+                }
+            } else {
+                separate()
+                out.append(0xFF)
+            }
+            i += 1
         }
-        return result
     }
 }
 
@@ -206,18 +640,9 @@ struct PinyinIndex {
 
     /// 只生成紧凑拼音字节，不额外复制一份整段小写原文（供剪贴板长文本缓存用）。
     static func encodeSyllables(_ text: String) -> [UInt8] {
-        let chars = Array(text.prefix(Self.maxIndexedCharacters)).filter { !$0.isWhitespace }
-        guard !chars.isEmpty else { return [] }
         var out: [UInt8] = []
-        out.reserveCapacity(chars.count * 4)
-        for (position, syllable) in Pinyin.syllables(of: chars).enumerated() {
-            if position > 0 { out.append(0) }
-            if !syllable.isEmpty && syllable.utf8.allSatisfy({ $0 > 0 && $0 < 0x80 }) {
-                out.append(contentsOf: syllable.utf8)
-            } else {
-                out.append(0xFF)
-            }
-        }
+        out.reserveCapacity(min(text.utf8.count, Self.maxIndexedCharacters) * 2)
+        Pinyin.encodeUTF8(text, maxCharacters: Self.maxIndexedCharacters, into: &out)
         return out
     }
 
@@ -294,14 +719,28 @@ struct PinyinIndex {
     struct SyllablePattern {
         private let positions: [UInt64]
         private let last: UInt64
+        /// 首字母为 a-z 时记录对应位，用于在 current == 1 时单周期跳过无关汉字音节。
+        private let firstLetterBit: UInt32
 
         init?(_ word: [UInt8]) {
             guard (1...UInt64.bitWidth).contains(word.count), word.allSatisfy({ $0 < 128 }) else { return nil }
-            var map = [UInt64](repeating: 0, count: 256)
-            for i in word.indices { map[Int(word[i])] |= 1 << i }
+            var map = [UInt64](repeating: 0, count: 128)
+            for i in word.indices { map[Int(word[i])] |= 1 &<< i }
             map[0x76] |= map[0x75] // 拼音中的 v 同时接受用户输入的 u
             positions = map
-            last = 1 << (word.count - 1)
+            last = 1 &<< (word.count - 1)
+            let b0 = word[0]
+            firstLetterBit = (b0 >= 0x61 && b0 <= 0x7A) ? (UInt32(1) &<< (b0 &- 0x61)) : 0
+        }
+
+        func workerCopy() -> Self {
+            Self(positions: positions.withUnsafeBufferPointer { Array($0) }, last: last, firstLetterBit: firstLetterBit)
+        }
+
+        private init(positions: [UInt64], last: UInt64, firstLetterBit: UInt32) {
+            self.positions = positions
+            self.last = last
+            self.firstLetterBit = firstLetterBit
         }
 
         func matches(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -312,14 +751,161 @@ struct PinyinIndex {
                     // 允许从任何音节开始，也允许在前一个音节的任意非空前缀后转到这里。
                     current = next
                     next = 1
-                } else {
+                } else if byte < 128 {
                     let matched = current & positions[Int(byte)]
                     if matched & last != 0 { return true }
-                    current = matched << 1
+                    current = matched &<< 1
                     next |= current
+                } else {
+                    current = 0
                 }
             }
             return false
+        }
+
+        /// 直接在原始 UTF-8 文件名上执行零分配位并行拼音匹配（WinShun 式无存储拼音查表 + 1 周期首字母跳过）。
+        func matchesUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+            let count = bytes.count
+            guard count > 0 else { return false }
+            let hanIndices = PinyinTable.hanIndicesPtr
+            let sylInitBits = PinyinTable.syllableInitialBitsPtr
+            let sylSpans = PinyinTable.syllableSpansPtr
+            let sylBytes = PinyinTable.syllableBytesPtr
+            let phraseBits = Pinyin.phraseStartBitmapPtr
+            let firstHan = PinyinTable.firstHan
+            let lastHan = PinyinTable.lastHan
+            let lastMask = last
+            let initBit = firstLetterBit
+
+            return positions.withUnsafeBufferPointer { posMap in
+                var current: UInt64 = 1
+                var pos = 0
+                var chars = 0
+
+                @inline(__always) func feedASCII(_ lb: UInt8) -> Bool {
+                    let m = current & posMap[Int(lb)]
+                    if (m & lastMask) != 0 { return true }
+                    current = (m &<< 1) | 1
+                    return false
+                }
+
+                @inline(__always) func feedBytes(_ slice: [UInt8]) -> Bool {
+                    var state = current
+                    var next: UInt64 = 1
+                    for b in slice {
+                        guard b < 128 else { current = 1; return false }
+                        let m = state & posMap[Int(b)]
+                        if (m & lastMask) != 0 { return true }
+                        state = m &<< 1
+                        if state == 0 { break }
+                        next |= state
+                    }
+                    current = next
+                    return false
+                }
+
+                @inline(__always) func feedRareHan(_ scalar: UInt32) -> Bool {
+                    guard let us = UnicodeScalar(scalar) else { current = 1; return false }
+                    let syl = Pinyin.syllable(for: Character(us))
+                    guard !syl.isEmpty else { current = 1; return false }
+                    var state = current
+                    var next: UInt64 = 1
+                    for b in syl.utf8 {
+                        guard b < 128 else { current = 1; return false }
+                        let m = state & posMap[Int(b)]
+                        if (m & lastMask) != 0 { return true }
+                        state = m &<< 1
+                        if state == 0 { break }
+                        next |= state
+                    }
+                    current = next
+                    return false
+                }
+
+                while pos < count && chars < PinyinIndex.maxIndexedCharacters {
+                    let b0 = bytes[pos]
+                    if b0 < 0x80 {
+                        pos += 1
+                        chars += 1
+                        if b0 == 0x20 || b0 == 0x09 || b0 == 0x0A || b0 == 0x0D || b0 == 0x0B || b0 == 0x0C { continue }
+                        let lb = (b0 >= 0x41 && b0 <= 0x5A) ? (b0 | 0x20) : b0
+                        if feedASCII(lb) { return true }
+                        continue
+                    }
+                    if (b0 & 0xF0) == 0xE0 && pos + 2 < count {
+                        let scalar = (UInt32(b0 & 0x0F) << 12)
+                            | (UInt32(bytes[pos + 1] & 0x3F) << 6)
+                            | UInt32(bytes[pos + 2] & 0x3F)
+                        if scalar >= firstHan && scalar <= lastHan {
+                            let off = Int(scalar &- firstHan)
+                            if (phraseBits[off >> 6] & (1 &<< (off & 63))) != 0,
+                               let phrase = Pinyin.matchPhrase(in: bytes, at: pos, firstScalar: scalar) {
+                                for syl in phrase.utf8 {
+                                    if feedBytes(syl) { return true }
+                                }
+                                pos += phrase.scalars.count * 3
+                                chars += phrase.scalars.count
+                                continue
+                            }
+                            let idx = Int(hanIndices[off])
+                            if idx > 0 {
+                                if current == 1 && (sylInitBits[idx] & initBit) == 0 {
+                                    pos += 3
+                                    chars += 1
+                                    continue
+                                }
+                                let meta = sylSpans[idx]
+                                let start = Int(meta >> 8)
+                                let sLen = Int(meta & 0xFF)
+                                var state = current
+                                var next: UInt64 = 1
+                                for k in start..<(start + sLen) {
+                                    let m = state & posMap[Int(sylBytes[k])]
+                                    if (m & lastMask) != 0 { return true }
+                                    state = m &<< 1
+                                    if state == 0 { break }
+                                    next |= state
+                                }
+                                current = next
+                            } else {
+                                current = 1
+                            }
+                            pos += 3
+                            chars += 1
+                            continue
+                        }
+                        if Pinyin.isUnicodeWhitespace(scalar) { pos += 3; chars += 1; continue }
+                        if Pinyin.isHanScalar(scalar) {
+                            if feedRareHan(scalar) { return true }
+                        } else {
+                            current = 1
+                        }
+                        pos += 3
+                        chars += 1
+                    } else if (b0 & 0xE0) == 0xC0 && pos + 1 < count {
+                        let scalar = (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[pos + 1] & 0x3F)
+                        if !Pinyin.isUnicodeWhitespace(scalar) { current = 1 }
+                        pos += 2
+                        chars += 1
+                    } else if (b0 & 0xF8) == 0xF0 && pos + 3 < count {
+                        let scalar = (UInt32(b0 & 0x07) << 18)
+                            | (UInt32(bytes[pos + 1] & 0x3F) << 12)
+                            | (UInt32(bytes[pos + 2] & 0x3F) << 6)
+                            | UInt32(bytes[pos + 3] & 0x3F)
+                        if Pinyin.isHanScalar(scalar) {
+                            if feedRareHan(scalar) { return true }
+                        } else {
+                            current = 1
+                        }
+                        pos += 4
+                        chars += 1
+                    } else {
+                        current = 1
+                        pos += 1
+                    }
+                }
+                return false
+            }
         }
     }
 

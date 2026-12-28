@@ -109,7 +109,10 @@ struct LocalChangePacing {
     mutating func delay(visible: Bool, quiet: Bool, small: Bool, stormLevel: Int,
                         stormDelay: TimeInterval, scheduled: Bool) -> TimeInterval {
         if quiet { quickBatches = 0 }
-        if visible { return stormLevel == 0 ? 0.012 : 0.05 }
+        if visible {
+            if stormLevel == 0 { return scheduled ? 0.012 : 0.002 }
+            return 0.05
+        }
         guard small, quickBatches < 4, stormLevel == 0 || quiet else { return stormDelay }
         if !scheduled { quickBatches += 1 }
         return 0.05

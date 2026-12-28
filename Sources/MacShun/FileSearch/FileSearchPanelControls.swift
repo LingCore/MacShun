@@ -3,11 +3,15 @@
 import AppKit
 import SwiftUI
 
-struct FileSearchTypeCapsule: View {
+struct FileSearchTypeCapsule: View, Equatable {
     let model: FileSearchModel
     let options: FileSearchOptions
     static let height: CGFloat = 36
     private let inset: CGFloat = 5
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.options == rhs.options
+    }
 
     var body: some View {
         let shape = Capsule(style: .continuous)
@@ -51,11 +55,16 @@ struct FileSearchTypeCapsule: View {
     }
 }
 
-struct FileSearchSyntaxButton: View {
-    @ObservedObject var model: FileSearchModel
+struct FileSearchSyntaxButton: View, Equatable {
+    let isRenaming: Bool
+    let action: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isRenaming == rhs.isRenaming
+    }
 
     var body: some View {
-        Button(action: model.onShowSyntaxMenu) {
+        Button(action: action) {
             Image(systemName: "questionmark.circle")
                 .font(.system(size: 14, weight: .medium))
                 .frame(width: 28, height: 28)
@@ -63,11 +72,11 @@ struct FileSearchSyntaxButton: View {
         .buttonStyle(.searchPanelTool())
         .accessibilityLabel(L("搜索语法"))
         .help(L("搜索语法") + "  ⌘/")
-        .disabled(model.isRenaming)
+        .disabled(isRenaming)
     }
 }
 
-struct FileSearchPanelControls: View {
+struct FileSearchPanelControls: View, Equatable {
     // 外层已观察 model。只把筛选栏显示所需的值传给 SwiftUI，逐字输入和结果更新不重建按钮。
     // 点击菜单时仍从 model 读取最新的收录目录和操作。
     let model: FileSearchModel
@@ -82,6 +91,13 @@ struct FileSearchPanelControls: View {
     private let hasFilters: Bool
     private let canSave: Bool
     private let rowHeight: CGFloat = 25
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.onTop == rhs.onTop && lhs.canShowSidebar == rhs.canShowSidebar
+            && lhs.options == rhs.options && lhs.filterPath == rhs.filterPath && lhs.searchPath == rhs.searchPath
+            && lhs.inFolder == rhs.inFolder && lhs.savedFilters == rhs.savedFilters && lhs.disabled == rhs.disabled
+            && lhs.hasFilters == rhs.hasFilters && lhs.canSave == rhs.canSave
+    }
 
     init(model: FileSearchModel, onTop: Bool, canShowSidebar: Bool) {
         self.model = model

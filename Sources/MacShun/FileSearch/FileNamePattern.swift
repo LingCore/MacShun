@@ -6,12 +6,19 @@ import Foundation
 struct FileNamePattern: Equatable {
     private enum Mode { case prefix, suffix, exact, contains, glob }
     private let mode: Mode
-    private let bytes: [UInt8]
-    private let characters: [Character]?
+    private var bytes: [UInt8]
+    private var characters: [Character]?
     private let head: Int
     private let tail: Int
     let excluded: Bool
     let highlights: [String]
+
+    func workerCopy() -> Self {
+        var copy = self
+        copy.bytes = bytes.withUnsafeBufferPointer { Array($0) }
+        copy.characters = characters?.withUnsafeBufferPointer { Array($0) }
+        return copy
+    }
 
     init?(_ token: String, excluded: Bool) {
         let anchoredStart = token.hasPrefix("^")
@@ -130,14 +137,31 @@ struct FileTypeKeywords: Equatable {
 
     func accepts(_ name: UnsafeBufferPointer<UInt8>, isDirectory: Bool) -> Bool {
         if isDirectory {
-            if name.count > 4 && name.suffix(4).elementsEqual(".app".utf8) { return apps || files }
+            if name.count > 4 && FileMatcher.asciiFoldedSuffixEqual(name, suffix: FileMatcher.appSuffixBytes) {
+                return apps || files
+            }
             return folders
         }
         if files { return true }
         if suffixes.isEmpty && longSuffixes.isEmpty { return false }
         guard let dot = name.lastIndex(of: 46), dot > 0, dot < name.count - 1 else { return false }
-        let ext = name[(dot + 1)...]
-        if ext.count <= 8 { return suffixes.contains(ext.reduce(0) { ($0 << 8) | UInt64($1) }) }
-        return !longSuffixes.isEmpty && longSuffixes.contains(String(decoding: ext, as: UTF8.self))
+        let extStart = dot + 1
+        let extLen = name.count - extStart
+        if extLen <= 8 {
+            var packed: UInt64 = 0
+            for i in extStart..<name.count {
+                let b = name[i]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                packed = (packed << 8) | UInt64(lb)
+            }
+            return suffixes.contains(packed)
+        }
+        guard !longSuffixes.isEmpty else { return false }
+        var lower = [UInt8](repeating: 0, count: extLen)
+        for i in 0..<extLen {
+            let b = name[extStart + i]
+            lower[i] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+        }
+        return longSuffixes.contains(String(decoding: lower, as: UTF8.self))
     }
 }

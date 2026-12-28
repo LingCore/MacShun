@@ -23,36 +23,48 @@ struct FileEntry {
     }
 }
 
-/// 一个文件夹里的名字、小写形式和拼音顺序存放。每项只存一个偏移和三个长度，共 12 字节。
+/// 一个文件夹里的原始文件名（以及极少数需要 Unicode 折叠/NFC 的非 ASCII 小写副本）顺序存放。
+/// 不在内存中常驻拼音字节，也不为纯 ASCII/中日韩混合名重复存储小写副本；每项仍严格保持 12 字节。
 struct FolderEntries: Equatable {
     struct Item: Equatable {
         let nameStart: UInt32
         let nameLength: UInt16
         let lowerLength: UInt16
-        let pinyinLength: UInt16
-        private let attributes: UInt8
+        /// 最后一个 `.` 之后的扩展名长度（目录、无扩展名、点开头隐藏文件或超过 255 字节为 0）。
+        let extLength: UInt8
+        /// 扩展名小写折叠后的 8 位散列，用于 `ext:` 查询在接触 bytes 前单周期剪枝。
+        let extHash: UInt8
+        let attributes: UInt8
         /// 排名只区分前 80 个 Unicode 标量。命中时不再重新遍历 UTF-8。
         let rankedLength: UInt8
 
-        private static let separateLower: UInt8 = 1 << 7
-        private static let nonASCII: UInt8 = 1 << 6
-        var flags: UInt8 { attributes & ~(Self.separateLower | Self.nonASCII) }
-        var isASCII: Bool { attributes & Self.nonASCII == 0 }
-        var lowerStart: UInt32 {
-            nameStart + (attributes & Self.separateLower == 0 ? 0 : UInt32(nameLength))
-        }
-        var pinyinStart: UInt32 { pinyinLength == 0 ? 0 : lowerStart + UInt32(lowerLength) }
+        static let separateLowerFlag: UInt8 = 1 << 7
+        static let nonASCIIFlag: UInt8 = 1 << 6
+        static let hasHanFlag: UInt8 = 1 << 5
 
-        init<Bytes: Collection>(nameStart: UInt32, nameLength: UInt16, separateLower: Bool,
-                                lower: Bytes, pinyinLength: UInt16, flags: UInt8) where Bytes.Element == UInt8 {
+        var flags: UInt8 { attributes & 0x1F }
+        var hasSeparateLower: Bool { attributes & Self.separateLowerFlag != 0 }
+        var isASCII: Bool { attributes & Self.nonASCIIFlag == 0 }
+        var hasHan: Bool { attributes & Self.hasHanFlag != 0 }
+        var isDirectory: Bool { attributes & FolderEntries.directoryFlag != 0 }
+        var isPackage: Bool { attributes & FolderEntries.packageFlag != 0 }
+        var hasDisplayName: Bool { attributes & FolderEntries.hasDisplayNameFlag != 0 }
+        var isDisplayName: Bool { attributes & FolderEntries.displayNameFlag != 0 }
+        var isTraversable: Bool { attributes & FolderEntries.traversableFlag != 0 }
+
+        var lowerStart: UInt32 {
+            nameStart + (attributes & Self.separateLowerFlag == 0 ? 0 : UInt32(nameLength))
+        }
+
+        init(nameStart: UInt32, nameLength: UInt16, lowerLength: UInt16,
+             extLength: UInt8, extHash: UInt8, attributes: UInt8, rankedLength: UInt8) {
             self.nameStart = nameStart
             self.nameLength = nameLength
-            self.lowerLength = UInt16(lower.count)
-            self.pinyinLength = pinyinLength
-            let ascii = lower.allSatisfy { $0 < 0x80 }
-            self.attributes = flags | (separateLower ? Self.separateLower : 0) | (ascii ? 0 : Self.nonASCII)
-            let length = ascii ? lower.count : lower.reduce(0) { $1 & 0xC0 == 0x80 ? $0 : $0 + 1 }
-            rankedLength = UInt8(min(length, 80))
+            self.lowerLength = lowerLength
+            self.extLength = extLength
+            self.extHash = extHash
+            self.attributes = attributes
+            self.rankedLength = rankedLength
         }
     }
 
@@ -65,61 +77,130 @@ struct FolderEntries: Equatable {
     /// 初扫时允许进入的真实文件夹；增量更新沿用同一决定。
     static let traversableFlag: UInt8 = 16
 
+    private static let hasHanBit: UInt32 = 1 << 31
+
     private(set) var bytes: [UInt8] = []
     private(set) var items: [Item] = []
     /// 文件和文件夹的个数（不算显示名字）
-    private(set) var count = 0
+    private var entryCount: UInt32 = 0
+    var count: Int { Int(entryCount) }
 
+    /// 折叠后相邻两字节散列位图（字面匹配目录级剪枝）。
     private var namePairs: UInt64 = 0
-    /// 文件夹内所有小写文件名与拼音音节包含的 ASCII 字符位图（a-z / 0-9 / 常用符号），
-    /// 让含中文的文件夹也能对 ASCII 查询做 O(1) 位运算剪枝。
-    private var asciiCharMask: UInt64 = 0
-    private var hasPronunciations = false
+    /// 所有文件名折叠后的 ASCII 字符位图（字面与模糊过滤目录级剪枝）。
+    private var literalCharMask: UInt64 = 0
+    /// 仅含汉字文件名（其 ASCII 字符 + 汉字拼音字母，v 映射 u）的字符位图，避免英文文件污染拼音剪枝。
+    private var hanNameCharMask: UInt64 = 0
+    /// 非目录文件扩展名的 2-bit 布隆过滤器，供 `ext:` 查询 O(1) 跳过不含目标扩展名的目录。
+    private var extBloom: UInt64 = 0
+    /// 低 26 位为含汉字文件名的拼音首字母与内嵌 ASCII 字母位图，最高位（bit 31）标记本目录是否含汉字。
+    private var hanInitialAndFlag: UInt32 = 0
     var pathTraits = FolderSearchTraits()
     /// 读取索引时的目录标记，只用于判断是否要再列一次，不参与名称结果比较。
     var directoryFingerprint = 0
 
+    var hasHan: Bool { (hanInitialAndFlag & Self.hasHanBit) != 0 }
+    private var hanInitialMask: UInt32 { hanInitialAndFlag & 0x03FF_FFFF }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.count == rhs.count && lhs.items == rhs.items && lhs.bytes == rhs.bytes
+        lhs.entryCount == rhs.entryCount && lhs.items == rhs.items && lhs.bytes == rhs.bytes
     }
 
-    /// 两个相邻字节散列为一位。缺位可确定排除，碰撞仍交由完整匹配核实。
+    /// 两个相邻字节（ASCII 在线折小写）散列为一位。缺位可确定排除，碰撞仍交由完整匹配核实。
     static func pairMask(_ bytes: ArraySlice<UInt8>) -> UInt64 {
+        guard bytes.count >= 2 else { return 0 }
         var mask: UInt64 = 0
-        for i in bytes.indices.dropFirst() {
-            let pair = UInt32(bytes[i - 1]) << 8 | UInt32(bytes[i])
-            mask |= 1 << ((pair &* 2_654_435_761) >> 26)
+        var prev = bytes[bytes.startIndex]
+        if prev >= 0x41 && prev <= 0x5A { prev |= 0x20 }
+        var i = bytes.index(after: bytes.startIndex)
+        while i < bytes.endIndex {
+            var cur = bytes[i]
+            if cur >= 0x41 && cur <= 0x5A { cur |= 0x20 }
+            let pair = (UInt32(prev) << 8) | UInt32(cur)
+            mask |= 1 &<< ((pair &* 2_654_435_761) >> 26)
+            prev = cur
+            bytes.formIndex(after: &i)
         }
         return mask
     }
 
-    /// 将小写 ASCII 字母/数字/点号等常用字符映射为 64 位位图；拼音里的 `v` 同时点亮 `u`（与 u/v 互通规则一致）。
+    /// 将 ASCII 字母/数字/点号等常用字符（在线折小写）映射为 64 位位图；拼音里的 `v` 同时点亮 `u`。
     static func charMask<S: Sequence>(_ bytes: S, mapVToU: Bool = false) -> UInt64 where S.Element == UInt8 {
         var mask: UInt64 = 0
-        for b in bytes {
+        for raw in bytes {
+            let b = (raw >= 0x41 && raw <= 0x5A) ? (raw | 0x20) : raw
             if b >= 0x61 && b <= 0x7A { // a-z -> bits 0...25
-                mask |= 1 << UInt64(b - 0x61)
-                if mapVToU && b == 0x76 { mask |= 1 << UInt64(0x75 - 0x61) } // 'v' -> 'u'
+                mask |= 1 &<< UInt64(b &- 0x61)
+                if mapVToU && b == 0x76 { mask |= 1 &<< UInt64(0x75 &- 0x61) } // 'v' -> 'u'
             } else if b >= 0x30 && b <= 0x39 { // 0-9 -> bits 26...35
-                mask |= 1 << UInt64(26 + (b - 0x30))
+                mask |= 1 &<< UInt64(26 + (b &- 0x30))
             } else if b == 0x2E { // '.' -> bit 36
-                mask |= 1 << 36
+                mask |= 1 &<< 36
             } else if b == 0x2D { // '-' -> bit 37
-                mask |= 1 << 37
+                mask |= 1 &<< 37
             } else if b == 0x5F { // '_' -> bit 38
-                mask |= 1 << 38
+                mask |= 1 &<< 38
             } else if b == 0x20 { // ' ' -> bit 39
-                mask |= 1 << 39
+                mask |= 1 &<< 39
             }
         }
         return mask
     }
 
+    @inline(__always)
+    private static func rawExtensionFNV(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt32 {
+        var h: UInt32 = 2_166_136_261
+        for raw in bytes {
+            let b = (raw >= 0x41 && raw <= 0x5A) ? (raw | 0x20) : raw
+            h = (h ^ UInt32(b)) &* 16_777_619
+        }
+        return h
+    }
+
+    @inline(__always)
+    static func extensionHash(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt8 {
+        let h = rawExtensionFNV(bytes)
+        let mixed = (h ^ (h >> 16)) &* 2_654_435_761
+        let byte = UInt8(truncatingIfNeeded: mixed >> 24)
+        return byte == 0 ? 1 : byte
+    }
+
+    @inline(__always)
+    static func extensionBloom(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
+        let h = rawExtensionFNV(bytes)
+        let b1 = (h &* 2_654_435_761) >> 26
+        let b2 = ((h ^ 0x9E37_79B9) &* 2_246_822_519) >> 26
+        return (UInt64(1) &<< b1) | (UInt64(1) &<< b2)
+    }
+
+    /// 当前目录中是否存在汉字文件名可能通过拼音命中该 ASCII 词。
+    /// 若返回 false，则目录内所有汉字文件可直接跳过拼音匹配，避免英文查询白跑拼音状态机。
+    @inline(__always)
+    func mightMatchPinyin(_ term: FileMatcher.Term) -> Bool {
+        guard term.isASCII && hasHan else { return false }
+        guard (hanNameCharMask & term.asciiCharMask) == term.asciiCharMask else { return false }
+        if term.firstLetterBit != 0 && (hanInitialMask & term.firstLetterBit) == 0 { return false }
+        return true
+    }
+
+    @inline(__always)
     func mightMatch(_ term: FileMatcher.Term) -> Bool {
-        if !hasPronunciations && !term.isASCII { return false }
-        if term.isASCII && (asciiCharMask & term.asciiCharMask != term.asciiCharMask) { return false }
-        if hasPronunciations && (term.isASCII || term.pronunciation != nil) { return true }
-        return namePairs & term.namePairs == term.namePairs
+        if term.pronunciation != nil { return hasHan }
+        if !term.isASCII {
+            return (namePairs & term.namePairs) == term.namePairs
+                && (literalCharMask & term.asciiCharMask) == term.asciiCharMask
+        }
+        if (literalCharMask & term.asciiCharMask) == term.asciiCharMask
+            && (namePairs & term.namePairs) == term.namePairs {
+            return true
+        }
+        return mightMatchPinyin(term)
+    }
+
+    @inline(__always)
+    func mightMatch(filters: FileSearchFilters) -> Bool {
+        (literalCharMask & filters.requiredFuzzyMask) == filters.requiredFuzzyMask
+            && filters.matchesExtBloom(extBloom)
     }
 
     struct SerializedFields {
@@ -127,37 +208,41 @@ struct FolderEntries: Equatable {
         let items: [Item]
         let count: Int
         let namePairs: UInt64
-        let hasPronunciations: Bool
+        let literalCharMask: UInt64
+        let hanNameCharMask: UInt64
+        let extBloom: UInt64
+        let hanInitialAndFlag: UInt32
     }
 
     init() {}
 
     init(_ entries: [FileEntry]) {
+        items.reserveCapacity(entries.count)
         entries.forEach { append($0) }
     }
 
     init(restoring fields: SerializedFields) {
         bytes = fields.bytes
         items = fields.items
-        count = fields.count
+        entryCount = UInt32(fields.count)
         namePairs = fields.namePairs
-        hasPronunciations = fields.hasPronunciations
-        var mask: UInt64 = 0
-        for item in fields.items {
-            let lStart = Int(item.lowerStart)
-            let lEnd = min(fields.bytes.count, lStart + Int(item.lowerLength))
-            if lStart < lEnd { mask |= Self.charMask(fields.bytes[lStart..<lEnd]) }
-            if item.pinyinLength > 0 {
-                let pStart = Int(item.pinyinStart)
-                let pEnd = min(fields.bytes.count, pStart + Int(item.pinyinLength))
-                if pStart < pEnd { mask |= Self.charMask(fields.bytes[pStart..<pEnd], mapVToU: true) }
-            }
-        }
-        asciiCharMask = mask
+        literalCharMask = fields.literalCharMask
+        hanNameCharMask = fields.hanNameCharMask
+        extBloom = fields.extBloom
+        hanInitialAndFlag = fields.hanInitialAndFlag
     }
 
     func serializedFields() -> SerializedFields {
-        SerializedFields(bytes: bytes, items: items, count: count, namePairs: namePairs, hasPronunciations: hasPronunciations)
+        SerializedFields(
+            bytes: bytes,
+            items: items,
+            count: Int(entryCount),
+            namePairs: namePairs,
+            literalCharMask: literalCharMask,
+            hanNameCharMask: hanNameCharMask,
+            extBloom: extBloom,
+            hanInitialAndFlag: hanInitialAndFlag
+        )
     }
 
     mutating func reserveCapacity(_ count: Int) {
@@ -171,7 +256,7 @@ struct FolderEntries: Equatable {
         if entry.isDirectory && !entry.isPackage && mayDescend { flags |= Self.traversableFlag }
         if entry.displayName != nil { flags |= Self.hasDisplayNameFlag }
         items.append(store(entry.name, flags: flags))
-        count += 1
+        entryCount += 1
         if let display = entry.displayName { items.append(store(display, flags: Self.displayNameFlag)) }
     }
 
@@ -192,25 +277,36 @@ struct FolderEntries: Equatable {
         items[index].flags & Self.hasDisplayNameFlag != 0 ? name(at: index + 1) : nil
     }
 
-    /// 直接比较扫描时存好的小写字节，包含访达显示名。
+    /// 直接比较扫描时存好的小写/可折叠字节，包含访达显示名，零分配。
     func hasFullName(_ name: FileMatcher.Term, at index: Int) -> Bool {
-        func equals(_ item: Item) -> Bool {
-            guard Int(item.lowerLength) == name.bytes.count else { return false }
-            let start = Int(item.lowerStart)
-            return bytes[start ..< start + name.bytes.count].elementsEqual(name.bytes)
+        bytes.withUnsafeBufferPointer { buffer in
+            hasFullName(name, at: index, in: buffer)
         }
-        let item = items[index]
-        if equals(item) || (item.flags & Self.hasDisplayNameFlag != 0 && equals(items[index + 1])) { return true }
-        // 访达通常省略 .app；这个显示名没有重复存进索引。
-        guard item.flags & Self.packageFlag != 0, !name.bytes.isEmpty,
-              Int(item.lowerLength) == name.bytes.count + 4 else { return false }
-        let start = Int(item.lowerStart), stemEnd = start + name.bytes.count
-        return bytes[stemEnd ..< stemEnd + 4].elementsEqual(".app".utf8) && bytes[start ..< stemEnd].elementsEqual(name.bytes)
     }
 
-    func isDirectory(at index: Int) -> Bool { items[index].flags & Self.directoryFlag != 0 }
+    @inline(__always)
+    func hasFullName(_ name: FileMatcher.Term, at index: Int, in buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        let target = name.bytes
+        @inline(__always) func equals(_ item: Item) -> Bool {
+            guard Int(item.lowerLength) == target.count else { return false }
+            let start = Int(item.lowerStart)
+            let slice = UnsafeBufferPointer(rebasing: buffer[start ..< start + target.count])
+            return FileMatcher.asciiFoldedEqual(slice, lower: target)
+        }
+        let item = items[index]
+        if equals(item) || (item.hasDisplayName && equals(items[index + 1])) { return true }
+        // 访达通常省略 .app；这个显示名没有重复存进索引。
+        guard item.isPackage, !target.isEmpty, Int(item.lowerLength) == target.count + 4 else { return false }
+        let start = Int(item.lowerStart), stemEnd = start + target.count
+        let stem = UnsafeBufferPointer(rebasing: buffer[start ..< stemEnd])
+        let ext = UnsafeBufferPointer(rebasing: buffer[stemEnd ..< stemEnd + 4])
+        return FileMatcher.asciiFoldedEqual(ext, lower: FileMatcher.appSuffixBytes)
+            && FileMatcher.asciiFoldedEqual(stem, lower: target)
+    }
 
-    func isTraversable(at index: Int) -> Bool { items[index].flags & Self.traversableFlag != 0 }
+    func isDirectory(at index: Int) -> Bool { items[index].isDirectory }
+
+    func isTraversable(at index: Int) -> Bool { items[index].isTraversable }
 
     /// 外接盘没有单独的访达显示名。逐字节比较，大小写或 Unicode 拼写变化也要重新收录。
     func matchesDriveEntry(_ entry: FileEntry, at index: Int, mayDescend: Bool) -> Bool {
@@ -237,29 +333,33 @@ struct FolderEntries: Equatable {
                 let start = Int(item.nameStart)
                 if bytes[start ..< start + target.count].elementsEqual(target) { return i }
             }
-            i += item.flags & Self.hasDisplayNameFlag != 0 ? 2 : 1
+            i += item.hasDisplayName ? 2 : 1
         }
         return nil
     }
 
     /// 每个文件（不含显示名字）的位置
     var indices: some Sequence<Int> {
-        items.indices.lazy.filter { items[$0].flags & Self.displayNameFlag == 0 }
+        items.indices.lazy.filter { !items[$0].isDisplayName }
     }
 
-    /// 字面相邻字节已确定不存在，仍可能命中汉字拼音。
+    /// 字面相邻字节或字符掩码已确定不存在，仍可能命中汉字拼音。
+    @inline(__always)
     private func requiresPinyin(_ term: FileMatcher.Term) -> Bool {
-        term.isASCII && namePairs & term.namePairs != term.namePairs
+        term.isASCII && ((namePairs & term.namePairs) != term.namePairs
+            || (literalCharMask & term.asciiCharMask) != term.asciiCharMask)
     }
 
     /// 单词补字时只复查上一次命中的原名及其显示名。上一次的位图在排名和截断前生成。
     func forEachPrefixMatch(_ term: FileMatcher.Term, depth: Int, previous: [UInt64]?, offset: Int,
                             isCancelled: () -> Bool, _ body: (Int, Double) -> Void) {
         let onlyPinyin = requiresPinyin(term)
+        let allowPinyin = onlyPinyin || mightMatchPinyin(term)
         bytes.withUnsafeBufferPointer { buffer in
             var i = 0
             var nextCheck = 512
-            while i < items.count {
+            let itemCount = items.count
+            while i < itemCount {
                 if i >= nextCheck {
                     if isCancelled() { return }
                     nextCheck = i + 512
@@ -271,14 +371,15 @@ struct FolderEntries: Equatable {
                     let remaining = previous[word] &>> position
                     if remaining == 0 { i += 64 - (position & 63); continue }
                     i += remaining.trailingZeroBitCount
-                    guard i < items.count else { break }
+                    guard i < itemCount else { break }
                 }
                 let index = i
                 let item = items[i]
-                let display = item.flags & Self.hasDisplayNameFlag != 0 ? items[i + 1] : nil
+                let display = item.hasDisplayName ? items[i + 1] : nil
                 i += display == nil ? 1 : 2
-                if onlyPinyin && item.pinyinLength == 0 && (display?.pinyinLength ?? 0) == 0 { continue }
-                let score = FileMatcher.singleScore(term, item: item, display: display, in: buffer, depth: depth)
+                if onlyPinyin && !item.hasHan && !(display?.hasHan ?? false) { continue }
+                let score = FileMatcher.singleScore(term, item: item, display: display, in: buffer, depth: depth,
+                                                    onlyPinyin: onlyPinyin, allowPinyin: allowPinyin)
                 if score > 0 { body(index, score) }
             }
         }
@@ -291,46 +392,71 @@ struct FolderEntries: Equatable {
         let dotNamesOnly = terms.count == 1 && terms[0].bytes == [0x2E]
         let step = max(1, cancelCheckInterval)
         let filtersNames = filters.filtersNames
-        guard asciiCharMask & filters.requiredFuzzyMask == filters.requiredFuzzyMask else { return }
+        guard mightMatch(filters: filters) else { return }
         let acceptsAllTerms = terms.isEmpty && (allowEmpty || !filters.isEmpty)
         let hasNameConstraint = filters.hasNameConstraint
-        let onlyPinyin = terms.count == 1 && folderTerms.isEmpty && requiresPinyin(terms[0])
+        let isSinglePlain = terms.count == 1 && folderTerms.isEmpty
+        let onlyPinyin = isSinglePlain && requiresPinyin(terms[0])
+        let singleAllowPinyin = isSinglePlain && (onlyPinyin || mightMatchPinyin(terms[0]))
+        var multiAllowPinyinMask: UInt64 = 0
+        var multiOnlyPinyinMask: UInt64 = 0
+        if !acceptsAllTerms && !isSinglePlain {
+            for (idx, term) in terms.enumerated() where idx < 64 {
+                if mightMatchPinyin(term) { multiAllowPinyinMask |= 1 &<< UInt64(idx) }
+                if requiresPinyin(term) { multiOnlyPinyinMask |= 1 &<< UInt64(idx) }
+            }
+        }
+        let hasSuffixPrecheck = !filters.suffixSpecs.isEmpty
         bytes.withUnsafeBufferPointer { buffer in
             let end = itemRange?.upperBound ?? items.count
             var i = itemRange?.lowerBound ?? 0
             // 显示名跟随前一个分片里的原名，不能单独作为候选。
-            if i < end && items[i].flags & Self.displayNameFlag != 0 { i += 1 }
+            if i < end && items[i].isDisplayName { i += 1 }
             var nextCheck = i + step
             while i < end {
                 if i >= nextCheck {
                     if isCancelled() { return }
                     nextCheck = i + step
                 }
-                let hasDisplay = items[i].flags & Self.hasDisplayNameFlag != 0
                 let index = i
                 let item = items[index]
+                let hasDisplay = item.hasDisplayName
                 let display = hasDisplay ? items[index + 1] : nil
                 i += hasDisplay ? 2 : 1
-                if onlyPinyin && item.pinyinLength == 0 && (display?.pinyinLength ?? 0) == 0 { continue }
+                if hasSuffixPrecheck && !filters.quickAcceptsExtension(extLength: item.extLength, extHash: item.extHash, isDirectory: item.isDirectory) {
+                    continue
+                }
+                if onlyPinyin && !item.hasHan && !(display?.hasHan ?? false) { continue }
                 if dotNamesOnly && (item.nameLength == 0 || buffer[Int(item.nameStart)] != 0x2E) { continue }
                 var bonus = 0.0
                 if filtersNames {
-                    func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
+                    @inline(__always) func lower(_ value: Item) -> UnsafeBufferPointer<UInt8> {
                         let start = Int(value.lowerStart)
                         return UnsafeBufferPointer(rebasing: buffer[start ..< start + Int(value.lowerLength)])
                     }
                     let name = lower(item)
                     var label = display.map(lower)
-                    if label == nil, !filters.patterns.isEmpty || !filters.fuzzy.isEmpty, item.flags & Self.packageFlag != 0,
-                       name.count > 4, name.suffix(4).elementsEqual(".app".utf8) {
+                    var labelNeedsFold = display.map { !$0.hasSeparateLower } ?? false
+                    if label == nil, !filters.patterns.isEmpty || !filters.fuzzy.isEmpty, item.isPackage,
+                       name.count > 4, FileMatcher.asciiFoldedSuffixEqual(name, suffix: FileMatcher.appSuffixBytes) {
                         label = UnsafeBufferPointer(rebasing: name.dropLast(4))
+                        labelNeedsFold = !item.hasSeparateLower
                     }
-                    guard let value = filters.nameBonus(name, display: label, isDirectory: isDirectory(at: index)) else { continue }
+                    guard let value = filters.nameBonus(name, display: label, isDirectory: item.isDirectory,
+                                                        needsASCIIFold: !item.hasSeparateLower,
+                                                        displayNeedsASCIIFold: labelNeedsFold) else { continue }
                     bonus = value
                 }
                 if acceptsAllTerms { body(index, 1 + bonus); continue }
-                let score = FileMatcher.score(query: terms, item: item, display: display, in: buffer, depth: depth,
-                                              folderTerms: folderTerms, matchedExtension: hasNameConstraint)
+                let score: Double
+                if isSinglePlain {
+                    score = FileMatcher.singleScore(terms[0], item: item, display: display, in: buffer, depth: depth,
+                                                    onlyPinyin: onlyPinyin, allowPinyin: singleAllowPinyin)
+                } else {
+                    score = FileMatcher.score(query: terms, item: item, display: display, in: buffer, depth: depth,
+                                              folderTerms: folderTerms, matchedExtension: hasNameConstraint,
+                                              allowPinyinMask: multiAllowPinyinMask, onlyPinyinMask: multiOnlyPinyinMask)
+                }
                 if score > 0 { body(index, score + bonus) }
             }
         }
@@ -338,26 +464,122 @@ struct FolderEntries: Equatable {
 
     private mutating func store(_ text: String, flags: UInt8) -> Item {
         let limit = Int(UInt16.max)
-        // 直接从最终缓冲区的切片计算掩码，避免每个文件分配原名和小写名两个临时数组。
         let nameStart = bytes.count
         bytes.append(contentsOf: text.utf8.prefix(limit))
-        let nameLength = bytes.count - nameStart
-        let ascii = bytes[nameStart...].allSatisfy { $0 < 0x80 }
-        let lower = Self.matchForm(text, isASCII: ascii).utf8.prefix(limit)
-        let separateLower = !bytes[nameStart...].elementsEqual(lower)
-        if separateLower { bytes.append(contentsOf: lower) }
-        let lowerStart = separateLower ? nameStart + nameLength : nameStart
-        namePairs |= Self.pairMask(bytes[lowerStart...])
-        asciiCharMask |= Self.charMask(bytes[lowerStart...])
-        let lowerEnd = bytes.count
-        if !ascii {
-            hasPronunciations = true
-            let pinyin = Self.encodePinyin(text).prefix(limit)
-            asciiCharMask |= Self.charMask(pinyin, mapVToU: true)
-            bytes.append(contentsOf: pinyin)
+        let nameEnd = bytes.count
+        let nameLength = nameEnd - nameStart
+
+        // 单遍扫描：同时检测纯 ASCII / knownNFC、计算标量长度，尽量完全跳过 String.lowercased 与 NFC 分配。
+        var isASCII = true
+        var isKnownNFC = true
+        var scalarCount = 0
+        var p = nameStart
+        while p < nameEnd {
+            let b = bytes[p]
+            if b < 0x80 {
+                scalarCount += 1
+                p += 1
+            } else {
+                isASCII = false
+                if isKnownNFC {
+                    if (0xE4...0xE9).contains(b), nameEnd - p >= 3,
+                       (bytes[p + 1] & 0xC0) == 0x80, (bytes[p + 2] & 0xC0) == 0x80,
+                       b != 0xE4 || bytes[p + 1] >= 0xB8 {
+                        scalarCount += 1
+                        p += 3
+                        continue
+                    } else {
+                        isKnownNFC = false
+                    }
+                }
+                if (b & 0xC0) != 0x80 { scalarCount += 1 }
+                p += 1
+            }
         }
-        return Item(nameStart: UInt32(nameStart), nameLength: UInt16(nameLength), separateLower: separateLower,
-                    lower: bytes[lowerStart..<lowerEnd], pinyinLength: UInt16(bytes.count - lowerEnd), flags: flags)
+
+        var separateLower = false
+        var lowerStart = nameStart
+        var lowerEnd = nameEnd
+        var lowerIsASCII = isASCII
+
+        if !isASCII && !isKnownNFC {
+            let folded = Self.matchForm(text, isASCII: false)
+            let foldedUTF8 = folded.utf8.prefix(limit)
+            // 仅当折叠/NFC 后的字节与“仅折 ASCII 大写”后的原字节不同时，才追加 separateLower。
+            var matchesASCIIFolded = foldedUTF8.count == nameLength
+            if matchesASCIIFolded {
+                var idx = nameStart
+                for fb in foldedUTF8 {
+                    let rb = bytes[idx]
+                    let foldedRB = (rb >= 0x41 && rb <= 0x5A) ? (rb | 0x20) : rb
+                    if foldedRB != fb { matchesASCIIFolded = false; break }
+                    idx += 1
+                }
+            }
+            if !matchesASCIIFolded {
+                separateLower = true
+                lowerStart = nameEnd
+                bytes.append(contentsOf: foldedUTF8)
+                lowerEnd = bytes.count
+                lowerIsASCII = true
+                scalarCount = 0
+                for q in lowerStart..<lowerEnd {
+                    let b = bytes[q]
+                    if b >= 0x80 { lowerIsASCII = false }
+                    if (b & 0xC0) != 0x80 { scalarCount += 1 }
+                }
+            }
+        }
+
+        let lowerLen = lowerEnd - lowerStart
+        namePairs |= Self.pairMask(bytes[lowerStart..<lowerEnd])
+        literalCharMask |= Self.charMask(bytes[lowerStart..<lowerEnd])
+
+        var itemHasHan = false
+        if !lowerIsASCII {
+            let scanned = bytes.withUnsafeBufferPointer { buf -> (charMask: UInt64, initialMask: UInt32, hasHan: Bool) in
+                let slice = UnsafeBufferPointer(rebasing: buf[lowerStart..<lowerEnd])
+                return Pinyin.scanUTF8PinyinMasks(slice)
+            }
+            if scanned.hasHan {
+                itemHasHan = true
+                hanNameCharMask |= scanned.charMask
+                hanInitialAndFlag |= Self.hasHanBit | scanned.initialMask
+            }
+        }
+
+        var extLength: UInt8 = 0
+        var extHash: UInt8 = 0
+        if (flags & Self.directoryFlag) == 0 && lowerLen > 2 {
+            var dot = lowerEnd - 1
+            while dot > lowerStart && bytes[dot] != 0x2E { dot -= 1 }
+            if dot > lowerStart && dot < lowerEnd - 1 {
+                let len = lowerEnd - (dot + 1)
+                if len <= 255 {
+                    extLength = UInt8(len)
+                    let (h, bloom) = bytes.withUnsafeBufferPointer { buf -> (UInt8, UInt64) in
+                        let extSlice = UnsafeBufferPointer(rebasing: buf[(dot + 1)..<lowerEnd])
+                        return (Self.extensionHash(extSlice), Self.extensionBloom(extSlice))
+                    }
+                    extHash = h
+                    extBloom |= bloom
+                }
+            }
+        }
+
+        let attrs = flags
+            | (separateLower ? Item.separateLowerFlag : 0)
+            | (lowerIsASCII ? 0 : Item.nonASCIIFlag)
+            | (itemHasHan ? Item.hasHanFlag : 0)
+        return Item(
+            nameStart: UInt32(nameStart),
+            nameLength: UInt16(nameLength),
+            lowerLength: UInt16(lowerLen),
+            extLength: extLength,
+            extHash: extHash,
+            attributes: attrs,
+            rankedLength: UInt8(min(scalarCount, 80))
+        )
     }
 
     /// 比较用的形式：小写，非 ASCII 的再转成合成形式（NFC）
@@ -369,31 +591,7 @@ struct FolderEntries: Equatable {
     static func encodePinyin(_ text: String) -> [UInt8] {
         var out: [UInt8] = []
         out.reserveCapacity(min(text.utf8.count, PinyinIndex.maxIndexedCharacters) * 2)
-        // ASCII 不参与多音词，直接小写写入。空白和原来一样先忽略，不能截断多音词。
-        var group: [Character] = []
-        var first = true
-        func separate() {
-            if first { first = false } else { out.append(0) }
-        }
-        func flush() {
-            guard !group.isEmpty else { return }
-            for syllable in Pinyin.syllables(of: group) {
-                separate()
-                if syllable.utf8.allSatisfy({ $0 < 0x80 }) { out.append(contentsOf: syllable.utf8) }
-                else { out.append(0xFF) }
-            }
-            group.removeAll(keepingCapacity: true)
-        }
-        for (i, ch) in text.enumerated() {
-            if i >= PinyinIndex.maxIndexedCharacters { break }
-            if ch.isWhitespace { continue }
-            if let byte = ch.asciiValue {
-                flush()
-                separate()
-                out.append((65...90).contains(byte) ? byte + 32 : byte)
-            } else { group.append(ch) }
-        }
-        flush()
+        Pinyin.encodeUTF8(text, maxCharacters: PinyinIndex.maxIndexedCharacters, into: &out)
         return out
     }
 }
@@ -423,46 +621,89 @@ struct FileSearchResult: Identifiable, Equatable {
 
 /// 打分和排序。纯函数，方便测试。
 enum FileMatcher {
+    static let appSuffixBytes: [UInt8] = [0x2E, 0x61, 0x70, 0x70] // ".app"
+
+    @inline(__always)
+    static func asciiFoldedEqual(_ raw: UnsafeBufferPointer<UInt8>, lower: [UInt8]) -> Bool {
+        guard raw.count == lower.count else { return false }
+        for i in 0..<lower.count {
+            let b = raw[i]
+            let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+            if lb != lower[i] { return false }
+        }
+        return true
+    }
+
+    @inline(__always)
+    static func asciiFoldedSuffixEqual(_ raw: UnsafeBufferPointer<UInt8>, suffix: [UInt8]) -> Bool {
+        let sLen = suffix.count
+        guard raw.count >= sLen else { return false }
+        let offset = raw.count - sLen
+        for i in 0..<sLen {
+            let b = raw[offset + i]
+            let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+            if lb != suffix[i] { return false }
+        }
+        return true
+    }
+
     /// 一个搜索词和一个名字的匹配程度，0 表示不匹配。
     /// 全名一样 > 去掉扩展名后一样 > 点号后缀精确匹配 > 开头一样 > 某个词的开头 > 名字里包含 > 拼音或首字母。
-    private static func score(term: Term, lower: UnsafeBufferPointer<UInt8>,
-                      pinyin: UnsafeBufferPointer<UInt8>) -> Double {
-        if lower.count == term.bytes.count && lower.elementsEqual(term.bytes) { return 100 }
-        // 点号后缀查询（如 `.ts`、`.md`）：精确匹配末尾扩展名优先排在前缀或子串匹配之前（#751）。
-        if term.isDottedSuffix, lower.count > term.bytes.count,
-           lower.suffix(term.bytes.count).elementsEqual(term.bytes) {
-            return 90
-        }
-        if let position = find(term.bytes, in: lower) {
-            if position == 0 {
-                let end = term.bytes.count
-                if end > 0, end < lower.count, lower[end] == 0x2E, !lower[(end + 1)...].contains(0x2E) { return 95 }
-                return 80
+    private static func score(term: Term, lower: UnsafeBufferPointer<UInt8>, hasHan: Bool,
+                              onlyPinyin: Bool = false, allowPinyin: Bool = true) -> Double {
+        if !onlyPinyin {
+            if lower.count == term.bytes.count && asciiFoldedEqual(lower, lower: term.bytes) { return 100 }
+            // 点号后缀查询（如 `.ts`、`.md`）：精确匹配末尾扩展名优先排在前缀或子串匹配之前（#751）。
+            if term.isDottedSuffix, lower.count > term.bytes.count,
+               asciiFoldedSuffixEqual(lower, suffix: term.bytes) {
+                return 90
             }
-            return isWordStart(lower, at: position) ? 60 : 40
-        }
-        if let pronunciation = term.pronunciation, !pinyin.isEmpty {
-            var offset = 0
-            while offset <= pinyin.count - pronunciation.count {
-                let end = offset + pronunciation.count
-                if (end == pinyin.count || pinyin[end] == 0), pinyin[offset..<end].elementsEqual(pronunciation) { return 28 }
-                repeat { offset += 1 } while offset < pinyin.count && pinyin[offset - 1] != 0
+            if let position = findFolded(term.bytes, in: lower) {
+                if position == 0 {
+                    let end = term.bytes.count
+                    if end > 0, end < lower.count, lower[end] == 0x2E, !lower[(end + 1)...].contains(0x2E) { return 95 }
+                    return 80
+                }
+                return isWordStart(lower, at: position) ? 60 : 40
             }
-        } else if term.isASCII, !pinyin.isEmpty {
-            let matches = term.pattern?.matches(pinyin) ?? PinyinIndex.syllableMatch(term.bytes, encoded: pinyin)
-            if matches { return 30 }
+        }
+        guard hasHan else { return 0 }
+        if let pronunciation = term.pronunciation {
+            var encoded: [UInt8] = []
+            encoded.reserveCapacity(lower.count * 2)
+            Pinyin.encodeUTF8(lower, maxCharacters: PinyinIndex.maxIndexedCharacters, into: &encoded)
+            if encoded.count >= pronunciation.count {
+                var offset = 0
+                while offset <= encoded.count - pronunciation.count {
+                    let end = offset + pronunciation.count
+                    if (end == encoded.count || encoded[end] == 0), encoded[offset..<end].elementsEqual(pronunciation) { return 28 }
+                    repeat { offset += 1 } while offset < encoded.count && encoded[offset - 1] != 0
+                }
+            }
+        } else if allowPinyin && term.isASCII {
+            if let pattern = term.pattern {
+                if pattern.matchesUTF8(lower) { return 30 }
+            } else {
+                var encoded: [UInt8] = []
+                encoded.reserveCapacity(lower.count * 2)
+                Pinyin.encodeUTF8(lower, maxCharacters: PinyinIndex.maxIndexedCharacters, into: &encoded)
+                let matched = encoded.withUnsafeBufferPointer { PinyinIndex.syllableMatch(term.bytes, encoded: $0) }
+                if matched { return 30 }
+            }
         }
         return 0
     }
 
     /// 文件名和显示的名字，取匹配得好的那个。
     private static func score(term: Term, item: FolderEntries.Item, display: FolderEntries.Item?,
-                              in buffer: UnsafeBufferPointer<UInt8>) -> Double {
-        func one(_ item: FolderEntries.Item) -> Double {
+                              in buffer: UnsafeBufferPointer<UInt8>,
+                              onlyPinyin: Bool = false, allowPinyin: Bool = true) -> Double {
+        @inline(__always) func one(_ item: FolderEntries.Item) -> Double {
             if !term.isASCII && item.isASCII && term.pronunciation == nil { return 0 }
-            let lower = UnsafeBufferPointer(rebasing: buffer[Int(item.lowerStart) ..< Int(item.lowerStart) + Int(item.lowerLength)])
-            let pinyin = UnsafeBufferPointer(rebasing: buffer[Int(item.pinyinStart) ..< Int(item.pinyinStart) + Int(item.pinyinLength)])
-            return score(term: term, lower: lower, pinyin: pinyin)
+            if onlyPinyin && !item.hasHan { return 0 }
+            let start = Int(item.lowerStart)
+            let lower = UnsafeBufferPointer(rebasing: buffer[start ..< start + Int(item.lowerLength)])
+            return score(term: term, lower: lower, hasHan: item.hasHan, onlyPinyin: onlyPinyin, allowPinyin: allowPinyin)
         }
         let byName = one(item)
         guard let display else { return byName }
@@ -470,18 +711,24 @@ enum FileMatcher {
     }
 
     static func singleScore(_ term: Term, item: FolderEntries.Item, display: FolderEntries.Item?,
-                            in buffer: UnsafeBufferPointer<UInt8>, depth: Int) -> Double {
-        let value = score(term: term, item: item, display: display, in: buffer)
+                            in buffer: UnsafeBufferPointer<UInt8>, depth: Int,
+                            onlyPinyin: Bool = false, allowPinyin: Bool = true) -> Double {
+        let value = score(term: term, item: item, display: display, in: buffer,
+                          onlyPinyin: onlyPinyin, allowPinyin: allowPinyin)
         return value > 0 ? adjusted(value, item: item, in: buffer, depth: depth) : 0
     }
 
     /// 整个查询（空格分开的几个词都要匹配）的得分，再加上类型、长度、深度的微调。0 表示不匹配。
     static func score(query terms: [Term], item: FolderEntries.Item, display: FolderEntries.Item?,
-                      in buffer: UnsafeBufferPointer<UInt8>, depth: Int, folderTerms: [Bool], matchedExtension: Bool) -> Double {
+                      in buffer: UnsafeBufferPointer<UInt8>, depth: Int, folderTerms: [Bool], matchedExtension: Bool,
+                      allowPinyinMask: UInt64 = .max, onlyPinyinMask: UInt64 = 0) -> Double {
         var total = 0.0
         var matchedName = matchedExtension
         for (i, term) in terms.enumerated() {
-            let byName = score(term: term, item: item, display: display, in: buffer)
+            let allowPinyin = i >= 64 || (allowPinyinMask & (1 &<< UInt64(i))) != 0
+            let onlyPinyin = i < 64 && (onlyPinyinMask & (1 &<< UInt64(i))) != 0
+            let byName = score(term: term, item: item, display: display, in: buffer,
+                               onlyPinyin: onlyPinyin, allowPinyin: allowPinyin)
             if byName > 0 {
                 matchedName = true
                 total += byName
@@ -497,10 +744,15 @@ enum FileMatcher {
 
     private static func adjusted(_ score: Double, item: FolderEntries.Item, in buffer: UnsafeBufferPointer<UInt8>, depth: Int) -> Double {
         var total = score
-        let lower = UnsafeBufferPointer(rebasing: buffer[Int(item.lowerStart) ..< Int(item.lowerStart) + Int(item.lowerLength)])
-        if item.flags & FolderEntries.packageFlag != 0 && lower.count > 4 && lower.suffix(4).elementsEqual(".app".utf8) {
-            total += 8
-        } else if item.flags & FolderEntries.directoryFlag != 0 {
+        if item.isPackage {
+            let start = Int(item.lowerStart)
+            let lower = UnsafeBufferPointer(rebasing: buffer[start ..< start + Int(item.lowerLength)])
+            if lower.count > 4 && asciiFoldedSuffixEqual(lower, suffix: appSuffixBytes) {
+                total += 8
+            } else if item.isDirectory {
+                total += 2
+            }
+        } else if item.isDirectory {
             total += 2
         }
         total -= Double(item.rankedLength) * 0.05
@@ -522,6 +774,8 @@ enum FileMatcher {
         let isASCII: Bool
         let namePairs: UInt64
         let asciiCharMask: UInt64
+        /// 首字母为 a-z 时的单比特掩码，用于目录级 hanInitialMask 剪枝。
+        let firstLetterBit: UInt32
         /// 类似 `.ts` / `.md` 的扩展名后缀查询（点号开头且后接合法扩展名字符）。
         let isDottedSuffix: Bool
         private(set) var pronunciation: [UInt8]?
@@ -532,21 +786,33 @@ enum FileMatcher {
         init(_ text: String, pronunciation: [UInt8]? = nil, isQuoted: Bool = false) {
             self.isQuoted = isQuoted
             self.text = FolderEntries.matchForm(text, isASCII: text.utf8.allSatisfy { $0 < 0x80 })
-            bytes = Array(self.text.utf8)
-            namePairs = FolderEntries.pairMask(bytes[...])
-            asciiCharMask = FolderEntries.charMask(bytes)
-            isASCII = bytes.allSatisfy { $0 < 0x80 }
-            isDottedSuffix = bytes.count >= 2 && bytes[0] == 0x2E
-                && bytes.dropFirst().allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2E || $0 == 0x5F || $0 == 0x2D || $0 == 0x2B }
+            let rawBytes = Array(self.text.utf8)
+            bytes = rawBytes
+            namePairs = FolderEntries.pairMask(rawBytes[...])
+            asciiCharMask = FolderEntries.charMask(rawBytes)
+            let ascii = rawBytes.allSatisfy { $0 < 0x80 }
+            isASCII = ascii
+            if let b0 = rawBytes.first, b0 >= 0x61 && b0 <= 0x7A {
+                firstLetterBit = UInt32(1) &<< (b0 &- 0x61)
+            } else {
+                firstLetterBit = 0
+            }
+            isDottedSuffix = rawBytes.count >= 2 && rawBytes[0] == 0x2E
+                && rawBytes.dropFirst().allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2E || $0 == 0x5F || $0 == 0x2D || $0 == 0x2B }
             self.pronunciation = pronunciation
+            if ascii && pronunciation == nil {
+                pattern = PinyinIndex.SyllablePattern(rawBytes)
+            } else {
+                pattern = nil
+            }
         }
 
-        func workerCopy(preparePinyin: Bool) -> Self {
+        func workerCopy(preparePinyin: Bool = true) -> Self {
             var copy = self
             copy.bytes = bytes.withUnsafeBufferPointer { Array($0) }
             copy.pronunciation = pronunciation?.withUnsafeBufferPointer { Array($0) }
             if preparePinyin && isASCII && pronunciation == nil {
-                copy.pattern = PinyinIndex.SyllablePattern(copy.bytes)
+                copy.pattern = pattern?.workerCopy() ?? PinyinIndex.SyllablePattern(copy.bytes)
             }
             return copy
         }
@@ -818,15 +1084,16 @@ enum FileMatcher {
             return Self(copying: self, terms: spoken)
         }
 
-        /// 各个工作线程反复读取词的字节，独立存储避免在每条记录上争用同一引用计数。
-        func workerCopy(preparePinyin: Bool = false) -> Self {
-            var copy = Self(copying: self, terms: terms.map { $0.workerCopy(preparePinyin: preparePinyin) })
-            if !alternatives.isEmpty { copy.alternatives = alternatives.map { $0.workerCopy() } }
+        /// 各个工作线程反复读取词的字节与过滤器数组，独立存储避免在每条记录上争用同一引用计数。
+        func workerCopy(preparePinyin: Bool = true) -> Self {
+            var copy = Self(copying: self, terms: terms.map { $0.workerCopy(preparePinyin: preparePinyin) },
+                            filters: filters.workerCopy())
+            if !alternatives.isEmpty { copy.alternatives = alternatives.map { $0.workerCopy(preparePinyin: preparePinyin) } }
             return copy
         }
 
-        private init(copying query: Self, terms: [Term]) {
-            filters = query.filters
+        private init(copying query: Self, terms: [Term], filters: FileSearchFilters? = nil) {
+            self.filters = filters ?? query.filters
             contentText = query.contentText
             fullName = query.fullName
             isPlainName = query.isPlainName
@@ -870,31 +1137,169 @@ enum FileMatcher {
         return lead == (0xE3, 0x80) || (lead == (0xEF, 0xBC) && (0x81...0x8F).contains(previous))
     }
 
-    /// 子串第一次出现的位置。
-    static func find(_ needle: [UInt8], in haystack: UnsafeBufferPointer<UInt8>) -> Int? {
+    /// ASCII 大小写折叠子串查找（ARM64 NEON SIMD16 + SIMD8 向量化扫描首尾字节，非字母首位走 memchr）。
+    /// `needle` 须已转为小写 NFC 字节；`haystack` 可含未折叠的 ASCII 大写。
+    static func findFolded(_ needle: [UInt8], in haystack: UnsafeBufferPointer<UInt8>) -> Int? {
         let n = needle.count, h = haystack.count
         guard n > 0, n <= h else { return n == 0 ? 0 : nil }
+        guard let base = haystack.baseAddress else { return nil }
+        let rawBase = UnsafeRawPointer(base)
         let first = needle[0]
-        // 按字节找首位，检查尾位后才比较中间部分。只读本文件名的有效范围。
-        let base = haystack.baseAddress!
+        let firstIsAlpha = first >= 0x61 && first <= 0x7A
         let last = needle[n - 1]
+        let lastIsAlpha = last >= 0x61 && last <= 0x7A
+        let limit = h - n
+
         var start = 0
-        while start <= h - n {
-            guard let hit = memchr(base + start, Int32(first), h - n - start + 1) else { return nil }
-            let i = UnsafeRawPointer(base).distance(to: UnsafeRawPointer(hit))
-            if n == 1 { return i }
-            if haystack[i + n - 1] == last {
-                var j = 1
-                while j < n - 1 && haystack[i + j] == needle[j] { j += 1 }
-                if j == n - 1 { return i }
+        if n == 1 {
+            if !firstIsAlpha {
+                guard let hit = memchr(base, Int32(first), h) else { return nil }
+                return rawBase.distance(to: hit)
             }
-            start = i + 1
+            if h >= 16 {
+                let firstVec = SIMD16<UInt8>(repeating: first)
+                let mask20 = SIMD16<UInt8>(repeating: 0x20)
+                while start + 16 <= h {
+                    let chunk = rawBase.loadUnaligned(fromByteOffset: start, as: SIMD16<UInt8>.self)
+                    let eq = (chunk | mask20) .== firstVec
+                    let bits = unsafeBitCast(eq, to: SIMD2<UInt64>.self)
+                    if bits[0] != 0 { return start + (bits[0].trailingZeroBitCount >> 3) }
+                    if bits[1] != 0 { return start + 8 + (bits[1].trailingZeroBitCount >> 3) }
+                    start += 16
+                }
+            }
+            if start + 8 <= h {
+                let chunk = rawBase.loadUnaligned(fromByteOffset: start, as: SIMD8<UInt8>.self)
+                let eq = (chunk | SIMD8<UInt8>(repeating: 0x20)) .== SIMD8<UInt8>(repeating: first)
+                let bits = unsafeBitCast(eq, to: UInt64.self)
+                if bits != 0 { return start + (bits.trailingZeroBitCount >> 3) }
+                start += 8
+            }
+            while start < h {
+                if (haystack[start] | 0x20) == first { return start }
+                start += 1
+            }
+            return nil
+        }
+
+        let lastOffset = n - 1
+        // 非字母首位（如中文 UTF-8 首字节 0xE4...0xE9、数字、点号）：Apple memchr 已内置手写 NEON 汇编。
+        if !firstIsAlpha {
+            while start <= limit {
+                guard let hit = memchr(base + start, Int32(first), limit - start + 1) else { return nil }
+                let i = rawBase.distance(to: hit)
+                let lbLast = haystack[i + lastOffset]
+                let foldedLast = lastIsAlpha ? (lbLast | 0x20) : lbLast
+                if foldedLast == last {
+                    var j = 1
+                    while j < lastOffset {
+                        let b = haystack[i + j]
+                        let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                        if lb != needle[j] { break }
+                        j += 1
+                    }
+                    if j == lastOffset { return i }
+                }
+                start = i + 1
+            }
+            return nil
+        }
+
+        // 多字节且首位为 ASCII 字母：SIMD16 + SIMD8 覆盖绝大多数真实文件名长度（含 10-24B 常见名）。
+        if start + 16 <= limit + 1 {
+            let firstVec = SIMD16<UInt8>(repeating: first)
+            let lastVec = SIMD16<UInt8>(repeating: last)
+            let mask20 = SIMD16<UInt8>(repeating: 0x20)
+            while start + 16 <= limit + 1 {
+                let c0 = rawBase.loadUnaligned(fromByteOffset: start, as: SIMD16<UInt8>.self)
+                let eq0 = (c0 | mask20) .== firstVec
+                let c1 = rawBase.loadUnaligned(fromByteOffset: start + lastOffset, as: SIMD16<UInt8>.self)
+                let eq1 = lastIsAlpha ? ((c1 | mask20) .== lastVec) : (c1 .== lastVec)
+                let both = eq0 .& eq1
+                let bits = unsafeBitCast(both, to: SIMD2<UInt64>.self)
+                var lo = bits[0]
+                while lo != 0 {
+                    let lane = lo.trailingZeroBitCount >> 3
+                    lo &= ~(UInt64(0xFF) &<< (lane << 3))
+                    let pos = start + lane
+                    var j = 1
+                    while j < lastOffset {
+                        let b = haystack[pos + j]
+                        let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                        if lb != needle[j] { break }
+                        j += 1
+                    }
+                    if j == lastOffset { return pos }
+                }
+                var hi = bits[1]
+                while hi != 0 {
+                    let lane = hi.trailingZeroBitCount >> 3
+                    hi &= ~(UInt64(0xFF) &<< (lane << 3))
+                    let pos = start + 8 + lane
+                    var j = 1
+                    while j < lastOffset {
+                        let b = haystack[pos + j]
+                        let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                        if lb != needle[j] { break }
+                        j += 1
+                    }
+                    if j == lastOffset { return pos }
+                }
+                start += 16
+            }
+        }
+        if start + 8 <= limit + 1 {
+            let firstVec = SIMD8<UInt8>(repeating: first)
+            let lastVec = SIMD8<UInt8>(repeating: last)
+            let mask20 = SIMD8<UInt8>(repeating: 0x20)
+            let c0 = rawBase.loadUnaligned(fromByteOffset: start, as: SIMD8<UInt8>.self)
+            let eq0 = (c0 | mask20) .== firstVec
+            let c1 = rawBase.loadUnaligned(fromByteOffset: start + lastOffset, as: SIMD8<UInt8>.self)
+            let eq1 = lastIsAlpha ? ((c1 | mask20) .== lastVec) : (c1 .== lastVec)
+            var bits = unsafeBitCast(eq0 .& eq1, to: UInt64.self)
+            while bits != 0 {
+                let lane = bits.trailingZeroBitCount >> 3
+                bits &= ~(UInt64(0xFF) &<< (lane << 3))
+                let pos = start + lane
+                var j = 1
+                while j < lastOffset {
+                    let b = haystack[pos + j]
+                    let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                    if lb != needle[j] { break }
+                    j += 1
+                }
+                if j == lastOffset { return pos }
+            }
+            start += 8
+        }
+
+        while start <= limit {
+            if (haystack[start] | 0x20) == first {
+                let lbLast = haystack[start + lastOffset]
+                let foldedLast = lastIsAlpha ? (lbLast | 0x20) : lbLast
+                if foldedLast == last {
+                    var j = 1
+                    while j < lastOffset {
+                        let b = haystack[start + j]
+                        let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                        if lb != needle[j] { break }
+                        j += 1
+                    }
+                    if j == lastOffset { return start }
+                }
+            }
+            start += 1
         }
         return nil
     }
 
+    /// 子串第一次出现的位置（保留供测试及已折叠输入调用）。
+    static func find(_ needle: [UInt8], in haystack: UnsafeBufferPointer<UInt8>) -> Int? {
+        findFolded(needle, in: haystack)
+    }
+
     static func find(_ needle: [UInt8], in haystack: [UInt8]) -> Int? {
-        haystack.withUnsafeBufferPointer { find(needle, in: $0) }
+        haystack.withUnsafeBufferPointer { findFolded(needle, in: $0) }
     }
 }
 
@@ -977,6 +1382,8 @@ final class FileIndex: ObservableObject {
     private let searchQueue = DispatchQueue(label: "MacShun.FileIndex.search", qos: .userInitiated)
     /// 仅在 searchQueue 上缓存已读过的直系子项。事件发布新快照时也会重新核对。
     private var recentListings: [String: (stamp: DirectoryStamp, indexed: FolderEntries, listing: FolderEntries)] = [:]
+    /// 缓存基于同一基础快照版本叠加后的 `IndexedFolders`，避免 FSEvents 到达前每次按键都生成新 Version 清空 FileNameCache。
+    private var recentOverlay: (baseVersion: IndexedFolders.Version, stamps: [(String, DirectoryStamp)], folders: IndexedFolders)?
     private var finderTitleMatches: (title: String, setID: UUID, revisions: [UInt64], paths: [[String]])?
     /// 查询先看到了索引之外的变化。文件事件到达后要核对已经显示的结果。
     private let pendingRecentFolders = Locked(Set<String>())
@@ -1228,7 +1635,12 @@ final class FileIndex: ObservableObject {
             old = visible
             return true
         }
-        if !visible { searchQueue.async { self.nameCache.reset() } }
+        if !visible {
+            searchQueue.async {
+                self.nameCache.reset()
+                self.recentOverlay = nil
+            }
+        }
         guard changed, visible, started else { return }
         watchQueue.async {
             for stream in self.localStreams { FSEventStreamFlushAsync(stream) }
@@ -1265,7 +1677,8 @@ final class FileIndex: ObservableObject {
 
     private func flushPendingLocalChanges() {
         let gen = generation
-        queue.async {
+        let qos: DispatchQoS = isPanelActive.get() ? .userInitiated : .utility
+        queue.async(qos: qos) {
             guard self.activeGeneration == gen else { return }
             self.previewLocalChanges(self.deferredChanges)
             self.applyPendingLocalChanges()
@@ -1292,6 +1705,7 @@ final class FileIndex: ObservableObject {
         searchQueue.async {
             self.nameCache.reset()
             self.recentListings.removeAll()
+            self.recentOverlay = nil
             self.finderTitleMatches = nil
             self.pendingRecentFolders.set([])
         }
@@ -1435,6 +1849,9 @@ final class FileIndex: ObservableObject {
             activeDriveScans += 1
             isScanningDrives = true
         }
+        if !removedRoots.isEmpty {
+            searchQueue.async { self.recentOverlay = nil }
+        }
         queue.async {
             guard self.activeGeneration == gen else { return }
             self.plannedRoots = allRoots
@@ -1509,6 +1926,7 @@ final class FileIndex: ObservableObject {
         activeDriveScans = drives.isEmpty ? 0 : 1
         isScanningDrives = !drives.isEmpty
         let keepDrives = includeExternalDrives
+        searchQueue.async { self.recentOverlay = nil }
         queue.async {
             self.activeGeneration = gen
             let roots = mainRoots + drives
@@ -1534,11 +1952,14 @@ final class FileIndex: ObservableObject {
             self.driveCacheGate.reset()
             self.contentIndex?.setSearchRoots(roots)
             self.syncHealthMetrics()
-            if !retired.isEmpty {
-                for (folder, _) in self.folders where !roots.contains(where: { SearchVolume.contains(folder, under: $0) }) {
+            if !retired.isEmpty || isFirstScan {
+                var pruned = false
+                for (folder, _) in self.folders where !roots.contains(where: { SearchVolume.contains(folder, under: $0) })
+                    || (isFirstScan && mainRoots.contains(where: { SearchVolume.contains(folder, under: $0) })) {
                     self.folders[folder] = nil
+                    pruned = true
                 }
-                self.publishCount()
+                if pruned { self.publishCount() }
             }
             // 关掉了“包括外接硬盘”时，内容索引里外接硬盘上的文件也去掉；只是拔掉了的留着，插回来不用重新读
             self.contentIndex?.prune(keeping: configured + (keepDrives ? ["/Volumes"] : []))
@@ -1548,7 +1969,9 @@ final class FileIndex: ObservableObject {
                 if self.isCurrentScan(gen) { self.restartWatching(mainRoots + drives) }
             }
             let begin = Date()
+            // 首次冷扫直接流式并入 self.folders，不再额外堆积一份全量 Dictionary 造成双倍峰值内存。
             var result: [String: FolderEntries] = [:]
+            var streamedCount = 0
             var denied: [String] = []
             let cancelled = { !self.isCurrentScan(gen) }
             Self.scanLocalRoots(mainRoots, denied: &denied, isCancelled: cancelled, canReadInParallel: {
@@ -1556,38 +1979,55 @@ final class FileIndex: ObservableObject {
                 return isFirstScan && device.activeProcessorCount >= 4 && !device.isLowPowerModeEnabled
                     && device.thermalState == .nominal
             }) { batch in
-                result.merge(batch) { _, new in new }
-                // 冷启动还没有上一轮快照。已经读完的目录先供查询，正文仍在主盘扫描结束后统一核对。
                 if isFirstScan {
+                    streamedCount += batch.values.reduce(0) { $0 + $1.count }
+                    // 冷启动还没有上一轮快照。已经读完的目录先供查询，正文仍在主盘扫描结束后统一核对。
                     self.queue.sync {
                         guard self.isCurrentScan(gen) else { return }
                         self.folders.merge(batch)
                         self.localPreview?.merge(batch)
                         self.publishCount()
                     }
+                } else {
+                    result.merge(batch) { _, new in new }
                 }
             }
             guard !cancelled() else { return }
-            Log.app.notice("文件索引：第一轮 \(result.values.reduce(0) { $0 + $1.count }, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
+            let scannedTotal = isFirstScan ? streamedCount : result.values.reduce(0) { $0 + $1.count }
+            Log.app.notice("文件索引：第一轮 \(scannedTotal, privacy: .public) 个，用时 \(Date().timeIntervalSince(begin), format: .fixed(precision: 2), privacy: .public) 秒")
             self.queue.async {
                 guard self.isCurrentScan(gen) else { return }
                 var unvisited = Set<String>()
-                if !isFirstScan && drives.isEmpty {
-                    self.folders = IndexedFolders(result)
-                } else {
-                    // 主盘扫描结束时，外接盘的旧目录仍可搜索。扫描批次会逐项核销。
-                    for (path, _) in self.folders where result[path] == nil {
-                        if drives.contains(where: { SearchVolume.contains(path, under: $0) }) { unvisited.insert(path) }
-                        else { self.folders[path] = nil }
+                if !isFirstScan {
+                    if drives.isEmpty {
+                        self.folders = IndexedFolders(result)
+                    } else {
+                        // 主盘扫描结束时，外接盘的旧目录仍可搜索。扫描批次会逐项核销。
+                        for (path, _) in self.folders where result[path] == nil {
+                            if drives.contains(where: { SearchVolume.contains(path, under: $0) }) { unvisited.insert(path) }
+                            else { self.folders[path] = nil }
+                        }
+                        self.folders.merge(result)
                     }
-                    if !isFirstScan { self.folders.merge(result) }
+                } else if !drives.isEmpty {
+                    for (path, _) in self.folders where drives.contains(where: { SearchVolume.contains(path, under: $0) }) {
+                        unvisited.insert(path)
+                    }
                 }
                 self.scannedRoots = mainRoots
                 self.scanningLocalRoots = []
                 self.localPreview = nil
-                self.sendContent(result, scopes: mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) })
+                let scopes = mainRoots.map { ContentIndex.Scope(folder: $0, recursive: true) }
+                if isFirstScan {
+                    self.sendContent(
+                        self.folders.lazy.filter { path, _ in mainRoots.contains { SearchVolume.contains(path, under: $0) } },
+                        scopes: scopes
+                    )
+                } else {
+                    self.sendContent(result, scopes: scopes)
+                }
                 self.finishedScanning(mainRoots)
-                let available = Set(mainLocations.lazy.map(\.path).filter { result[$0] != nil })
+                let available = Set(mainLocations.lazy.map(\.path).filter { isFirstScan ? (self.folders[$0] != nil) : (result[$0] != nil) })
                 self.publishCount { _ in
                     self.isIndexing = false
                     self.lastIndexed = Date()
@@ -2166,7 +2606,7 @@ final class FileIndex: ObservableObject {
         // 文件内容变化不改变目录位置；目录被增删时也只核对相应分区。
         for i in folders.partitions.indices where previous?.revisions[i] != folders.pathRevisions[i] {
             var matches: [String] = []
-            for (offset, path) in folders.partitions[i].keys.enumerated() {
+            for (offset, path) in folders.partitions[i].paths.enumerated() {
                 if offset.isMultiple(of: 256), isCancelled() { return [] }
                 if path.hasSuffix(suffix) { matches.append(path) }
             }
@@ -2209,8 +2649,8 @@ final class FileIndex: ObservableObject {
         for old in recentListings.keys where !paths.contains(old) {
             recentListings.removeValue(forKey: old)
         }
-        var current = snapshot.folders
-        for path in paths {
+        var overlays: [(path: String, stamp: DirectoryStamp, listing: FolderEntries)] = []
+        for path in paths.sorted() {
             if isCancelled() { break }
             if let requested, requested != path { continue }
             guard let stamp = DirectoryStamp(path: path) else {
@@ -2242,7 +2682,7 @@ final class FileIndex: ObservableObject {
                     return pending.insert(path).inserted
                 }
                 guard let fresh else { continue }
-                current[path] = listing
+                overlays.append((path, stamp, listing))
                 // 查询可能先于文件事件发现新分支。只触发一次，后续由目录事件及初扫收尾核对。
                 if fresh, isPanelActive.get() {
                     let gen = snapshot.generation
@@ -2255,6 +2695,20 @@ final class FileIndex: ObservableObject {
                 }
             }
         }
+        guard !overlays.isEmpty else {
+            recentOverlay = nil
+            return snapshot.folders
+        }
+        let stamps = overlays.map { ($0.path, $0.stamp) }
+        if let cached = recentOverlay,
+           cached.baseVersion === snapshot.folders.version,
+           cached.stamps.count == stamps.count,
+           zip(cached.stamps, stamps).allSatisfy({ $0.0 == $1.0 && $0.1 == $1.1 }) {
+            return cached.folders
+        }
+        var current = snapshot.folders
+        for item in overlays { current[item.path] = item.listing }
+        recentOverlay = (snapshot.folders.version, stamps, current)
         return current
     }
 
@@ -2413,13 +2867,14 @@ final class FileIndex: ObservableObject {
         return listing
     }
 
-    /// 冷启动的下一层最多两路读盘。只并行读取，按输入顺序在扫描队列上归并、发布。
+    /// 冷启动的下一层在 8 核及以上正常温控设备最多 4 路并行读盘（4–7 核为 2 路），仍按输入顺序归并发布。
     /// 限制每组目录数，避免囤积整层的结果或让小目录一直等到整层扫完。
     private static func readLocalGroup(_ folders: ArraySlice<String>, isCancelled: () -> Bool)
         -> [(listing: FileSearchDirectory?, denied: String?)] {
         let cursor = Locked(folders.startIndex)
         let rows = Locked(Array<(FileSearchDirectory?, String?)>(repeating: (nil, nil), count: folders.count))
-        DispatchQueue.concurrentPerform(iterations: min(2, folders.count)) { _ in
+        let width = ProcessInfo.processInfo.activeProcessorCount >= 8 ? 4 : 2
+        DispatchQueue.concurrentPerform(iterations: min(width, folders.count)) { _ in
             while !isCancelled() {
                 let index = cursor.update { value in
                     defer { value += 1 }
@@ -2563,7 +3018,7 @@ final class FileIndex: ObservableObject {
         let directories = roots.filter { !$0.hasPrefix("/Volumes/") }
         restartExternalWatching(external)
         if !directories.isEmpty {
-            if let stream = startWatching(directories, fileEvents: false, latency: 0.06) {
+            if let stream = startWatching(directories, fileEvents: false, latency: 0.02) {
                 localStreams.append(stream)
             } else {
                 Log.app.error("文件索引：无法跟踪文件变化")
@@ -2653,13 +3108,13 @@ final class FileIndex: ObservableObject {
         }
         let visible = isPanelActive.get()
         let small = pendingLocalChanges.count <= 8 && !pendingLocalChanges.values.contains(true)
-        // 连续新增少量文件也要及时可查。只有已收录、合计不超过 128 项的小目录
-        // 使用较短的连续合并窗口，避免日志滚动时频繁重读密集目录。
+        // 连续新增少量文件也要及时可查。已收录且合计不超过 512 项的常见目录（如桌面、下载）
+        // 使用短合并窗口（120ms），避免大目录持续刷日志时频繁枚举，同时保证连续保存新文件实时可查。
         let inexpensive = !visible && small && stormGuard.level == 0
-            && pendingLocalChanges.keys.reduce(0) { $0 + (folders[$1]?.count ?? 129) } <= 128
+            && pendingLocalChanges.keys.reduce(0) { $0 + (folders[$1]?.count ?? 513) } <= 512
         let debounce = localPacing.delay(
             visible: visible, quiet: wasQuiet, small: small, stormLevel: stormGuard.level,
-            stormDelay: inexpensive ? 0.25 : stormDelay, scheduled: pendingLocalFlushWork != nil
+            stormDelay: inexpensive ? 0.12 : stormDelay, scheduled: pendingLocalFlushWork != nil
         )
         if pendingLocalFlushWork != nil {
             // 首批通知决定期限，连续保存不能反复续期。仅在显示面板或风暴升级时重新调度。
@@ -2805,7 +3260,14 @@ final class FileIndex: ObservableObject {
         var contentFiles: [String] = []
         var contentScopes: [ContentIndex.Scope] = []
         var mounts: [SearchVolume]?
-        for (folder, recursive) in changes {
+        // 优先处理非递归的小目录，避免同一批次里的大目录/递归重扫延误新文件可查。
+        let orderedChanges: [(String, Bool)] = changes.count > 1
+            ? changes.sorted { lhs, rhs in
+                if lhs.value != rhs.value { return !lhs.value }
+                return (folders[lhs.key]?.count ?? 0) < (folders[rhs.key]?.count ?? 0)
+            }
+            : Array(changes)
+        for (folder, recursive) in orderedChanges {
             guard !cancelled() else { return }
             if pendingRoots.contains(where: { folder == $0 || folder.hasPrefix($0 + "/") }) {
                 deferredChanges[folder] = (deferredChanges[folder] ?? false) || recursive
@@ -2825,11 +3287,25 @@ final class FileIndex: ObservableObject {
                 }
                 continue
             }
-            // 不收录正文的目录（点号工具目录、缓存目录等）在只改写已有文件内容时目录元数据不变，
-            // 先做一次 lstat 核对指纹，一致则直接跳过整个 contentsOfDirectory 枚举。
-            if !recursive, !hadPendingRecent, !Self.indexesContents(in: folder),
+            let coalesced: Bool
+            if folder.hasPrefix("/Volumes/") {
+                if mounts == nil { mounts = mountedVolumes() }
+                coalesced = SearchVolume.coalescesDirectoryEvents(at: folder, mounts: mounts ?? [])
+            } else { coalesced = false }
+            // 目录元数据（mtime/ctime）未变化说明仅有已有文件原地改写，无增删改名：
+            // 仅在具备亚秒级时间戳精度时复用现有目录清单跳过整目录枚举，同时交给内容索引复核原地改写的文件。
+            if !recursive, !hadPendingRecent,
                let existing = folders[folder], existing.directoryFingerprint != 0,
-               let stamp = DirectoryStamp(path: folder), stamp.hashValue == existing.directoryFingerprint {
+               let stamp = DirectoryStamp(path: folder), stamp.hasSubsecondPrecision,
+               stamp.hashValue == existing.directoryFingerprint {
+                if contentIndex != nil, Self.indexesContents(in: folder) {
+                    if coalesced, existing.count >= 128 {
+                        contentIndex?.syncChangedDirectory(folder, entries: existing)
+                    } else {
+                        Self.collectContentFiles(folder, existing, into: &contentFiles)
+                        contentScopes.append(ContentIndex.Scope(folder: folder, recursive: false))
+                    }
+                }
                 continue
             }
             // 主盘沿用整树替换
@@ -2839,11 +3315,6 @@ final class FileIndex: ObservableObject {
                 removeSubtree(folder)
                 for nested in nestedRoots { removeSubtree(nested) }
             }
-            let coalesced: Bool
-            if folder.hasPrefix("/Volumes/") {
-                if mounts == nil { mounts = mountedVolumes() }
-                coalesced = SearchVolume.coalescesDirectoryEvents(at: folder, mounts: mounts ?? [])
-            } else { coalesced = false }
             let listing = autoreleasepool {
                 if coalesced {
                     return FileSearchDirectory.readDrive(folder, reusing: folders[folder], recordStamp: true, isCancelled: cancelled)

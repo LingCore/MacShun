@@ -221,27 +221,196 @@ struct FileNameSearch {
         let previous = useBits ? key.flatMap { cache?.candidateBits(for: $0, in: folders) } : nil
         let next = Locked(FileNameCache.CandidateBits())
         let sources = [folders] + network.map(\.folders)
-        // 对大索引分区取各自的前 limit 项，再按同一排序合并，精确匹配、历史加分和分页顺序一致。
-        let workers = sources.contains { $0.fileCount >= 16_384 }
+        let totalFiles = sources.reduce(0) { $0 + $1.fileCount }
+        // M 系列芯片同时有大核与能效核；单分区粒度动态领取避免慢核在末尾持有大块拖尾，8 路并行兼顾低 CPU 与高吞吐。
+        let workers = totalFiles >= 16_384
             ? min(8, ProcessInfo.processInfo.activeProcessorCount) : 1
-        // 单词查询只扫描本地快照。按需领取分区，避免一个慢线程拖住其余尚未扫描的分区。
-        let nextPartition = Locked(0)
+        let activeScope = query.scopedDirectory ?? within?.path
+        let excludedParents: Set<String> = {
+            guard !excludedFolders.isEmpty else { return [] }
+            var parents = Set<String>()
+            for path in excludedFolders where activeScope.map({ SearchVolume.contains($0, under: path) }) != true {
+                guard let slash = path.utf8.lastIndex(of: 0x2F) else { continue }
+                let dir = slash == path.utf8.startIndex ? "/" : String(decoding: path.utf8[..<slash], as: UTF8.self)
+                parents.insert(dir)
+            }
+            return parents
+        }()
+        // 本地快照且无需扫描期元数据筛选/排序时，使用 24 字节 POD RawHit 堆零分配收集前 rankedLimit 项。
+        let useRawHeap = network.isEmpty && attributes == nil && !options.needsMetadata && !query.needsMetadata && subset == nil
+        let partitionCursors = sources.map { _ in Locked(0) }
         let partials = Locked([[FileSearchResult]]())
         let directoryHits = Locked<Set<String>?>(collect ? [] : nil)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
-            let matcher = Self(query: workers > 1 ? query.workerCopy(preparePinyin: useBits) : query, limit: limit, boosts: boosts,
+            let workerQuery = workers > 1 ? query.workerCopy(preparePinyin: true) : query
+            let matcher = Self(query: workerQuery, limit: limit, boosts: boosts,
                                preferredFolder: preferredFolder, within: within, options: options, network: network,
                                excludedFolders: excludedFolders)
-            var local = BestFileResults(limit: rankedLimit, byName: query.matchesByName, order: options.order)
+            let workerWords = workers > 1 ? workerQuery.branches.map(FolderSearchWords.init) : words
             // 每个工作线程只访问同一目录一次。先顺序记录，命中太多而放弃目录缓存时不必逐条散列路径。
             var matches: [String] = []
+
+            if useRawHeap {
+                var rawBest = BestRawHits(
+                    limit: rankedLimit,
+                    byName: query.matchesByName,
+                    order: options.order,
+                    needsItemDedup: !query.alternatives.isEmpty || query.nameTerms != nil,
+                    folders: folders
+                )
+                let split = workers > 1 && !folders.largeFolders.isEmpty
+                if split {
+                    for folder in folders.largeFolders {
+                        if isCancelled() { return }
+                        guard allowed?.contains(folder) != false, !matcher.isExcluded(folder) else { continue }
+                        let part = folder.hashValue & (folders.partitions.count - 1)
+                        let partition = folders.partitions[part]
+                        guard let folderIdx = partition.paths.firstIndex(of: folder) else { continue }
+                        let entries = partition.entries[folderIdx]
+                        let count = entries.items.count
+                        let range = (worker * count / workers)..<((worker + 1) * count / workers)
+                        let matched = matcher.matchRaw(
+                            entries, in: folder, part: UInt16(part), folderIndex: UInt32(folderIdx),
+                            words: workerWords, using: &rawBest,
+                            folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                            checkChildExclusions: excludedParents.contains(folder),
+                            itemRange: range, isCancelled: isCancelled
+                        )
+                        if collect, matched, matches.count <= Self.directoryLimit { matches.append(folder) }
+                    }
+                }
+                let cursor = partitionCursors[0]
+                folders.partitions.withUnsafeBufferPointer { partsBuf in
+                    if useBits {
+                        let term = matcher.query.terms[0]
+                        let asksForDotName = term.bytes.first == 0x2E
+                        while !isCancelled() {
+                            let part = cursor.update { current in
+                                defer { current += 1 }
+                                return current
+                            }
+                            guard part < partsBuf.count else { break }
+                            let scan = PrefixScan(previous: previous?[part])
+                            var position = 0
+                            let folderCount = partsBuf[part].count
+                            partsBuf[part].entries.withUnsafeBufferPointer { entriesBuf in
+                                partsBuf[part].paths.withUnsafeBufferPointer { pathsBuf in
+                                    for folderIdx in 0..<folderCount {
+                                        if folderIdx.isMultiple(of: 64), isCancelled() { return }
+                                        let itemCount = entriesBuf[folderIdx].items.count
+                                        if entriesBuf[folderIdx].count >= IndexedFolders.sliceThreshold {
+                                            if !split {
+                                                let folder = pathsBuf[folderIdx]
+                                                if !matcher.isExcluded(folder) {
+                                                    let matched = matcher.matchRaw(
+                                                        entriesBuf[folderIdx], in: folder, part: UInt16(part), folderIndex: UInt32(folderIdx),
+                                                        words: workerWords, using: &rawBest,
+                                                        folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                                                        checkChildExclusions: !excludedParents.isEmpty && excludedParents.contains(folder),
+                                                        itemRange: nil, isCancelled: isCancelled
+                                                    )
+                                                    if matched, matches.count <= Self.directoryLimit { matches.append(folder) }
+                                                }
+                                            }
+                                            continue
+                                        }
+                                        let start = position
+                                        position += itemCount
+                                        guard entriesBuf[folderIdx].mightMatch(term) else { continue }
+                                        let folder = pathsBuf[folderIdx]
+                                        if matcher.isExcluded(folder) { continue }
+                                        scan.offset = start
+                                        let matched = matcher.matchPrefixRaw(
+                                            entriesBuf[folderIdx], in: folder, part: UInt16(part), folderIndex: UInt32(folderIdx),
+                                            scan: scan, using: &rawBest,
+                                            folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                                            checkChildExclusions: !excludedParents.isEmpty && excludedParents.contains(folder),
+                                            asksForDotName: asksForDotName,
+                                            isCancelled: isCancelled
+                                        )
+                                        if matched, matches.count <= Self.directoryLimit { matches.append(folder) }
+                                    }
+                                }
+                            }
+                            next.update { $0[part] = scan.bits }
+                        }
+                    } else {
+                        let hasExcluded = !excludedFolders.isEmpty
+                        let hasExcludedParents = !excludedParents.isEmpty
+                        let hasBoosts = !boostedFolders.isEmpty
+                        let singleBranch = query.alternatives.isEmpty
+                        let canPruneSingleBranch = singleBranch && query.nameTerms == nil
+                        let primaryWords = workerWords[0]
+                        let noFolderWords = canPruneSingleBranch && primaryWords.isEmpty
+                        let matcherTerms = matcher.query.terms
+                        let matcherFilters = matcher.query.filters
+                        while !isCancelled() {
+                            let part = cursor.update { current in
+                                defer { current += 1 }
+                                return current
+                            }
+                            guard part < partsBuf.count else { break }
+                            let folderCount = partsBuf[part].count
+                            partsBuf[part].entries.withUnsafeBufferPointer { entriesBuf in
+                                partsBuf[part].paths.withUnsafeBufferPointer { pathsBuf in
+                                    for folderIdx in 0..<folderCount {
+                                        if folderIdx.isMultiple(of: 64), isCancelled() { return }
+                                        if split && entriesBuf[folderIdx].count >= IndexedFolders.sliceThreshold { continue }
+                                        var skipFolderWords = false
+                                        if singleBranch {
+                                            if !entriesBuf[folderIdx].mightMatch(filters: matcherFilters) { continue }
+                                            if canPruneSingleBranch && !matcherTerms.isEmpty {
+                                                skipFolderWords = noFolderWords || primaryWords.cannotMatchFolder(entriesBuf[folderIdx].pathTraits)
+                                                if skipFolderWords {
+                                                    var allPossible = true
+                                                    for term in matcherTerms where !entriesBuf[folderIdx].mightMatch(term) {
+                                                        allPossible = false
+                                                        break
+                                                    }
+                                                    if !allPossible { continue }
+                                                }
+                                            }
+                                        }
+                                        let folder = pathsBuf[folderIdx]
+                                        if let allowed, !allowed.contains(folder) { continue }
+                                        if hasExcluded && matcher.isExcluded(folder) { continue }
+                                        let matched = matcher.matchRaw(
+                                            entriesBuf[folderIdx], in: folder, part: UInt16(part), folderIndex: UInt32(folderIdx),
+                                            words: workerWords, using: &rawBest,
+                                            folderMaxBoost: hasBoosts ? (boostedFolders[folder] ?? 0) : 0,
+                                            checkChildExclusions: hasExcludedParents && excludedParents.contains(folder),
+                                            skipFolderWords: skipFolderWords,
+                                            itemRange: nil, isCancelled: isCancelled
+                                        )
+                                        if collect, matched, matches.count <= Self.directoryLimit { matches.append(folder) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let rows = rawBest.materializeSorted()
+                partials.update { $0.append(rows) }
+                if collect {
+                    directoryHits.update { all in
+                        guard matches.count <= Self.directoryLimit else { all = nil; return }
+                        all?.formUnion(matches)
+                        if let count = all?.count, count > Self.directoryLimit { all = nil }
+                    }
+                }
+                return
+            }
+
+            // 通用路径：含网络快照、元数据过滤/排序，或前缀缩小后的少数目录集合。
+            var local = BestFileResults(limit: rankedLimit, byName: query.matchesByName, order: options.order)
             func visit(_ folder: String, _ entries: FolderEntries) {
                 if matcher.isExcluded(folder) { return }
-                let matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
-                                            folderMaxBoost: boostedFolders[folder] ?? 0, attributes: attributes, isCancelled: isCancelled)
+                let matched = matcher.match(entries, in: folder, words: workerWords, using: &local, direct: false, since: since,
+                                            folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                                            attributes: attributes, isCancelled: isCancelled)
                 if collect, matched, matches.count <= Self.directoryLimit { matches.append(folder) }
             }
-            for source in sources {
+            for (sourceIndex, source) in sources.enumerated() {
                 // 一个超大目录也能占用多核。属性查询按目录复用缓存，保持单个写入者。
                 let split = workers > 1 && attributes == nil && !source.largeFolders.isEmpty
                 if split {
@@ -251,8 +420,9 @@ struct FileNameSearch {
                               let entries = source[folder] else { continue }
                         let count = entries.items.count
                         let range = (worker * count / workers)..<((worker + 1) * count / workers)
-                        let matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
-                                                    folderMaxBoost: boostedFolders[folder] ?? 0, itemRange: range, isCancelled: isCancelled)
+                        let matched = matcher.match(entries, in: folder, words: workerWords, using: &local, direct: false, since: since,
+                                                    folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                                                    itemRange: range, isCancelled: isCancelled)
                         if collect, matched, matches.count <= Self.directoryLimit { matches.append(folder) }
                     }
                 }
@@ -265,46 +435,23 @@ struct FileNameSearch {
                     }
                     continue
                 }
-                if useBits {
-                    let term = matcher.query.terms[0]
-                    while !isCancelled() {
-                        let part = nextPartition.update { current in
-                            defer { current += 1 }
-                            return current
-                        }
-                        guard part < source.partitions.count else { break }
-                        let partition = source.partitions[part]
-                        // 先看目录的掩码，避免为不含汉字或缺少必要字符的目录取路径、查历史加分。
-                        let scan = PrefixScan(previous: previous?[part])
-                        let values = partition.values
-                        var position = 0
-                        for (offset, i) in partition.indices.enumerated() {
-                            if offset.isMultiple(of: 64), isCancelled() { return }
-                            if values[i].count >= IndexedFolders.sliceThreshold {
-                                if !split { visit(partition.keys[i], values[i]) }
-                                continue
-                            }
-                            let start = position
-                            position += values[i].items.count
-                            guard values[i].mightMatch(term) else { continue }
-                            let folder = partition.keys[i]
-                            if matcher.isExcluded(folder) { continue }
-                            scan.offset = start
-                            let matched = matcher.matchPrefix(values[i], in: folder, scan: scan, using: &local,
-                                                              folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
-                                                              isCancelled: isCancelled)
-                            if matched, matches.count <= Self.directoryLimit { matches.append(folder) }
-                        }
-                        next.update { $0[part] = scan.bits }
+                let cursor = partitionCursors[sourceIndex]
+                while !isCancelled() {
+                    let part = cursor.update { current in
+                        defer { current += 1 }
+                        return current
                     }
-                } else {
-                    for part in stride(from: worker, to: source.partitions.count, by: workers) {
-                        for (offset, pair) in source.partitions[part].enumerated() {
-                            if offset.isMultiple(of: 64), isCancelled() { return }
-                            if split && pair.value.count >= IndexedFolders.sliceThreshold { continue }
-                            if let allowed, !allowed.contains(pair.key) { continue }
-                            visit(pair.key, pair.value)
-                        }
+                    guard part < source.partitions.count else { break }
+                    let partition = source.partitions[part]
+                    let partPaths = partition.paths
+                    let partEntries = partition.entries
+                    for folderIdx in 0..<partEntries.count {
+                        if folderIdx.isMultiple(of: 64), isCancelled() { return }
+                        let entries = partEntries[folderIdx]
+                        if split && entries.count >= IndexedFolders.sliceThreshold { continue }
+                        let folder = partPaths[folderIdx]
+                        if let allowed, !allowed.contains(folder) { continue }
+                        visit(folder, entries)
                     }
                 }
             }
@@ -358,6 +505,161 @@ struct FileNameSearch {
         }
     }
 
+    // MARK: - 零分配 RawHit 快速扫描路径
+
+    private func matchPrefixRaw(
+        _ entries: FolderEntries, in folder: String, part: UInt16, folderIndex: UInt32,
+        scan: PrefixScan, using rawBest: inout BestRawHits, folderMaxBoost: Double,
+        checkChildExclusions: Bool, asksForDotName: Bool, isCancelled: () -> Bool
+    ) -> Bool {
+        let term = query.terms[0]
+        var matched = false
+        let traits = entries.pathTraits
+        let isPreferredFolder = folder == preferredFolder
+        let insideDotFolder = traits.insideDotFolder
+        let hasKinds = !options.kinds.isEmpty
+        entries.bytes.withUnsafeBufferPointer { buffer in
+            entries.forEachPrefixMatch(term, depth: traits.depth, previous: scan.previous, offset: scan.offset,
+                                       isCancelled: isCancelled) { i, score in
+                matched = true
+                scan.record(i)
+                addRawHit(
+                    i, score: score, query: query, entries: entries, buffer: buffer,
+                    folder: folder, part: part, folderIndex: folderIndex, rawBest: &rawBest,
+                    folderMaxBoost: folderMaxBoost, isPreferredFolder: isPreferredFolder,
+                    checkChildExclusions: checkChildExclusions, asksForDotName: asksForDotName,
+                    insideDotFolder: insideDotFolder, hasKinds: hasKinds
+                )
+            }
+        }
+        return matched
+    }
+
+    @discardableResult
+    private func matchRaw(
+        _ entries: FolderEntries, in folder: String, part: UInt16, folderIndex: UInt32,
+        words: [FolderSearchWords], using rawBest: inout BestRawHits, folderMaxBoost: Double,
+        checkChildExclusions: Bool, skipFolderWords: Bool = false, itemRange: Range<Int>?, isCancelled: () -> Bool
+    ) -> Bool {
+        if query.alternatives.isEmpty {
+            return matchOneRaw(
+                query, entries, in: folder, part: part, folderIndex: folderIndex, words: words[0],
+                using: &rawBest, folderMaxBoost: folderMaxBoost, checkChildExclusions: checkChildExclusions,
+                skipFolderWords: skipFolderWords, itemRange: itemRange, isCancelled: isCancelled
+            )
+        }
+        var found = false
+        for i in query.alternatives.indices {
+            if i > 0 && i.isMultiple(of: 4) && isCancelled() { return false }
+            if matchOneRaw(
+                query.alternatives[i], entries, in: folder, part: part, folderIndex: folderIndex, words: words[i],
+                using: &rawBest, folderMaxBoost: folderMaxBoost, checkChildExclusions: checkChildExclusions,
+                skipFolderWords: false, itemRange: itemRange, isCancelled: isCancelled
+            ) { found = true }
+        }
+        return found
+    }
+
+    private func matchOneRaw(
+        _ query: FileMatcher.Query, _ entries: FolderEntries, in folder: String, part: UInt16, folderIndex: UInt32,
+        words: FolderSearchWords, using rawBest: inout BestRawHits, folderMaxBoost: Double,
+        checkChildExclusions: Bool, skipFolderWords: Bool = false, itemRange: Range<Int>?, isCancelled: () -> Bool
+    ) -> Bool {
+        if !entries.mightMatch(filters: query.filters) { return false }
+        if (skipFolderWords || words.isEmpty), query.nameTerms == nil, !query.terms.isEmpty, !query.terms.allSatisfy(entries.mightMatch) { return false }
+        // 目录排序只和当前截止目录比较一次。跳过的目录仍放进前缀缓存的候选超集。
+        if options.order.ordersByFolder && !rawBest.couldAcceptFolder(folder) { return true }
+        let traits = entries.pathTraits.depth == 0 ? FolderSearchTraits(folder) : entries.pathTraits
+        let folderTerms = skipFolderWords ? [] : words.matches(folder, traits: traits)
+        if !skipFolderWords && !words.isEmpty && query.nameTerms == nil {
+            for (i, term) in query.terms.enumerated() where folderTerms.isEmpty || !folderTerms[i] {
+                if !entries.mightMatch(term) { return false }
+            }
+        }
+        var matched = false
+        let depth = traits.depth
+        var folderBonus: Double? = query.folders.isEmpty ? 0 : nil
+        let insideDotFolder = traits.insideDotFolder
+        let isPreferredFolder = folder == preferredFolder
+        let hasKinds = !options.kinds.isEmpty
+        entries.bytes.withUnsafeBufferPointer { buffer in
+            entries.forEachMatch(query.terms, depth: depth, folderTerms: folderTerms, filters: query.filters,
+                                 allowEmpty: options.hasFilters || options.recursive,
+                                 itemRange: itemRange, cancelCheckInterval: 512, isCancelled: isCancelled) { index, score in
+                matched = true
+                if folderBonus == nil { folderBonus = query.folderBonus(folder) }
+                addRawHit(
+                    index, score: score + (folderBonus ?? 0), query: query, entries: entries, buffer: buffer,
+                    folder: folder, part: part, folderIndex: folderIndex, rawBest: &rawBest,
+                    folderMaxBoost: folderMaxBoost, isPreferredFolder: isPreferredFolder,
+                    checkChildExclusions: checkChildExclusions, asksForDotName: words.asksForDotName,
+                    insideDotFolder: insideDotFolder, hasKinds: hasKinds
+                )
+            }
+            if let alternate = query.nameTerms {
+                entries.forEachMatch(alternate, depth: depth, itemRange: itemRange, cancelCheckInterval: 512, isCancelled: isCancelled) { index, score in
+                    matched = true
+                    addRawHit(
+                        index, score: score, query: query, entries: entries, buffer: buffer,
+                        folder: folder, part: part, folderIndex: folderIndex, rawBest: &rawBest,
+                        folderMaxBoost: folderMaxBoost, isPreferredFolder: isPreferredFolder,
+                        checkChildExclusions: checkChildExclusions, asksForDotName: words.asksForDotName,
+                        insideDotFolder: insideDotFolder, hasKinds: hasKinds
+                    )
+                }
+            }
+        }
+        return matched
+    }
+
+    @inline(__always)
+    private func addRawHit(
+        _ i: Int, score: Double, query: FileMatcher.Query, entries: FolderEntries, buffer: UnsafeBufferPointer<UInt8>,
+        folder: String, part: UInt16, folderIndex: UInt32, rawBest: inout BestRawHits,
+        folderMaxBoost: Double, isPreferredFolder: Bool, checkChildExclusions: Bool,
+        asksForDotName: Bool, insideDotFolder: Bool, hasKinds: Bool
+    ) {
+        let exact = query.isPlainName && entries.hasFullName(query.fullName, at: i, in: buffer)
+        let maxScore = score + folderMaxBoost
+        if !exact && !rawBest.couldAcceptPartial(maxScore: maxScore, in: folder) { return }
+
+        let item = entries.items[i]
+        let nameSlice = UnsafeBufferPointer(rebasing: buffer[Int(item.nameStart)..<Int(item.nameStart) + Int(item.nameLength)])
+        if hasKinds && !options.acceptsKindUTF8(nameSlice, extLength: Int(item.extLength), isDirectory: item.isDirectory) { return }
+
+        let displaySlice: UnsafeBufferPointer<UInt8>
+        if item.hasDisplayName {
+            let d = entries.items[i + 1]
+            displaySlice = UnsafeBufferPointer(rebasing: buffer[Int(d.nameStart)..<Int(d.nameStart) + Int(d.nameLength)])
+        } else {
+            displaySlice = nameSlice
+        }
+        let rank: UInt8 = exact ? (isPreferredFolder ? 2 : 1) : 0
+        if !rawBest.couldAcceptName(displaySlice, maxScore: maxScore, rank: rank) { return }
+
+        var boost = 0.0
+        if checkChildExclusions || folderMaxBoost > 0 {
+            let name = String(decoding: nameSlice, as: UTF8.self)
+            let path = Self.child(name, in: folder)
+            if checkChildExclusions && isExcluded(path) { return }
+            if folderMaxBoost > 0 { boost = boosts[path] ?? 0 }
+        }
+        let startsWithDot = item.nameLength > 0 && buffer[Int(item.nameStart)] == 0x2E
+        let penalty = !asksForDotName && (insideDotFolder || startsWithDot) ? 8.0 : 0.0
+        let finalScore = score - penalty + boost
+        let hit = RawHit(
+            score: finalScore,
+            part: part,
+            nameRank: rank,
+            flags: (item.isDirectory ? 1 : 0) | (item.isTraversable ? 2 : 0),
+            folderIndex: folderIndex,
+            itemIndex: UInt32(i)
+        )
+        rawBest.add(hit, displaySlice: displaySlice)
+    }
+
+    // MARK: - 通用匹配路径（目录浏览 / 范围搜索 / 元数据筛选 / 网络卷）
+
     @discardableResult
     private func match(_ entries: FolderEntries, in folder: String, words: [FolderSearchWords], using best: inout BestFileResults, direct: Bool,
                        since: Double?, folderMaxBoost: Double, itemRange: Range<Int>? = nil,
@@ -376,25 +678,6 @@ struct FileNameSearch {
         return found
     }
 
-    // 常见的单词补字不需要目录词、属性表或筛选器。评分与排名仍走同一套规则。
-    private func matchPrefix(_ entries: FolderEntries, in folder: String, scan: PrefixScan, using best: inout BestFileResults,
-                             folderMaxBoost: Double, isCancelled: () -> Bool) -> Bool {
-        let term = query.terms[0]
-        var matched = false
-        let traits = entries.pathTraits
-        entries.forEachPrefixMatch(term, depth: traits.depth, previous: scan.previous, offset: scan.offset,
-                                   isCancelled: isCancelled) { i, score in
-            matched = true
-            scan.record(i)
-            if let hit = rankedHit(i, score: score, query: query, entries: entries, folder: folder, best: best, direct: false,
-                                   folderMaxBoost: folderMaxBoost, activeScopePath: nil, asksForDotName: term.bytes.first == 0x2E,
-                                   insideDotFolder: traits.insideDotFolder) {
-                best.add(hit)
-            }
-        }
-        return matched
-    }
-
     private func rankedHit(_ i: Int, score: Double, query: FileMatcher.Query, entries: FolderEntries, folder: String,
                            best: BestFileResults, direct: Bool, folderMaxBoost: Double, activeScopePath: String?,
                            asksForDotName: Bool, insideDotFolder: Bool) -> FileSearchResult? {
@@ -407,7 +690,7 @@ struct FileNameSearch {
         // 全局搜索或在其上级目录递归搜索时，跳过排除目录本身及其下级；直接进入或定位该目录时仍可访问。
         if !direct && isExcluded(path) && (activeScopePath == nil || path != activeScopePath) { return nil }
         let penalty = !asksForDotName && (insideDotFolder || name.hasPrefix(".")) ? 8.0 : 0
-        let boost = boosts.isEmpty ? 0 : (boosts[path] ?? 0)
+        let boost = folderMaxBoost == 0 ? 0 : (boosts[path] ?? 0)
         var hit = FileSearchResult(path: path, name: display, isDirectory: entries.isDirectory(at: i),
                                    score: score - penalty + boost, canSearchInside: entries.isTraversable(at: i))
         if exact { hit.nameRank = folder == preferredFolder ? .exactInFinder : .exact }
@@ -419,6 +702,7 @@ struct FileNameSearch {
                           using best: inout BestFileResults, direct: Bool, since: Double?, folderMaxBoost: Double,
                           itemRange: Range<Int>?, attributes: AttributeSource?, isCancelled: () -> Bool) -> Bool {
         var matched = false
+        if !entries.mightMatch(filters: query.filters) { return false }
         if words.isEmpty, query.nameTerms == nil, !query.terms.isEmpty, !query.terms.allSatisfy(entries.mightMatch) { return false }
         // 目录排序只和当前截止目录比较一次。跳过的目录仍放进前缀缓存的候选超集。
         if options.order.ordersByFolder && !best.couldAcceptFolder(folder) { return true }
@@ -498,20 +782,28 @@ struct FileNameSearch {
         return result
     }
 
-    /// 只给本页实际会显示的行读属性。新查询和事件撤销后重新读取，连续翻页的同位同路径
-    /// 可复用上一页，避免每次都从第一行开始逐个 lstat。
+    /// 只给本页实际会显示的行读属性。连续打字或翻页时按路径复用两秒内的元数据缓存，
+    /// 即使行位变化也不重复 lstat；每 4 行检查一次取消，快速输入不被慢盘拖住。
     private func populateDisplay(_ rows: inout [FileSearchResult], cache: FileAttributeCache, isCancelled: () -> Bool) -> Bool {
         let previous = visibleLimit == nil ? [] : cache.displayedPage()
+        let cachedByPath = cache.snapshotDisplayMetadata()
+        var newlyRead: [(String, FileSearchMetadata?)] = []
         let count = max(0, min(rows.count, visibleLimit ?? limit))
         for i in 0..<count {
-            if i.isMultiple(of: 32), isCancelled() { return false }
-            if previous.indices.contains(i), previous[i].path == rows[i].path, let value = previous[i].metadata {
+            if i.isMultiple(of: 4), isCancelled() { return false }
+            let path = rows[i].path
+            if previous.indices.contains(i), previous[i].path == path, let value = previous[i].metadata {
                 rows[i].metadata = value
+            } else if let cached = cachedByPath[path] {
+                rows[i].metadata = cached
             } else {
-                rows[i].metadata = metadata(for: rows[i].path)
+                let value = metadata(for: path)
+                rows[i].metadata = value
+                newlyRead.append((path, value))
             }
         }
         guard !isCancelled() else { return false }
+        if !newlyRead.isEmpty { cache.storeDisplayMetadata(newlyRead) }
         cache.rememberPage(rows.prefix(count))
         return true
     }
@@ -533,7 +825,7 @@ struct FileNameSearch {
             guard populateDisplay(&rows, cache: displayCache, isCancelled: isCancelled) else { return nil }
         } else if options.showsMetadata && !options.needsMetadata {
             for index in rows.indices.prefix(visibleLimit ?? limit) {
-                if index.isMultiple(of: 32), isCancelled() { return nil }
+                if index.isMultiple(of: 4), isCancelled() { return nil }
                 if rows[index].metadata == nil { rows[index].metadata = metadata(for: rows[index].path) }
             }
         }
@@ -549,8 +841,421 @@ struct FileNameSearch {
         return FileSearchMetadata.read(path)
     }
 
-    private static func child(_ name: String, in folder: String) -> String {
+    fileprivate static func child(_ name: String, in folder: String) -> String {
         folder == "/" ? "/" + name : folder + "/" + name
+    }
+}
+
+/// 24 字节无引用计数候选记录：全索引并行扫描期间零 String / FileSearchResult 分配，仅在最终前 limit 项落地。
+private struct RawHit {
+    var score: Double
+    var part: UInt16
+    var nameRank: UInt8
+    var flags: UInt8
+    var folderIndex: UInt32
+    var itemIndex: UInt32
+
+    var isDirectory: Bool { (flags & 1) != 0 }
+    var isTraversable: Bool { (flags & 2) != 0 }
+}
+
+/// 固定容量最小堆（堆顶 `heap[0]` 为当前保留集合中的最差项），全过程驻留 L1 缓存。
+private struct BestRawHits {
+    let limit: Int
+    let byName: Bool
+    let order: FileSearchOrder
+    let needsItemDedup: Bool
+    let folders: IndexedFolders
+    private var heap: [RawHit] = []
+    private var heapified = false
+
+    // 堆顶截止信息的懒刷新缓存（仅当堆顶变更时更新，百万级扫描下通常仅变动数十次）。
+    private var cutoffDirty = true
+    private var cutoffPath: String = ""
+    private var cutoffFolder: String = ""
+    private var cutoffName: String = ""
+    private var cutoffDisplayBytes: [UInt8] = []
+    private var cutoffFirstScalar: UInt32 = 0
+    private var cutoffFirstString: String = ""
+    private var cutoffScore: Double = -.infinity
+    private var cutoffRank: UInt8 = 0
+    /// ASCII 首字母直接按字节下标索引（零冲突）；汉字首标量用小型字典缓存（唯一首字通常 < 200 个，零哈希抖动）。
+    private var asciiFirstOrderCache = [Int8](repeating: Int8.min, count: 128)
+    private var hanFirstOrderCache: [UInt32: Int8] = [:]
+
+    init(limit: Int, byName: Bool, order: FileSearchOrder, needsItemDedup: Bool, folders: IndexedFolders) {
+        self.limit = max(0, limit)
+        self.byName = byName
+        self.order = order
+        self.needsItemDedup = needsItemDedup
+        self.folders = folders
+        if self.limit > 0 { heap.reserveCapacity(self.limit) }
+    }
+
+    @inline(__always)
+    mutating func couldAcceptPartial(maxScore: Double, in folder: String) -> Bool {
+        guard limit > 0 else { return false }
+        guard order == .relevance, heap.count == limit else { return true }
+        let top = heap[0]
+        if top.nameRank != 0 { return false }
+        if maxScore + 1e-9 < top.score { return false }
+        if !byName && maxScore == top.score {
+            refreshCutoffIfNeeded()
+            return folder < cutoffPath
+        }
+        return true
+    }
+
+    @inline(__always)
+    mutating func couldAcceptName(_ displayBytes: UnsafeBufferPointer<UInt8>, maxScore: Double, rank: UInt8) -> Bool {
+        guard limit > 0 else { return false }
+        guard heap.count == limit else { return true }
+        let ascending: Bool
+        switch order {
+        case .nameAscending:
+            ascending = true
+        case .nameDescending:
+            ascending = false
+        case .relevance where byName:
+            let top = heap[0]
+            if rank != top.nameRank { return rank > top.nameRank }
+            if maxScore != top.score { return maxScore + 1e-9 >= top.score }
+            ascending = true
+        default:
+            return true
+        }
+        refreshCutoffIfNeeded()
+        // 1. 首字符主权重快速缓存（ASCII 无冲突 O(1) 查表，汉字无抖动字典缓存，在 2ns 内淘汰 99%+ 候选）。
+        if cutoffFirstScalar != 0, let candScalar = Self.safeFirstScalar(displayBytes), candScalar != cutoffFirstScalar {
+            let ord: Int8
+            if candScalar < 128 {
+                let idx = Int(candScalar)
+                let cached = asciiFirstOrderCache[idx]
+                if cached != Int8.min {
+                    ord = cached
+                } else {
+                    let s = String(UnicodeScalar(candScalar)!)
+                    let computed: Int8 = FileSearchOrder.primaryOrder(s, cutoffFirstString).map { $0 == .orderedAscending ? -1 : 1 } ?? 0
+                    asciiFirstOrderCache[idx] = computed
+                    ord = computed
+                }
+            } else if let cached = hanFirstOrderCache[candScalar] {
+                ord = cached
+            } else {
+                let s = String(UnicodeScalar(candScalar)!)
+                let computed: Int8 = FileSearchOrder.primaryOrder(s, cutoffFirstString).map { $0 == .orderedAscending ? -1 : 1 } ?? 0
+                hanFirstOrderCache[candScalar] = computed
+                ord = computed
+            }
+            if ord != 0 {
+                return ascending ? (ord < 0) : (ord > 0)
+            }
+        }
+        // 2. 同首字符或特殊字符：直接与缓存的 cutoffDisplayBytes 做零分配 UTF-8 自然比较（不触碰共享快照数组）。
+        let fastOrder = cutoffDisplayBytes.withUnsafeBufferPointer { slice in
+            FileSearchOrder.naturalOrderUTF8(displayBytes, slice)
+        }
+        if let fastOrder {
+            if fastOrder == .orderedSame { return true }
+            return ascending ? (fastOrder == .orderedAscending) : (fastOrder == .orderedDescending)
+        }
+        let candStr = String(decoding: displayBytes, as: UTF8.self)
+        if candStr == cutoffName { return true }
+        let ord = FileSearchOrder.naturalOrder(candStr, cutoffName)
+        return ascending ? (ord != .orderedDescending) : (ord != .orderedAscending)
+    }
+
+    @inline(__always)
+    mutating func couldAcceptFolder(_ folder: String) -> Bool {
+        guard limit > 0 else { return false }
+        guard heap.count == limit else { return true }
+        refreshCutoffIfNeeded()
+        if folder == cutoffFolder { return true }
+        let cmp = FileSearchOrder.naturalOrder(folder, cutoffFolder)
+        return order == .folder ? cmp != .orderedDescending : cmp != .orderedAscending
+    }
+
+    mutating func add(_ hit: RawHit, displaySlice: UnsafeBufferPointer<UInt8>) {
+        guard limit > 0 else { return }
+        if needsItemDedup {
+            for idx in 0..<heap.count {
+                let existing = heap[idx]
+                if existing.itemIndex == hit.itemIndex && existing.folderIndex == hit.folderIndex && existing.part == hit.part {
+                    if isBetter(hit, existing) {
+                        heap[idx] = hit
+                        if heapified {
+                            siftDown(from: idx)
+                            siftUp(from: idx)
+                            if idx == 0 { cutoffDirty = true }
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        if heap.count < limit {
+            heap.append(hit)
+            if heap.count == limit {
+                buildMinHeap()
+                heapified = true
+                cutoffDirty = true
+            }
+            return
+        }
+        if !isBetter(hit, heap[0]) { return }
+        heap[0] = hit
+        siftDown(from: 0)
+        cutoffDirty = true
+    }
+
+    mutating func materializeSorted() -> [FileSearchResult] {
+        guard !heap.isEmpty else { return [] }
+        let includeSortFolder = order.ordersByFolder
+        var results: [FileSearchResult] = []
+        results.reserveCapacity(heap.count)
+        for hit in heap {
+            let partition = folders.partitions[Int(hit.part)]
+            let folder = partition.paths[Int(hit.folderIndex)]
+            let entries = partition.entries[Int(hit.folderIndex)]
+            let i = Int(hit.itemIndex)
+            let name = entries.name(at: i)
+            let display = entries.displayName(at: i) ?? name
+            var res = FileSearchResult(
+                path: FileNameSearch.child(name, in: folder),
+                name: display,
+                isDirectory: hit.isDirectory,
+                score: hit.score,
+                canSearchInside: hit.isTraversable
+            )
+            if hit.nameRank == 2 { res.nameRank = .exactInFinder }
+            else if hit.nameRank == 1 { res.nameRank = .exact }
+            if includeSortFolder { res.sortFolder = folder }
+            results.append(res)
+        }
+        if order != .relevance {
+            results.sort(by: order.precedes)
+        } else {
+            let byName = self.byName
+            results.sort { BestFileResults.byRelevance($0, $1, byName: byName) }
+        }
+        return results
+    }
+
+    private mutating func refreshCutoffIfNeeded() {
+        guard cutoffDirty, !heap.isEmpty else { return }
+        cutoffDirty = false
+        let top = heap[0]
+        let partition = folders.partitions[Int(top.part)]
+        let folder = partition.paths[Int(top.folderIndex)]
+        cutoffFolder = folder
+        let entries = partition.entries[Int(top.folderIndex)]
+        let i = Int(top.itemIndex)
+        if order == .relevance && !byName {
+            let name = entries.name(at: i)
+            cutoffPath = FileNameSearch.child(name, in: folder)
+            return
+        }
+        if order == .nameAscending || order == .nameDescending || (order == .relevance && byName) {
+            let dispIdx = entries.items[i].hasDisplayName ? i + 1 : i
+            let dispItem = entries.items[dispIdx]
+            let start = Int(dispItem.nameStart)
+            let end = start + Int(dispItem.nameLength)
+            cutoffDisplayBytes = Array(entries.bytes[start..<end])
+            let newFirst = cutoffDisplayBytes.withUnsafeBufferPointer { Self.safeFirstScalar($0) ?? 0 }
+            cutoffName = String(decoding: cutoffDisplayBytes, as: UTF8.self)
+            if newFirst != cutoffFirstScalar {
+                // 单调传递性：升序时堆顶截止只会越来越小，原本严格大于旧截止的字符（ord == 1）必然仍大于新截止；
+                // 降序时堆顶截止只会越来越大，原本严格小于旧截止的字符（ord == -1）必然仍小于新截止。
+                // 仅在纯名称排序（非 relevance+byName 跨分档变化）下保留已淘汰项，避免重复调用 ICU。
+                let monotonicReject: Int8?
+                if cutoffFirstScalar != 0 && (order == .nameAscending || (order == .relevance && byName && top.score == cutoffScore && top.nameRank == cutoffRank)) {
+                    monotonicReject = 1
+                } else if cutoffFirstScalar != 0 && order == .nameDescending {
+                    monotonicReject = -1
+                } else {
+                    monotonicReject = nil
+                }
+                cutoffFirstScalar = newFirst
+                cutoffFirstString = newFirst != 0 ? String(UnicodeScalar(newFirst)!) : ""
+                if let keep = monotonicReject {
+                    for k in 0..<128 where asciiFirstOrderCache[k] != keep { asciiFirstOrderCache[k] = Int8.min }
+                    hanFirstOrderCache = hanFirstOrderCache.filter { $0.value == keep }
+                } else {
+                    for k in 0..<128 { asciiFirstOrderCache[k] = Int8.min }
+                    hanFirstOrderCache.removeAll(keepingCapacity: true)
+                }
+            }
+            cutoffScore = top.score
+            cutoffRank = top.nameRank
+        }
+    }
+
+    /// 提取可用于主排序权重缓存的首标量（折叠后的 ASCII 字母或 BMP 汉字，且其后不跟组合字符）。
+    @inline(__always)
+    private static func safeFirstScalar(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt32? {
+        let count = bytes.count
+        guard count > 0 else { return nil }
+        let b0 = bytes[0]
+        if b0 < 0x80 {
+            guard FileSearchOrder.standardLatinASCIIOrder else { return nil }
+            let lb = (b0 >= 0x41 && b0 <= 0x5A) ? (b0 | 0x20) : b0
+            guard lb >= 0x61 && lb <= 0x7A else { return nil }
+            if count > 1 {
+                let next = bytes[1]
+                guard next < 0x80 || (next >= 0xE4 && next <= 0xE9) else { return nil }
+            }
+            return UInt32(lb)
+        }
+        if (b0 >= 0xE4 && b0 <= 0xE9) && count >= 3 {
+            let sc = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[1] & 0x3F) << 6) | UInt32(bytes[2] & 0x3F)
+            guard sc >= 0x4E00 && sc <= 0x9FFF else { return nil }
+            if count > 3 {
+                let next = bytes[3]
+                guard next < 0x80 || (next >= 0xE4 && next <= 0xE9) else { return nil }
+            }
+            return sc
+        }
+        return nil
+    }
+
+    private mutating func buildMinHeap() {
+        var i = heap.count / 2 - 1
+        while i >= 0 {
+            siftDown(from: i)
+            i -= 1
+        }
+    }
+
+    private mutating func siftDown(from start: Int) {
+        let count = heap.count
+        var parent = start
+        while true {
+            let left = parent * 2 + 1
+            if left >= count { break }
+            let right = left + 1
+            var worst = left
+            // 最小堆中“更差”的浮向堆顶，即 !isBetter(child, other)
+            if right < count && isBetter(heap[left], heap[right]) {
+                worst = right
+            }
+            if isBetter(heap[parent], heap[worst]) {
+                heap.swapAt(parent, worst)
+                parent = worst
+            } else {
+                break
+            }
+        }
+    }
+
+    private mutating func siftUp(from start: Int) {
+        var child = start
+        while child > 0 {
+            let parent = (child - 1) / 2
+            if isBetter(heap[parent], heap[child]) {
+                heap.swapAt(parent, child)
+                child = parent
+            } else {
+                break
+            }
+        }
+    }
+
+    /// 返回 `lhs` 是否比 `rhs` 排得更靠前（与 `BestFileResults.precedes` 严格一致）。
+    private func isBetter(_ lhs: RawHit, _ rhs: RawHit) -> Bool {
+        switch order {
+        case .relevance:
+            if lhs.nameRank != rhs.nameRank { return lhs.nameRank > rhs.nameRank }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if byName {
+                let cmp = compareDisplayName(lhs, rhs)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+            }
+            return comparePathLess(lhs, rhs)
+        case .nameAscending:
+            let cmp = compareDisplayName(lhs, rhs)
+            return cmp == .orderedSame ? comparePathLess(lhs, rhs) : cmp == .orderedAscending
+        case .nameDescending:
+            let cmp = compareDisplayName(rhs, lhs)
+            return cmp == .orderedSame ? comparePathLess(lhs, rhs) : cmp == .orderedAscending
+        case .folder, .folderDescending:
+            let fa = folders.partitions[Int(lhs.part)].paths[Int(lhs.folderIndex)]
+            let fb = folders.partitions[Int(rhs.part)].paths[Int(rhs.folderIndex)]
+            if fa == fb { return comparePathLess(lhs, rhs) }
+            let cmp = order == .folder ? FileSearchOrder.naturalOrder(fa, fb) : FileSearchOrder.naturalOrder(fb, fa)
+            return cmp == .orderedSame ? comparePathLess(lhs, rhs) : cmp == .orderedAscending
+        default:
+            return comparePathLess(lhs, rhs)
+        }
+    }
+
+    private func compareDisplayName(_ a: RawHit, _ b: RawHit) -> ComparisonResult {
+        let ea = folders.partitions[Int(a.part)].entries[Int(a.folderIndex)]
+        let eb = folders.partitions[Int(b.part)].entries[Int(b.folderIndex)]
+        let ia = Int(a.itemIndex), ib = Int(b.itemIndex)
+        let da = ea.items[ia].hasDisplayName ? ia + 1 : ia
+        let db = eb.items[ib].hasDisplayName ? ib + 1 : ib
+        let itemA = ea.items[da], itemB = eb.items[db]
+        let fast = ea.bytes.withUnsafeBufferPointer { bufA in
+            eb.bytes.withUnsafeBufferPointer { bufB -> ComparisonResult? in
+                let sa = UnsafeBufferPointer(rebasing: bufA[Int(itemA.nameStart)..<Int(itemA.nameStart) + Int(itemA.nameLength)])
+                let sb = UnsafeBufferPointer(rebasing: bufB[Int(itemB.nameStart)..<Int(itemB.nameStart) + Int(itemB.nameLength)])
+                return FileSearchOrder.naturalOrderUTF8(sa, sb)
+            }
+        }
+        if let fast { return fast }
+        let nameA = ea.name(at: da)
+        let nameB = eb.name(at: db)
+        if nameA == nameB { return .orderedSame }
+        return FileSearchOrder.naturalOrder(nameA, nameB)
+    }
+
+    /// 零分配比较两个候选的完整路径（纯 ASCII 路径逐段直比 UTF-8，含非 ASCII 时退回 String.< 保持精确一致）。
+    private func comparePathLess(_ a: RawHit, _ b: RawHit) -> Bool {
+        let pa = folders.partitions[Int(a.part)]
+        let pb = folders.partitions[Int(b.part)]
+        let fa = pa.paths[Int(a.folderIndex)]
+        let fb = pb.paths[Int(b.folderIndex)]
+        let ea = pa.entries[Int(a.folderIndex)]
+        let eb = pb.entries[Int(b.folderIndex)]
+        let itemA = ea.items[Int(a.itemIndex)]
+        let itemB = eb.items[Int(b.itemIndex)]
+
+        if ea.pathTraits.isASCII && eb.pathTraits.isASCII && itemA.isASCII && itemB.isASCII {
+            let fast = fa.utf8.withContiguousStorageIfAvailable { faBuf in
+                fb.utf8.withContiguousStorageIfAvailable { fbBuf in
+                    ea.bytes.withUnsafeBufferPointer { eaBuf in
+                        eb.bytes.withUnsafeBufferPointer { ebBuf -> Bool in
+                            let na = UnsafeBufferPointer(rebasing: eaBuf[Int(itemA.nameStart)..<Int(itemA.nameStart) + Int(itemA.nameLength)])
+                            let nb = UnsafeBufferPointer(rebasing: ebBuf[Int(itemB.nameStart)..<Int(itemB.nameStart) + Int(itemB.nameLength)])
+                            return Self.compareChildPathUTF8(folderA: faBuf, nameA: na, folderB: fbBuf, nameB: nb)
+                        }
+                    }
+                }
+            }
+            if let result = fast ?? nil { return result }
+        }
+        let pathA = FileNameSearch.child(ea.name(at: Int(a.itemIndex)), in: fa)
+        let pathB = FileNameSearch.child(eb.name(at: Int(b.itemIndex)), in: fb)
+        return pathA < pathB
+    }
+
+    private static func compareChildPathUTF8(
+        folderA: UnsafeBufferPointer<UInt8>, nameA: UnsafeBufferPointer<UInt8>,
+        folderB: UnsafeBufferPointer<UInt8>, nameB: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        let slashA = !(folderA.count == 1 && folderA[0] == 0x2F)
+        let slashB = !(folderB.count == 1 && folderB[0] == 0x2F)
+        let lenA = folderA.count + (slashA ? 1 : 0) + nameA.count
+        let lenB = folderB.count + (slashB ? 1 : 0) + nameB.count
+        let limit = min(lenA, lenB)
+        let fA = folderA.count, fB = folderB.count
+        let sA = fA + (slashA ? 1 : 0), sB = fB + (slashB ? 1 : 0)
+        for idx in 0..<limit {
+            let ba: UInt8 = idx < fA ? folderA[idx] : (slashA && idx == fA ? 0x2F : nameA[idx - sA])
+            let bb: UInt8 = idx < fB ? folderB[idx] : (slashB && idx == fB ? 0x2F : nameB[idx - sB])
+            if ba != bb { return ba < bb }
+        }
+        return lenA < lenB
     }
 }
 

@@ -67,7 +67,7 @@ struct FileSearchGalleryView: View {
                                     .background {
                                         // 只跟随真正被惰性网格创建的末项，不能在网格外常驻触发翻页。
                                         if model.hasMoreResults && position == model.rows.count - 1 {
-                                            FileSearchLoadMoreSentinel(model: model)
+                                            FileSearchLoadMoreSentinel(model: model, isLoadingResults: model.isLoadingResults)
                                         }
                                     }
                             }

@@ -45,6 +45,7 @@ final class FileSearchController {
     private var windowPosition: FileSearchWindowPosition?
     private var expandedGeometry: FileSearchExpandedGeometry?
     private var fileTypesFade: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
     private var dialog: FileDialogTarget?
     private var dialogNavigation: Task<Void, Never>?
     private var finderLookup: Task<Void, Never>?
@@ -55,6 +56,7 @@ final class FileSearchController {
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         fileTypesFade?.cancel()
+        prewarmTask?.cancel()
         dialogNavigation?.cancel()
         finderLookup?.cancel()
     }
@@ -84,7 +86,10 @@ final class FileSearchController {
         }
         if cfg.enabled && cfg.activated {
             index.start()
+            schedulePrewarm()
         } else if !cfg.enabled {
+            prewarmTask?.cancel()
+            prewarmTask = nil
             index.stop(clearDriveCache: true)
             hide()
             history.clear()
@@ -105,6 +110,29 @@ final class FileSearchController {
             contentIndex.stop(deleteData: true)
         }
         if modelLoaded { model.searchesContent = searchesContent }
+    }
+
+    /// 启用文件搜索后在启动空闲期预热静态拼音指针、常见类型图标与离屏面板，避免用户首次呼出和首字输入卡顿。
+    private func schedulePrewarm() {
+        guard !SelfTest.isRequested, !panelLoaded, prewarmTask == nil else { return }
+        prewarmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self else { return }
+            let cfg = self.configStore.config.fileSearch
+            guard cfg.enabled && cfg.activated else { return }
+            DispatchQueue.global(qos: .utility).async {
+                _ = PinyinTable.hanIndicesPtr
+                _ = PinyinTable.syllableInitialBitsPtr
+                _ = PinyinTable.syllableSpansPtr
+                _ = PinyinTable.syllableBytesPtr
+                _ = Pinyin.phraseStartBitmapPtr
+            }
+            FileSearchModel.prewarmTypeIcons()
+            FileResultLineView.warmTextEngine()
+            guard !self.panelLoaded else { return }
+            let warmedPanel = self.panel
+            warmedPanel.contentView?.layoutSubtreeIfNeeded()
+        }
     }
 
     var isVisible: Bool { panelLoaded && panel.isVisible }
@@ -979,8 +1007,10 @@ final class FileSearchModel: ObservableObject {
 
     @Published var query = "" {
         willSet {
+            let calmInitial = query.isEmpty && !newValue.isEmpty && rows.isEmpty && !hasPanelFilters && folder == nil
+            let calmUpdate = !query.isEmpty && !newValue.isEmpty && !rows.isEmpty
             updatingFileQuery = isShown && searchesNames && !changingFolder && !inFileDialog
-                && !isRenaming && !isPreviewing && !query.isEmpty && !newValue.isEmpty && !rows.isEmpty
+                && !isRenaming && !isPreviewing && (calmInitial || calmUpdate)
                 && confirmingDelete == nil && queryHistoryCursor == nil && !hasDeferredRefresh
         }
         didSet {
@@ -1002,25 +1032,30 @@ final class FileSearchModel: ObservableObject {
             clearDeferredRefresh()
             closeQuickLook(refocus: false)
             cancelDelete()
+            cancelPendingIcons()
             pendingSelectionAction = nil
             pendingStaleClear?.cancel()
             pendingStaleClear = nil
+            if showsSearchingSpinner { showsSearchingSpinner = false }
             invalidateContentSearch()
             parseKeyword()
             directoryStatus = nil
             restoreFolderSelection = nil
             updateFeatures()
+            let hasNonEmptyQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let deferInitialSpinner = !changingFolder && searchesNames && !hasConflictingFolders
+                && hasNonEmptyQuery && featureResults.isEmpty && keywordTarget == nil && rows.isEmpty && !hasPanelFilters && folder == nil && !inFileDialog
             let keepPreviousFiles = !changingFolder && searchesNames && !hasConflictingFolders
-                && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && featureResults.isEmpty && !rows.isEmpty && rows.allSatisfy { $0.file != nil }
+                && hasNonEmptyQuery && featureResults.isEmpty && !rows.isEmpty && rows.allSatisfy { $0.file != nil }
             // 功能和固定项目会同步换行，不能把旧按钮留到下一轮刷新。
-            if !keepPreviousFiles { updatingFileQuery = false }
-            if keepPreviousFiles {
+            if !keepPreviousFiles && !deferInitialSpinner { updatingFileQuery = false }
+            if keepPreviousFiles || deferInitialSpinner {
                 searchNames(resetSelection: true)
                 if activeNameSearch != nil {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.waitingForNames else { return }
                         self.pendingStaleClear = nil
+                        if !self.showsSearchingSpinner { self.showsSearchingSpinner = true }
                         self.merge(resetSelection: true)
                     }
                     pendingStaleClear = work
@@ -1035,13 +1070,15 @@ final class FileSearchModel: ObservableObject {
             }
             // 慢速补字时提前启动已索引正文查询，尽量和文件名一起发布。
             // 快速连打、首字和只搜正文时保留原有的合并窗口。
-            let coalesce = pendingStaleClear != nil && interval >= 0.09 && interval <= 0.5
+            let coalesce = keepPreviousFiles && pendingStaleClear != nil && interval >= 0.09 && interval <= 0.5
                 && !oldValue.isEmpty && query.hasPrefix(oldValue) && query != oldValue
             scheduleContentSearch(coalesceWithNames: coalesce)
         }
     }
     // 标题只跟随已经发布的查询。选择、进度、鼠标悬停等通知不需要重算整屏拼音。
     fileprivate let titleUpdates = FileTitleUpdates()
+    // 真实文件图标在输入停顿 200ms 后批量拉取，整批仅触发一次局部图标刷新，零每行 @StateObject / Task / NSView。
+    fileprivate let iconUpdates = FileIconUpdates()
 
     /// 明确匹配的系统功能、文件名、文件正文，各自保留类型与操作。
     @Published private(set) var rows: [LauncherRow] = [] {
@@ -1050,6 +1087,7 @@ final class FileSearchModel: ObservableObject {
             displayedText = query
             updateFolderLabels(previous: oldValue)
             titleUpdates.objectWillChange.send()
+            scheduleVisibleIconLoad()
         }
     }
     private(set) var duplicateFolderLabels: [String: String] = [:]
@@ -1064,6 +1102,7 @@ final class FileSearchModel: ObservableObject {
         if !appending {
             pathsByName.removeAll()
             duplicateFolderLabels.removeAll()
+            cancelPendingIcons()
         }
         var changed = Set<String>()
         for row in rows.dropFirst(appending ? previous.count : 0) {
@@ -1361,8 +1400,10 @@ final class FileSearchModel: ObservableObject {
                 pendingSelectionAction = nil
                 pendingStaleClear?.cancel()
                 pendingStaleClear = nil
+                if showsSearchingSpinner { showsSearchingSpinner = false }
                 pendingIndexRefresh?.cancel()
                 pendingIndexRefresh = nil
+                cancelPendingIcons()
                 // 关闭后停止全局属性读取和临时目录枚举。切词时暂留的上一批结果不能带到下次打开。
                 let showingStaleRows = waitingForNames || (searchingContent && contentResultsQuery != query)
                 activeNameSearch?.closePanel()
@@ -1438,12 +1479,15 @@ final class FileSearchModel: ObservableObject {
         return true
     }
     @Published private var activeNameSearch: FileNameRequest?
+    /// 仅当检索超过 100ms 仍未返回时才显示“正在搜索…”转圈，避免正常 3-10ms 检索抢占主线程建 ProgressView。
+    @Published private(set) var showsSearchingSpinner = false
     private var namesNeedRefresh = false
     private var deferredNameRefresh = false
     private var deferredContentRefresh = false
     private var excludedBannerTimeout: DispatchWorkItem?
     private var pendingStaleClear: DispatchWorkItem?
     private var pendingIndexRefresh: DispatchWorkItem?
+    private var lastIndexRefreshAt: TimeInterval = 0
     private var nameResults: [FileSearchResult] = []
     private var nameResultsQuery: String?
     private enum SelectionAction { case open, reveal, preview }
@@ -1454,6 +1498,11 @@ final class FileSearchModel: ObservableObject {
     private var pendingContentSearch: DispatchWorkItem?
     private var contentNeedsRefresh = false
     private var deleteTimeout: DispatchWorkItem?
+    private var iconLoadTimer: DispatchWorkItem?
+    private var iconUpdateFlushWork: DispatchWorkItem?
+    private var iconLoadGeneration = 0
+    private var pendingIconFiles: [String: FileSearchResult] = [:]
+    private var activeIconTasks: [String: Task<Void, Never>] = [:]
     private let iconCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 300
@@ -1503,6 +1552,7 @@ final class FileSearchModel: ObservableObject {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.isShown else { return }
                     self.pendingIndexRefresh = nil
+                    self.lastIndexRefreshAt = ProcessInfo.processInfo.systemUptime
                     self.refreshFolderCoverage()
                     guard self.searchesNames,
                           !self.query.isEmpty || self.folder != nil || self.hasPanelFilters else { return }
@@ -1521,9 +1571,16 @@ final class FileSearchModel: ObservableObject {
                     }
                 }
                 self.pendingIndexRefresh = work
-                // 首屏尚未命中时，下一帧就补搜。大批初扫和已有列表仍合并通知。
-                let delay = self.rows.isEmpty ? 16 : (self.index.isIndexing || self.index.isScanningDrives ? 120 : 48)
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: work)
+                // 空闲稳态下收到新文件变动立刻在下一轮主循环刷新，消除 16-48ms 人为等待；
+                // 活跃扫描或高频连续变动期间继续按窗口合并防抖。
+                let scanning = self.index.isIndexing || self.index.isScanningDrives
+                let quiet = ProcessInfo.processInfo.systemUptime - self.lastIndexRefreshAt >= 0.08
+                if !scanning && quiet {
+                    DispatchQueue.main.async(execute: work)
+                } else {
+                    let delay = self.rows.isEmpty ? 16 : (scanning ? 120 : 40)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: work)
+                }
             }
             .store(in: &subscriptions)
         // 正文改写、收录范围变化也需要刷新，即使文档总数相同。
@@ -1622,6 +1679,25 @@ final class FileSearchModel: ObservableObject {
         return highlights
     }
 
+    func nameHighlightNSRanges(for result: FileSearchResult) -> [NSRange] {
+        let parsedQuery = rowQuery
+        guard parsedQuery.directoryInput?.listsChildren != true else { return [] }
+        var terms: [String] = []
+        var fuzzyRanges: [NSRange] = []
+        for branch in parsedQuery.branches {
+            if !parsedQuery.alternatives.isEmpty && !branch.filters.accepts(result) { continue }
+            if result.snippet == nil { terms += branch.terms.map(\.text) }
+            else if !ContentIndex.qualifies(branch.contentText) { continue }
+            for pattern in branch.filters.patterns { terms += pattern.highlights }
+            for pattern in branch.filters.fuzzy where !pattern.excluded {
+                fuzzyRanges += pattern.ranges(in: result.name).map { NSRange($0, in: result.name) }
+            }
+        }
+        if terms.isEmpty { return fuzzyRanges }
+        let direct = TextHighlight.utf16Ranges(in: result.name, terms: terms, includePinyin: result.snippet == nil)
+        return fuzzyRanges.isEmpty ? direct : direct + fuzzyRanges
+    }
+
     var folderHighlightTerms: [String] {
         rowQuery.branches.filter(\.usesFolderWords).flatMap { $0.terms.map(\.text) }
     }
@@ -1644,10 +1720,11 @@ final class FileSearchModel: ObservableObject {
         scope = choices[(i + (reverse ? choices.count - 1 : 1)) % choices.count]
     }
 
-    /// 等待文件名或正文时保留状态位置，避免结果卡反复消失。
+    /// 等待文件名或正文时保留状态位置，避免结果卡反复消失；首字快速检索 100ms 内不闪烁转圈条。
     var showsStatus: Bool {
-        (!query.trimmingCharacters(in: .whitespaces).isEmpty || ((folder != nil || hasPanelFilters) && searchesNames))
-            && rows.isEmpty
+        guard rows.isEmpty else { return false }
+        if waitingForNames && !showsSearchingSpinner && !searchingContent { return false }
+        return !query.trimmingCharacters(in: .whitespaces).isEmpty || ((folder != nil || hasPanelFilters) && searchesNames)
     }
 
     static func clearPersistedSession(in defaults: UserDefaults?) {
@@ -1683,6 +1760,10 @@ final class FileSearchModel: ObservableObject {
         changingFolder = false
         activeNameSearch?.cancel()
         activeNameSearch = nil
+        pendingStaleClear?.cancel()
+        pendingStaleClear = nil
+        if showsSearchingSpinner { showsSearchingSpinner = false }
+        cancelPendingIcons()
         nameResults = []
         nameResultsQuery = nil
         contentResults = []
@@ -2454,6 +2535,7 @@ final class FileSearchModel: ObservableObject {
             self.activeNameSearch = nil
             self.pendingStaleClear?.cancel()
             self.pendingStaleClear = nil
+            if self.showsSearchingSpinner { self.showsSearchingSpinner = false }
             // 开始重命名前发出的查询也不能挪动编辑行。
             if self.isRenaming { self.deferredNameRefresh = true; return }
             self.directoryStatus = page.directory
@@ -2660,6 +2742,10 @@ final class FileSearchModel: ObservableObject {
         self.query = query
         activeNameSearch?.cancel()
         activeNameSearch = nil
+        pendingStaleClear?.cancel()
+        pendingStaleClear = nil
+        if showsSearchingSpinner { showsSearchingSpinner = false }
+        cancelPendingIcons()
         pendingContentSearch?.cancel()
         for (path, image) in icons {
             iconCache.setObject(image, forKey: path as NSString)
@@ -3117,6 +3203,26 @@ final class FileSearchModel: ObservableObject {
         if removingSelected { selection = min(position, max(rows.count - 1, 0)) }
     }
 
+    /// 预热常见文件类型图标缓存，避免冷启动首屏行绘制触发 LaunchServices 同步 IPC。
+    static func prewarmTypeIcons() {
+        let commonTypes: [(String, UTType?)] = [
+            ("__folder__", .folder),
+            ("__data__", .data),
+        ]
+        for (key, type) in commonTypes {
+            if typeIconCache.object(forKey: key as NSString) == nil, let type {
+                typeIconCache.setObject(NSWorkspace.shared.icon(for: type), forKey: key as NSString)
+            }
+        }
+        for ext in ["pdf", "docx", "xlsx", "pptx", "txt", "md", "png", "jpg", "swift", "json", "zip"] {
+            let key = "ext:\(ext)" as NSString
+            if typeIconCache.object(forKey: key) == nil {
+                let type = UTType(filenameExtension: ext) ?? .data
+                typeIconCache.setObject(NSWorkspace.shared.icon(for: type), forKey: key)
+            }
+        }
+    }
+
     func cachedIcon(for result: FileSearchResult) -> NSImage? {
         iconCache.object(forKey: result.path as NSString)
     }
@@ -3148,18 +3254,108 @@ final class FileSearchModel: ObservableObject {
         cachedIcon(for: result) ?? placeholderIcon(for: result)
     }
 
-    /// 行离开视口时 SwiftUI 会取消任务。快速滚过时只用类型图标，停留后再请求文件图标。
+    /// 供滚动进入视口的列表行与画廊卡片按需登记真实图标请求（已缓存项零开销）。
+    func requestIcon(for result: FileSearchResult) {
+        guard isShown, cachedIcon(for: result) == nil, activeIconTasks[result.path] == nil else { return }
+        if pendingIconFiles.count >= 64 { pendingIconFiles.removeAll(keepingCapacity: true) }
+        pendingIconFiles[result.path] = result
+        scheduleVisibleIconLoad()
+    }
+
+    private func coalesceIconUpdate() {
+        guard iconUpdateFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.iconUpdateFlushWork = nil
+            guard self.isShown else { return }
+            self.iconUpdates.objectWillChange.send()
+        }
+        iconUpdateFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16), execute: work)
+    }
+
+    /// 集中防抖加载真实缩略图标：快速输入期间零 Task 分配与取消，停顿 200ms 后再批量请求当前可见行与滚入行图标并合帧刷新。
+    func scheduleVisibleIconLoad() {
+        iconLoadTimer?.cancel()
+        guard isShown, !rows.isEmpty || !pendingIconFiles.isEmpty else { return }
+        let wait = max(0.065, lastInput + 0.20 - ProcessInfo.processInfo.systemUptime)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isShown else { return }
+            let remaining = self.lastInput + 0.20 - ProcessInfo.processInfo.systemUptime
+            if remaining > 0.005 {
+                self.scheduleVisibleIconLoad()
+                return
+            }
+            self.iconLoadTimer = nil
+            let limit = self.isExpanded ? 24 : 10
+            var targets: [FileSearchResult] = []
+            var seen = Set<String>()
+            for result in self.rows.prefix(limit).compactMap(\.file) {
+                if self.cachedIcon(for: result) == nil, seen.insert(result.path).inserted {
+                    targets.append(result)
+                }
+            }
+            if !self.pendingIconFiles.isEmpty {
+                let queued = self.pendingIconFiles
+                self.pendingIconFiles.removeAll(keepingCapacity: true)
+                for (path, result) in queued where self.cachedIcon(for: result) == nil && seen.insert(path).inserted {
+                    targets.append(result)
+                }
+            }
+            guard !targets.isEmpty else { return }
+            let gen = self.iconLoadGeneration
+            for result in targets {
+                let path = result.path
+                guard self.activeIconTasks[path] == nil else { continue }
+                let url = result.fileURL
+                self.activeIconTasks[path] = Task { @MainActor [weak self] in
+                    defer {
+                        if let self, self.iconLoadGeneration == gen {
+                            self.activeIconTasks.removeValue(forKey: path)
+                        }
+                    }
+                    do {
+                        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 48, height: 48),
+                                                                   scale: 2, representationTypes: .icon)
+                        let generator = QLThumbnailGenerator.shared
+                        let representation = try await withTaskCancellationHandler {
+                            try Task.checkCancellation()
+                            return try await generator.generateBestRepresentation(for: request)
+                        } onCancel: {
+                            generator.cancel(request)
+                        }
+                        guard !Task.isCancelled, let self, self.isShown, self.iconLoadGeneration == gen else { return }
+                        let image = representation.nsImage
+                        self.iconCache.setObject(image, forKey: path as NSString, cost: 48 * 48 * 16)
+                        self.coalesceIconUpdate()
+                    } catch {}
+                }
+            }
+        }
+        iconLoadTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+    }
+
+    private func cancelPendingIcons() {
+        iconLoadGeneration &+= 1
+        iconLoadTimer?.cancel()
+        iconLoadTimer = nil
+        iconUpdateFlushWork?.cancel()
+        iconUpdateFlushWork = nil
+        pendingIconFiles.removeAll(keepingCapacity: true)
+        for task in activeIconTasks.values { task.cancel() }
+        activeIconTasks.removeAll(keepingCapacity: true)
+    }
+
+    /// 兼容需要直接 async 获取图标的调用方。
     func loadIcon(for result: FileSearchResult) async -> NSImage? {
         if let image = cachedIcon(for: result) { return image }
         do {
-            // 连续补字时避免为很快就要消失的中间结果成批请求图标。
-            // 已经停下时仍按原有的滚动节奏加载。
             var wait = max(0.065, lastInput + 0.20 - ProcessInfo.processInfo.systemUptime)
             repeat {
                 try await Task.sleep(for: .seconds(wait))
                 try Task.checkCancellation()
                 guard isShown else { return nil }
-                // 文件仍在同一位置时，SwiftUI 不会重启 task，也要等这一轮连续输入结束。
                 wait = lastInput + 0.20 - ProcessInfo.processInfo.systemUptime
             } while wait > 0
             let request = QLThumbnailGenerator.Request(fileAt: result.fileURL, size: CGSize(width: 48, height: 48),
@@ -3267,14 +3463,12 @@ struct FileSearchView: View {
             searchHeader
             if expanded {
                 Divider()
-                expandedBody
-                Divider()
-                expandedFooter
+                expandedBodyWithFooter
             } else {
                 let layout = model.compactLayout
                 if layout.visible.fileTypes > 0 {
                     let interactive = layout.target.fileTypes > 0 && layout.fileTypesOpacity == 1
-                    FileSearchTypeCapsule(model: model, options: model.panelOptions)
+                    FileSearchTypeCapsule(model: model, options: model.panelOptions).equatable()
                         .padding(.top, Self.gap)
                         .opacity(layout.fileTypesOpacity)
                         .allowsHitTesting(interactive)
@@ -3515,15 +3709,16 @@ struct FileSearchView: View {
                                 inFolder: !model.includesSystemFeatures, presentation: scopePresentation) { scope in
                         model.scope = scope
                         model.focusSearch()
-                    }
+                    }.equatable()
                     .padding(.leading, expanded ? 0 : 8)
                 }
                 if showsFileTools {
                     Divider().frame(height: 18).padding(.horizontal, tight ? 1 : 2)
                     FileSearchHeaderTools(model: model, showsInspector: showsInspectorTool, tight: tight,
+                                          isRenaming: model.isRenaming,
                                           visible: model.showsPanelFilters, hasFilters: model.hasPanelFilters,
                                           galleryAvailable: model.canUseGalleryView, isGallery: model.expandedViewMode == .gallery,
-                                          inspectorActive: model.showsContentInspector, order: model.panelOptions.order)
+                                          inspectorActive: model.showsContentInspector, order: model.panelOptions.order).equatable()
                 }
                 panelToggle
             }
@@ -3534,7 +3729,7 @@ struct FileSearchView: View {
         .frame(height: height)
     }
 
-    private var expandedBody: some View {
+    private var expandedBodyWithFooter: some View {
         GeometryReader { geometry in
             let wide = geometry.size.width >= Self.sidebarBreakpoint
             let top = model.filtersOnTop || !wide
@@ -3547,12 +3742,12 @@ struct FileSearchView: View {
             let inspectorWidth = min(330, max(250, geometry.size.width * 0.34))
             VStack(spacing: 0) {
                 if showsFilters && top {
-                    FileSearchPanelControls(model: model, onTop: true, canShowSidebar: wide)
+                    FileSearchPanelControls(model: model, onTop: true, canShowSidebar: wide).equatable()
                     Divider()
                 }
                 HStack(spacing: 0) {
                     if showsFilters && !top {
-                        FileSearchPanelControls(model: model, onTop: false, canShowSidebar: true)
+                        FileSearchPanelControls(model: model, onTop: false, canShowSidebar: true).equatable()
                             .frame(width: Self.sidebarWidth)
                         Divider()
                     }
@@ -3563,6 +3758,13 @@ struct FileSearchView: View {
                             .frame(width: inspectorWidth)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                FileSearchFooter(model: model, contentIndex: contentIndex, availableWidth: max(0, geometry.size.width - 38))
+                    .equatable()
+                    .padding(.leading, 12)
+                    .padding(.trailing, 26)
+                    .frame(height: Self.footerHeight)
             }
         }
     }
@@ -3570,22 +3772,31 @@ struct FileSearchView: View {
     @ViewBuilder private var searchBody: some View {
         if model.isPreviewing, let result = model.selectedResult {
             FileQuickLook(model: model, result: result)
-        } else if !model.rows.isEmpty {
+        } else if model.isExpanded {
+            // 展开模式下保持列头与 NSScrollView 结构常驻，0→60 行切换时不再销毁重建列表容器。
             GeometryReader { geometry in
-                if model.isGalleryViewActive {
+                if !model.rows.isEmpty && model.isGalleryViewActive {
                     FileSearchGalleryView(model: model, viewportWidth: geometry.size.width)
                 } else {
-                    resultList(compact: geometry.size.width < (model.isExpanded ? 760 : 500), viewportHeight: geometry.size.height,
-                               fileColumns: fileColumns(for: geometry.size.width))
+                    let columns = fileColumns(for: geometry.size.width)
+                    ZStack(alignment: .top) {
+                        resultList(compact: geometry.size.width < 760,
+                                   viewportWidth: geometry.size.width,
+                                   viewportHeight: geometry.size.height,
+                                   fileColumns: columns)
+                        if model.rows.isEmpty {
+                            status
+                                .padding(.top, columns.showsFolder ? FileResultColumns.headerHeight : 0)
+                        }
+                    }
                 }
             }
-        } else if model.isExpanded {
+        } else if !model.rows.isEmpty {
             GeometryReader { geometry in
-                VStack(spacing: 0) {
-                    let columns = fileColumns(for: geometry.size.width)
-                    if columns.showsFolder { columnHeaders(columns) }
-                    status
-                }
+                resultList(compact: geometry.size.width < 500,
+                           viewportWidth: geometry.size.width,
+                           viewportHeight: geometry.size.height,
+                           fileColumns: .none)
             }
         } else if model.showsStatus {
             status
@@ -3639,7 +3850,7 @@ struct FileSearchView: View {
     }
     private enum ListAnchor: Hashable { case top, row(Int) }
 
-    private func resultList(compact: Bool, viewportHeight: CGFloat, fileColumns: FileResultColumns) -> some View {
+    private func resultList(compact: Bool, viewportWidth: CGFloat, viewportHeight: CGFloat, fileColumns: FileResultColumns) -> some View {
         let expanded = model.isExpanded
         let listHeight = viewportHeight - (fileColumns.showsFolder ? FileResultColumns.headerHeight : 0)
         return VStack(spacing: 0) {
@@ -3686,7 +3897,7 @@ struct FileSearchView: View {
                             .id(ListAnchor.row(position))
                         }
                         if expanded && model.hasMoreResults {
-                            FileSearchLoadMoreSentinel(model: model)
+                            FileSearchLoadMoreSentinel(model: model, isLoadingResults: model.isLoadingResults)
                                 .id(model.rows.count)
                         }
                     }
@@ -3721,7 +3932,8 @@ struct FileSearchView: View {
             }
             if !expanded {
                 Divider().opacity(0.6)
-                adaptiveResultFooter
+                FileSearchFooter(model: model, contentIndex: contentIndex, availableWidth: max(0, viewportWidth - 24))
+                    .equatable()
                     .padding(.horizontal, 12)
                     .frame(height: Self.footerHeight)
             }
@@ -3733,17 +3945,6 @@ struct FileSearchView: View {
             if !expanded { card.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5).allowsHitTesting(false) }
         }
         .shadow(color: .black.opacity(expanded ? 0 : 0.25), radius: 10, y: 4)
-    }
-
-    private var expandedFooter: some View {
-        adaptiveResultFooter
-            .padding(.leading, 12)
-            .padding(.trailing, 26)
-            .frame(height: Self.footerHeight)
-    }
-
-    private var adaptiveResultFooter: some View {
-        FileSearchFooter(model: model, contentIndex: contentIndex)
     }
 
     private func fileRow(_ result: FileSearchResult, position: Int, compact: Bool, columns: FileResultColumns) -> some View {
@@ -3901,10 +4102,11 @@ private func searchButton(_ title: String, key: String?, symbol: String, showKey
 }
 
 /// 排序菜单与工具栏只随显示选项变化，不随每次文件名命中重新创建。
-private struct FileSearchHeaderTools: View {
+private struct FileSearchHeaderTools: View, Equatable {
     let model: FileSearchModel
     let showsInspector: Bool
     let tight: Bool
+    let isRenaming: Bool
     let visible: Bool
     let hasFilters: Bool
     let galleryAvailable: Bool
@@ -3912,10 +4114,17 @@ private struct FileSearchHeaderTools: View {
     let inspectorActive: Bool
     let order: FileSearchOrder
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.showsInspector == rhs.showsInspector && lhs.tight == rhs.tight
+            && lhs.isRenaming == rhs.isRenaming && lhs.visible == rhs.visible && lhs.hasFilters == rhs.hasFilters
+            && lhs.galleryAvailable == rhs.galleryAvailable && lhs.isGallery == rhs.isGallery
+            && lhs.inspectorActive == rhs.inspectorActive && lhs.order == rhs.order
+    }
+
     var body: some View {
         let title = visible ? L("隐藏筛选") : L("显示筛选")
         return HStack(spacing: tight ? 2 : 4) {
-            FileSearchSyntaxButton(model: model)
+            FileSearchSyntaxButton(isRenaming: isRenaming, action: model.onShowSyntaxMenu).equatable()
             if galleryAvailable {
                 let modeHelp = isGallery ? L("切换到列表视图（⌘1）") : L("切换到图片画廊视图（⌘2）")
                 Button {
@@ -3977,10 +4186,11 @@ private struct FileSearchHeaderTools: View {
     }
 }
 
-/// 三种宽度的按钮只依赖选中项的操作和面板状态。输入和高亮变化不必逐次重新测量。
-private struct FileSearchFooter: View {
+/// 页脚按容器宽度确定性选择展示密度，避免 ViewThatFits 每次更新重复测量三套完整按钮树。
+private struct FileSearchFooter: View, Equatable {
     let model: FileSearchModel
     let contentIndex: ContentIndex
+    let availableWidth: CGFloat
     private let count: Int
     private let hasFile: Bool
     private let folderResult: FileSearchResult?
@@ -4000,9 +4210,27 @@ private struct FileSearchFooter: View {
     private let hasDeferredRefresh: Bool
     private let statusNotice: String?
 
-    init(model: FileSearchModel, contentIndex: ContentIndex) {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.contentIndex === rhs.contentIndex
+            && Int(lhs.availableWidth / 16) == Int(rhs.availableWidth / 16)
+            && lhs.count == rhs.count && lhs.hasFile == rhs.hasFile
+            && lhs.folderResult?.path == rhs.folderResult?.path
+            && lhs.projectPath == rhs.projectPath && lhs.canCollapse == rhs.canCollapse
+            && lhs.searchesContent == rhs.searchesContent && lhs.hasMultipleScopes == rhs.hasMultipleScopes
+            && lhs.inFolder == rhs.inFolder && lhs.hasMoreResults == rhs.hasMoreResults
+            && lhs.isPreviewing == rhs.isPreviewing && lhs.isLoadingMore == rhs.isLoadingMore
+            && lhs.isLoadingResults == rhs.isLoadingResults && lhs.isExpanded == rhs.isExpanded
+            && lhs.canShowResultMenu == rhs.canShowResultMenu && lhs.showsPinnedFolders == rhs.showsPinnedFolders
+            && lhs.inFileDialog == rhs.inFileDialog && lhs.hasDeferredRefresh == rhs.hasDeferredRefresh
+            && lhs.statusNotice == rhs.statusNotice
+    }
+
+    init(model: FileSearchModel, contentIndex: ContentIndex, availableWidth: CGFloat) {
         self.model = model
         self.contentIndex = contentIndex
+        self.availableWidth = availableWidth
         count = model.rows.count
         let selected = model.selectedResult
         hasFile = selected != nil
@@ -4027,12 +4255,19 @@ private struct FileSearchFooter: View {
 
     private enum FooterDensity: Equatable { case detailed, compact, icons }
 
+    private var density: FooterDensity {
+        guard !dynamicTypeSize.isAccessibilitySize && dynamicTypeSize < .xxLarge else { return .icons }
+        let typeExtra: CGFloat = dynamicTypeSize >= .xLarge ? 100 : 0
+        let extra: CGFloat = (folderResult != nil ? 96 : 0) + (hasDeferredRefresh ? 110 : 0) + typeExtra
+        let detailedMin: CGFloat = (isExpanded ? 820 : 600) + extra
+        let compactMin: CGFloat = (isExpanded ? 540 : 420) + extra
+        if availableWidth >= detailedMin { return .detailed }
+        if availableWidth >= compactMin { return .compact }
+        return .icons
+    }
+
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            resultFooter(density: .detailed)
-            resultFooter(density: .compact)
-            resultFooter(density: .icons)
-        }
+        resultFooter(density: density)
     }
 
     private func pageControls(iconOnly: Bool) -> some View {
@@ -4206,9 +4441,11 @@ private struct FileSearchEmptyStatus: View {
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 10) {
-                if model.waitingForNames || model.searchingContent {
+                if (model.waitingForNames && model.showsSearchingSpinner) || model.searchingContent {
                     ProgressView().controlSize(.small)
                     Text(L("正在搜索…"))
+                } else if model.waitingForNames {
+                    Color.clear.frame(height: 1)
                 } else if model.needsLongerQuery || (model.effectiveScope == .contents && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                     Image(systemName: "text.magnifyingglass").foregroundStyle(.tertiary)
                     Text(model.hasOnlyFileFilters || model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -4345,7 +4582,8 @@ private final class LoadMoreSentinelState: ObservableObject {
 }
 
 struct FileSearchLoadMoreSentinel: View {
-    @ObservedObject var model: FileSearchModel
+    let model: FileSearchModel
+    let isLoadingResults: Bool
     @StateObject private var state = LoadMoreSentinelState()
 
     var body: some View {
@@ -4358,7 +4596,7 @@ struct FileSearchLoadMoreSentinel: View {
             .onDisappear {
                 state.visible = false
             }
-            .onChange(of: model.isLoadingResults) { wasLoading, loading in
+            .onChange(of: isLoadingResults) { wasLoading, loading in
                 if wasLoading && !loading && state.visible {
                     model.approachLastRow()
                 }
@@ -4366,29 +4604,29 @@ struct FileSearchLoadMoreSentinel: View {
     }
 }
 
-/// 单行异步图标：先用零磁盘 I/O 的类型图标占位，后台取真实图标后只刷新这一格。
-@MainActor
-private final class FileIconLoader: ObservableObject {
-    @Published private var loaded: (path: String, image: NSImage)?
-    func image(for path: String) -> NSImage? { loaded?.path == path ? loaded?.image : nil }
-    func load(model: FileSearchModel, result: FileSearchResult) async {
-        let resolved = await model.loadIcon(for: result)
-        guard !Task.isCancelled else { return }
-        loaded = resolved.map { (result.path, $0) }
-    }
+/// 纯 SwiftUI 图标视图：零 NSView、零每行 @StateObject、零每行 .task；输入停顿后由 model 批量拉取真实缩略图并通知更新。
+private final class FileIconUpdates: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
 }
 
 struct FileResultIcon: View {
     let model: FileSearchModel
     let result: FileSearchResult
     let size: CGFloat
-    @StateObject private var loader = FileIconLoader()
+    @ObservedObject private var updates: FileIconUpdates
+
+    init(model: FileSearchModel, result: FileSearchResult, size: CGFloat) {
+        self.model = model
+        self.result = result
+        self.size = size
+        updates = model.iconUpdates
+    }
 
     var body: some View {
-        Image(nsImage: loader.image(for: result.path) ?? model.cachedIcon(for: result) ?? model.placeholderIcon(for: result))
+        Image(nsImage: model.icon(for: result))
             .resizable()
             .frame(width: size, height: size)
-            .task(id: result.path) { await loader.load(model: model, result: result) }
+            .onAppear { model.requestIcon(for: result) }
     }
 }
 
@@ -4430,8 +4668,8 @@ private struct FileResultLine: NSViewRepresentable {
     func makeNSView(context: Context) -> FileResultLineView { FileResultLineView() }
 
     func updateNSView(_ view: FileResultLineView, context: Context) {
-        let highlights = model.nameHighlightRanges(for: result).map { NSRange($0, in: result.name) }
-        let color = expanded ? NSColor(TextHighlight.highlightColor(for: colorScheme, selected: selected)) : .labelColor
+        let highlights = model.nameHighlightNSRanges(for: result)
+        let color = expanded ? TextHighlight.highlightNSColor(for: colorScheme, selected: selected) : .labelColor
         view.update(name: result.name, highlights: highlights, color: color, folder: folder, layout: layout)
     }
 
@@ -4855,14 +5093,19 @@ struct ContextMenuArea: NSViewRepresentable {
 }
 
 /// 搜索框右边的范围选择器。
-private struct ScopePicker: View {
-    enum Presentation { case fullTitles, shortTitles, icons, menu }
+private struct ScopePicker: View, Equatable {
+    enum Presentation: Equatable { case fullTitles, shortTitles, icons, menu }
 
     let selection: FileSearchScope
     let scopes: [FileSearchScope]
     let inFolder: Bool
     let presentation: Presentation
     let choose: (FileSearchScope) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.selection == rhs.selection && lhs.scopes == rhs.scopes
+            && lhs.inFolder == rhs.inFolder && lhs.presentation == rhs.presentation
+    }
 
     var body: some View {
         if presentation == .menu {

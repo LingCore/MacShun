@@ -40,19 +40,64 @@ enum FileSearchOrder: String, CaseIterable, Codable {
 
     var ordersByFolder: Bool { self == .folder || self == .folderDescending }
 
-    /// 文件或目录名的公共前缀后，若首先不同的是一段十进制序号，数值就能决定顺序。
+    /// 启动时校验当前 Locale 是否遵守标准 ASCII 字母单调递增且无常见双字母合字，确保 UTF-8 快速自然排序与系统 100% 一致。
+    static let standardLatinASCIIOrder: Bool = {
+        for b in UInt8(0x61)..<UInt8(0x7A) {
+            let s1 = String(UnicodeScalar(b))
+            let s2 = String(UnicodeScalar(b + 1))
+            if s1.localizedStandardCompare(s2) != .orderedAscending { return false }
+        }
+        let checks = [("aa", "ab"), ("ch", "ci"), ("cs", "ct"), ("dz", "e"), ("ij", "ik"), ("ll", "lm"), ("ng", "nh"), ("ss", "st")]
+        for (a, b) in checks where a.localizedStandardCompare(b) != .orderedAscending { return false }
+        return true
+    }()
+
+    /// 验证两个首字符在当前 Locale 下是否具备严格分离的主排序权重（任意后续后缀都不会翻转顺序）。
+    static func primaryOrder(_ a: String, _ b: String) -> ComparisonResult? {
+        let r1 = (a + " ").localizedStandardCompare(b + "z")
+        let r2 = (a + "z").localizedStandardCompare(b + " ")
+        guard r1 != .orderedSame, r1 == r2 else { return nil }
+        let r3 = (a + " ").localizedStandardCompare(b + "\u{9FA5}")
+        let r4 = (a + "\u{9FA5}").localizedStandardCompare(b + " ")
+        guard r3 == r1, r4 == r1 else { return nil }
+        return r1
+    }
+
+    /// 文件或目录名的公共前缀后，若首先不同的是一段十进制序号或不同 ASCII 字母，直接决定顺序而不分配 String / 调 ICU。
     /// 位数超限、前导零产生的同值序号、非 ASCII 边界等仍交给系统的自然排序。
     static func naturalOrder(_ lhs: String, _ rhs: String) -> ComparisonResult {
         let fast = lhs.utf8.withContiguousStorageIfAvailable { a in
-            rhs.utf8.withContiguousStorageIfAvailable { b in numberOrder(a, b) } ?? nil
+            rhs.utf8.withContiguousStorageIfAvailable { b in naturalOrderUTF8(a, b) } ?? nil
         }
         return fast.flatMap { $0 } ?? lhs.localizedStandardCompare(rhs)
     }
 
-    private static func numberOrder(_ a: UnsafeBufferPointer<UInt8>, _ b: UnsafeBufferPointer<UInt8>) -> ComparisonResult? {
+    /// 直接在 UTF-8 字节切片上执行快速自然排序；无法 100% 确定时返回 nil，交由 localizedStandardCompare 兜底。
+    static func naturalOrderUTF8(_ a: UnsafeBufferPointer<UInt8>, _ b: UnsafeBufferPointer<UInt8>) -> ComparisonResult? {
         let end = min(a.count, b.count)
         var i = 0
         while i < end && a[i] == b[i] { i += 1 }
+        if i == end {
+            return a.count == b.count ? .orderedSame : (a.count < b.count ? .orderedAscending : .orderedDescending)
+        }
+        // 1. 不同 ASCII 字母（排除前导数字及后续组合符）直接比较折叠字母顺序。
+        if standardLatinASCIIOrder {
+            let ca = a[i], cb = b[i]
+            let fa = (ca >= 0x41 && ca <= 0x5A) ? (ca | 0x20) : ca
+            let fb = (cb >= 0x41 && cb <= 0x5A) ? (cb | 0x20) : cb
+            if fa >= 0x61 && fa <= 0x7A && fb >= 0x61 && fb <= 0x7A && fa != fb,
+               (i == 0 || a[i - 1] < 128),
+               (i + 1 >= a.count || a[i + 1] < 128),
+               (i + 1 >= b.count || b[i + 1] < 128) {
+                return fa < fb ? .orderedAscending : .orderedDescending
+            }
+        }
+        // 2. 十进制序号快速比较。
+        return numberOrder(a, b, firstDiff: i)
+    }
+
+    private static func numberOrder(_ a: UnsafeBufferPointer<UInt8>, _ b: UnsafeBufferPointer<UInt8>, firstDiff i: Int) -> ComparisonResult? {
+        let end = min(a.count, b.count)
         var start = i
         while start > 0 && a[start - 1] &- 48 < 10 { start -= 1 }
         guard start < end, a[start] &- 48 < 10, b[start] &- 48 < 10,
@@ -147,10 +192,45 @@ enum FileSearchKind: String, CaseIterable, Codable {
     private static let archiveExtensions: Set<String> = ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "dmg"]
     private static let codeExtensions = ContentExtractor.textExtensions.subtracting(documentExtensions)
 
+    private static let packedExtensionsByKind: [FileSearchKind: Set<UInt64>] = {
+        var table: [FileSearchKind: Set<UInt64>] = [:]
+        for kind in FileSearchKind.allCases {
+            var packed = Set<UInt64>()
+            for ext in kind.extensions where ext.utf8.count <= 8 {
+                packed.insert(ext.utf8.reduce(0) { ($0 << 8) | UInt64($1) })
+            }
+            table[kind] = packed
+        }
+        return table
+    }()
+
     func accepts(_ path: String, isFolder: Bool) -> Bool {
         if self == .any { return true }
         if isFolder { return self == .folders }
         return extensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    /// 直接在文件名 UTF-8 字节上判断类型，避免为筛选每个候选分配完整路径 String。
+    func acceptsUTF8(_ name: UnsafeBufferPointer<UInt8>, extLength: Int, isFolder: Bool) -> Bool {
+        if self == .any { return true }
+        if isFolder { return self == .folders }
+        guard extLength > 0, extLength < name.count else { return false }
+        let start = name.count - extLength
+        if extLength <= 8 {
+            var packed: UInt64 = 0
+            for i in start..<name.count {
+                let b = name[i]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                packed = (packed << 8) | UInt64(lb)
+            }
+            return Self.packedExtensionsByKind[self]?.contains(packed) == true
+        }
+        var lower = [UInt8](repeating: 0, count: extLength)
+        for i in 0..<extLength {
+            let b = name[start + i]
+            lower[i] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+        }
+        return extensions.contains(String(decoding: lower, as: UTF8.self))
     }
 
     var extensions: Set<String> {
@@ -339,6 +419,12 @@ struct FileSearchOptions: Equatable, Codable {
 
     func acceptsKind(_ path: String, isFolder: Bool) -> Bool {
         kinds.isEmpty || kinds.contains { $0.accepts(path, isFolder: isFolder) }
+    }
+
+    func acceptsKindUTF8(_ name: UnsafeBufferPointer<UInt8>, extLength: Int, isDirectory: Bool) -> Bool {
+        guard !kinds.isEmpty else { return true }
+        let isFolder = isDirectory && !(name.count > 4 && FileMatcher.asciiFoldedSuffixEqual(name, suffix: FileMatcher.appSuffixBytes))
+        return kinds.contains { $0.acceptsUTF8(name, extLength: extLength, isFolder: isFolder) }
     }
 
     func accepts(_ metadata: FileSearchMetadata?, since: Double?) -> Bool {

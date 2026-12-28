@@ -17,42 +17,10 @@ enum TextHighlight {
         terms: [String],
         includePinyin: Bool = false
     ) -> [Range<String.Index>] {
-        guard !text.isEmpty else { return [] }
-        let cleanTerms = terms
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !cleanTerms.isEmpty else { return [] }
-
-        let chars = Array(text)
+        guard !text.isEmpty, !terms.isEmpty else { return [] }
+        let (chars, merged) = matchedSpans(in: text, terms: terms, includePinyin: includePinyin)
+        guard !merged.isEmpty else { return [] }
         let n = chars.count
-        let ordered = cleanTerms.sorted { $0.count > $1.count }
-        var marked: [(start: Int, end: Int)] = []
-        var pinyinTokens: [String] = []
-
-        for term in ordered {
-            if let span = placeToMark(in: chars, word: term, marked: marked) {
-                marked.append(span)
-            } else if includePinyin {
-                pinyinTokens.append(term)
-            }
-        }
-
-        if includePinyin, !pinyinTokens.isEmpty, chars.contains(where: Pinyin.isHan) {
-            let limit = min(n, PinyinIndex.maxIndexedCharacters)
-            let prefixChars = Array(chars.prefix(limit))
-            let syllables = Pinyin.syllables(of: prefixChars)
-            for token in pinyinTokens {
-                let compact = token.lowercased().filter { !$0.isWhitespace }
-                guard !compact.isEmpty, compact.utf8.allSatisfy({ $0 < 0x80 }) else { continue }
-                if let span = pinyinSpan(query: Array(compact), syllables: syllables, chars: prefixChars, marked: marked) {
-                    marked.append(span)
-                }
-            }
-        }
-
-        guard !marked.isEmpty else { return [] }
-        let merged = mergeSpans(marked)
-        // 一次线性扫描把字符偏移映射到 String.Index，避免重复 O(n) 偏移计算。
         var indices: [String.Index] = []
         indices.reserveCapacity(n + 1)
         var cursor = text.startIndex
@@ -67,6 +35,77 @@ enum TextHighlight {
         }
     }
 
+    /// 直接输出 UTF-16 `NSRange`，供 AppKit 列表文字视图零二次扫描使用。
+    static func utf16Ranges(
+        in text: String,
+        terms: [String],
+        includePinyin: Bool = false
+    ) -> [NSRange] {
+        guard !text.isEmpty, !terms.isEmpty else { return [] }
+        let (chars, merged) = matchedSpans(in: text, terms: terms, includePinyin: includePinyin)
+        guard !merged.isEmpty else { return [] }
+        var utf16Offsets: [Int] = []
+        utf16Offsets.reserveCapacity(chars.count + 1)
+        var pos = 0
+        utf16Offsets.append(0)
+        for ch in chars {
+            pos += ch.utf16.count
+            utf16Offsets.append(pos)
+        }
+        return merged.compactMap { span in
+            guard span.start >= 0, span.end <= chars.count, span.start < span.end else { return nil }
+            let loc = utf16Offsets[span.start]
+            let len = utf16Offsets[span.end] - loc
+            return len > 0 ? NSRange(location: loc, length: len) : nil
+        }
+    }
+
+    private static func matchedSpans(
+        in text: String,
+        terms: [String],
+        includePinyin: Bool
+    ) -> (chars: [Character], merged: [(start: Int, end: Int)]) {
+        var cleanTerms: [String] = []
+        cleanTerms.reserveCapacity(terms.count)
+        for term in terms {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { cleanTerms.append(trimmed) }
+        }
+        guard !cleanTerms.isEmpty else { return ([], []) }
+
+        let chars = Array(text)
+        let n = chars.count
+        let folded = chars.map { foldSingle($0) }
+        let ordered = cleanTerms.count > 1 ? cleanTerms.sorted { $0.count > $1.count } : cleanTerms
+        var marked: [(start: Int, end: Int)] = []
+        var pinyinTokens: [String] = []
+
+        for term in ordered {
+            if let span = placeToMark(in: chars, folded: folded, word: term, marked: marked) {
+                marked.append(span)
+            } else if includePinyin {
+                pinyinTokens.append(term)
+            }
+        }
+
+        if includePinyin, !pinyinTokens.isEmpty, chars.contains(where: Pinyin.isHan) {
+            let limit = min(n, PinyinIndex.maxIndexedCharacters)
+            let prefixChars = limit == n ? chars : Array(chars.prefix(limit))
+            let syllables = Pinyin.syllables(of: prefixChars)
+            let sylChars = syllables.map { Array($0) }
+            for token in pinyinTokens {
+                let compact = token.lowercased().filter { !$0.isWhitespace }
+                guard !compact.isEmpty, compact.utf8.allSatisfy({ $0 < 0x80 }) else { continue }
+                if let span = pinyinSpan(query: Array(compact), sylChars: sylChars, chars: prefixChars, marked: marked) {
+                    marked.append(span)
+                }
+            }
+        }
+
+        guard !marked.isEmpty else { return (chars, []) }
+        return (chars, mergeSpans(marked))
+    }
+
     /// 返回 `terms` 中没有在 `text` 里直接（或按拼音）命中的词，供路径列只高亮缺失词。
     static func unmatchedTerms(
         in text: String,
@@ -75,37 +114,85 @@ enum TextHighlight {
     ) -> [String] {
         guard !terms.isEmpty else { return [] }
         let chars = Array(text)
+        let folded = chars.map { foldSingle($0) }
         let hasHan = includePinyin && chars.contains(where: Pinyin.isHan)
-        let prefixChars = hasHan ? Array(chars.prefix(PinyinIndex.maxIndexedCharacters)) : []
-        let syllables = hasHan ? Pinyin.syllables(of: prefixChars) : []
+        var sylChars: [[Character]]?
+        var prefixChars: [Character] = []
         return terms.filter { term in
             let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return false }
-            if placeToMark(in: chars, word: clean, marked: []) != nil { return false }
+            if placeToMark(in: chars, folded: folded, word: clean, marked: []) != nil { return false }
             if hasHan {
                 let compact = clean.lowercased().filter { !$0.isWhitespace }
-                if !compact.isEmpty, compact.utf8.allSatisfy({ $0 < 0x80 }),
-                   pinyinSpan(query: Array(compact), syllables: syllables, chars: prefixChars, marked: []) != nil {
-                    return false
+                if !compact.isEmpty, compact.utf8.allSatisfy({ $0 < 0x80 }) {
+                    if sylChars == nil {
+                        prefixChars = chars.count <= PinyinIndex.maxIndexedCharacters ? chars : Array(chars.prefix(PinyinIndex.maxIndexedCharacters))
+                        sylChars = Pinyin.syllables(of: prefixChars).map { Array($0) }
+                    }
+                    if pinyinSpan(query: Array(compact), sylChars: sylChars!, chars: prefixChars, marked: []) != nil {
+                        return false
+                    }
                 }
             }
             return true
         }
     }
 
-    /// 深浅主题自适应的高亮色：从系统强调色派生，保留用户的系统强调色与对比度设置，同时在深色模式与选中行保持清晰可读。
-    static func highlightColor(for colorScheme: ColorScheme, selected: Bool = false) -> Color {
-        guard colorScheme == .dark || selected else { return .accentColor }
-        let appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+    private struct HighlightColorCacheKey: Equatable {
+        let dark: Bool
+        let selected: Bool
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+        let a: CGFloat
+    }
+    private static let highlightColorCache = Locked<[(key: HighlightColorCacheKey, color: NSColor)]>([])
+
+    /// 缓存解析后的高亮 NSColor，避免每行每次重绘都创建 NSAppearance 并执行颜色空间转换。
+    static func highlightNSColor(for colorScheme: ColorScheme, selected: Bool = false) -> NSColor {
+        let dark = colorScheme == .dark
+        guard dark || selected else { return .controlAccentColor }
+        guard let base = NSColor.controlAccentColor.usingColorSpace(.sRGB) else {
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            var resolved = NSColor.controlAccentColor
+            appearance?.performAsCurrentDrawingAppearance {
+                resolved = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.controlAccentColor
+            }
+            if dark {
+                let lift: CGFloat = selected ? 0.42 : 0.26
+                return resolved.blended(withFraction: lift, of: .white) ?? resolved
+            }
+            return resolved.blended(withFraction: 0.24, of: .black) ?? resolved
+        }
+        let key = HighlightColorCacheKey(dark: dark, selected: selected,
+                                         r: base.redComponent, g: base.greenComponent,
+                                         b: base.blueComponent, a: base.alphaComponent)
+        if let hit = highlightColorCache.withLock({ list in list.first { $0.key == key }?.color }) {
+            return hit
+        }
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         var resolved = NSColor.controlAccentColor
         appearance?.performAsCurrentDrawingAppearance {
             resolved = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.controlAccentColor
         }
-        if colorScheme == .dark {
+        let finalColor: NSColor
+        if dark {
             let lift: CGFloat = selected ? 0.42 : 0.26
-            return Color(nsColor: resolved.blended(withFraction: lift, of: .white) ?? resolved)
+            finalColor = resolved.blended(withFraction: lift, of: .white) ?? resolved
+        } else {
+            finalColor = resolved.blended(withFraction: 0.22, of: .black) ?? resolved
         }
-        return Color(nsColor: resolved.blended(withFraction: 0.22, of: .black) ?? resolved)
+        highlightColorCache.update { list in
+            if list.count >= 8 { list.removeAll(keepingCapacity: true) }
+            list.append((key, finalColor))
+        }
+        return finalColor
+    }
+
+    /// 深浅主题自适应的高亮色：从系统强调色派生，保留用户的系统强调色与对比度设置，同时在深色模式与选中行保持清晰可读。
+    static func highlightColor(for colorScheme: ColorScheme, selected: Bool = false) -> Color {
+        guard colorScheme == .dark || selected else { return .accentColor }
+        return Color(nsColor: highlightNSColor(for: colorScheme, selected: selected))
     }
 
     /// 构造高亮后的 `AttributedString`。
@@ -201,6 +288,7 @@ enum TextHighlight {
 
     private static func placeToMark(
         in chars: [Character],
+        folded: [Character],
         word: String,
         marked: [(start: Int, end: Int)]
     ) -> (start: Int, end: Int)? {
@@ -208,7 +296,6 @@ enum TextHighlight {
         let wLen = foldedWord.count
         guard wLen > 0, wLen <= chars.count else { return nil }
 
-        let folded = chars.map { foldSingle($0) }
         let maxFurther = 16
         var first: (Int, Int)?
         var free: (Int, Int)?
@@ -249,33 +336,47 @@ enum TextHighlight {
     }
 
     private static func foldSingle(_ ch: Character) -> Character {
-        if let ascii = ch.asciiValue {
-            if ascii >= 65 && ascii <= 90 {
-                return Character(UnicodeScalar(ascii + 32))
+        if ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value {
+            if v < 0x80 {
+                if v >= 65 && v <= 90 {
+                    return Character(UnicodeScalar(v + 32)!)
+                }
+                return ch
             }
-            return ch
+            // 基本汉字与中文标点不存在大小写或变音符折叠，跳过昂贵的 ICU folding。
+            if (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF) || (v >= 0x3000 && v <= 0x303F) {
+                return ch
+            }
         }
         let s = String(ch).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
         return s.first ?? ch
     }
 
     private static func foldCharString(_ text: String) -> String {
-        if text.utf8.allSatisfy({ $0 < 0x80 }) {
+        var needsICU = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v < 0x80 || (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF) || (v >= 0x3000 && v <= 0x303F) {
+                continue
+            }
+            needsICU = true
+            break
+        }
+        if !needsICU {
             return text.lowercased()
         }
         return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
     }
 
-    /// 在 `syllables` 中找到最早且优先不与 `marked` 重叠的拼音连续字区间。
+    /// 在 `sylChars` 中找到最早且优先不与 `marked` 重叠的拼音连续字区间。
     private static func pinyinSpan(
         query: [Character],
-        syllables: [String],
+        sylChars: [[Character]],
         chars: [Character],
         marked: [(start: Int, end: Int)]
     ) -> (start: Int, end: Int)? {
         let qLen = query.count
-        guard qLen > 0, !syllables.isEmpty else { return nil }
-        let sylChars = syllables.map { Array($0) }
+        guard qLen > 0, !sylChars.isEmpty else { return nil }
         var fallback: (Int, Int)?
         var failed = Set<Int>()
 

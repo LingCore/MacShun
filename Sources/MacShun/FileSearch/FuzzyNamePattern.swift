@@ -6,10 +6,10 @@ import Foundation
 struct FuzzyNamePattern: Equatable {
     let excluded: Bool
     let requiredMask: UInt64
-    private let bytes: [UInt8]
-    private let characters: [Character]
+    private var bytes: [UInt8]
+    private var characters: [Character]
     private let ascii: Bool
-    private let prefixLengths: [UInt16]
+    private var prefixLengths: [UInt16]
 
     init?(_ token: String, excluded: Bool) {
         let word: Substring
@@ -43,15 +43,81 @@ struct FuzzyNamePattern: Equatable {
         prefixLengths = lengths
     }
 
+    func workerCopy() -> Self {
+        var copy = self
+        copy.bytes = bytes.withUnsafeBufferPointer { Array($0) }
+        copy.characters = characters.withUnsafeBufferPointer { Array($0) }
+        copy.prefixLengths = prefixLengths.withUnsafeBufferPointer { Array($0) }
+        return copy
+    }
+
     func score(_ name: UnsafeBufferPointer<UInt8>) -> Double? {
+        score(name, needsASCIIFold: false)
+    }
+
+    func score(_ name: UnsafeBufferPointer<UInt8>, needsASCIIFold: Bool) -> Double? {
         guard !bytes.isEmpty, name.count >= bytes.count else { return nil }
         if ascii {
-            // 字节顺序都对不上时也不可能匹配字符。只对可能命中的混合名称复核组合字符。
-            guard let result = match(name, pattern: bytes, mark: { _ in }) else { return nil }
+            // 字节顺序都对不上时也不可能匹配字符。在线折 ASCII 大小写，跳过额外预扫描与临时拷贝；
+            // 只对极少数真正命中的混合名称复核组合字符。
+            let result = needsASCIIFold
+                ? matchASCIIFolded(name)
+                : match(name, pattern: bytes, mark: { _ in })
+            guard let result else { return nil }
             if name.allSatisfy({ $0 < 128 }) { return result }
-        } else if !name.contains(bytes[0]) { return nil }
-        let input = Array(String(decoding: name, as: UTF8.self))
+        } else {
+            let b0 = bytes[0]
+            if needsASCIIFold && b0 >= 0x61 && b0 <= 0x7A {
+                if !name.contains(b0) && !name.contains(b0 ^ 0x20) { return nil }
+            } else if !name.contains(b0) {
+                return nil
+            }
+        }
+        let decoded = String(decoding: name, as: UTF8.self)
+        let input = Array(needsASCIIFold ? decoded.lowercased() : decoded)
         return input.withUnsafeBufferPointer { match($0, pattern: characters, mark: { _ in }) }
+    }
+
+    @inline(__always)
+    private func matchASCIIFolded(_ name: UnsafeBufferPointer<UInt8>) -> Double? {
+        let pCount = bytes.count
+        guard name.count >= pCount else { return nil }
+        var matched = 0
+        var target = bytes[0]
+        for end in 0..<name.count {
+            let raw = name[end]
+            let b = (raw >= 0x41 && raw <= 0x5A) ? (raw | 0x20) : raw
+            guard b == target else { continue }
+            matched += 1
+            if matched < pCount {
+                target = bytes[matched]
+                continue
+            }
+            let earliest = end + 1 - pCount
+            var run = 0
+            for i in earliest..<name.count {
+                let r = name[i]
+                let lb = (r >= 0x41 && r <= 0x5A) ? (r | 0x20) : r
+                while run > 0, lb != bytes[run] { run = Int(prefixLengths[run - 1]) }
+                if lb == bytes[run] { run += 1 }
+                if run == pCount {
+                    let start = i + 1 - run
+                    if name.count == run { return 28 }
+                    return start == 0 ? 24 : 20
+                }
+            }
+            for start in stride(from: end, through: 0, by: -1) {
+                let r = name[start]
+                let lb = (r >= 0x41 && r <= 0x5A) ? (r | 0x20) : r
+                guard lb == bytes[matched - 1] else { continue }
+                matched -= 1
+                if matched == 0 {
+                    let span = end - start + 1
+                    return 14 * Double(pCount) / Double(span) + 4 / Double(start + 1)
+                }
+            }
+        }
+        return nil
     }
 
     /// 在实际显示的原文上取范围。归一化后字符数改变时放弃标记，不能拿折叠后的索引切原文。

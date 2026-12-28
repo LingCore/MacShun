@@ -25,8 +25,36 @@ struct SystemFeatureQuery {
         verbStripped = stripped
     }
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        // 常见纯 ASCII 与基本汉字无需调用 ICU folding（无全角字符与变音符），大幅加快系统功能目录冷启动。
+        var fast = true
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            // 仅在纯 ASCII、BMP 汉字及常用中文标点（不含 々/〆/〇 与苏州码子）上走快路径；其余走系统折叠。
+            if v < 0x80 || (v >= 0x4E00 && v <= 0x9FFF)
+                || (v >= 0x3000 && v <= 0x3002) || (v >= 0x3008 && v <= 0x3011)
+                || (v >= 0xFF01 && v <= 0xFF0F) {
+                continue
+            }
+            fast = false
+            break
+        }
+        if fast {
+            var out = String.UnicodeScalarView()
+            out.reserveCapacity(text.unicodeScalars.count)
+            for scalar in text.unicodeScalars {
+                let v = scalar.value
+                if v >= 0x41 && v <= 0x5A {
+                    out.append(UnicodeScalar(v + 32)!)
+                } else if (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || (v >= 0x4E00 && v <= 0x9FFF) {
+                    out.append(scalar)
+                }
+            }
+            return String(out)
+        }
+        return text.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: posixLocale)
             .lowercased().filter { $0.isLetter || $0.isNumber }
     }
 

@@ -19,6 +19,7 @@ final class FileResultLineView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     private static let titleFont = NSFont.systemFont(ofSize: 14)
+    private static let titleHighlightFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
     private static let captionFont = NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .caption1).pointSize)
     private static let pathFont = NSFont.systemFont(ofSize: 11)
     private static let pathHeight = ceil(pathFont.ascender - pathFont.descender)
@@ -50,6 +51,16 @@ final class FileResultLineView: NSView {
     private static let dateAttributes = caption(numeric: true)
     private static let sizeAttributes = caption(numeric: true, alignment: .right)
 
+    /// 预热 CoreText 中英文字体与高亮字重回退表，消除冷启动首屏行绘制时的字体加载毛刺。
+    static func warmTextEngine() {
+        let probe = "\u{4E2D}\u{6587} sample-2026.pdf"
+        let sample = NSMutableAttributedString(string: probe, attributes: titleAttributes)
+        sample.addAttributes([.font: titleHighlightFont], range: NSRange(location: 0, length: 2))
+        _ = sample.boundingRect(with: NSSize(width: 400, height: 40), options: [.usesLineFragmentOrigin])
+        _ = ("~/Documents" as NSString).boundingRect(with: NSSize(width: 200, height: 20), options: [], attributes: folderAttributes)
+        _ = ("2026/01/01 12:00" as NSString).boundingRect(with: NSSize(width: 200, height: 20), options: [], attributes: dateAttributes)
+    }
+
     func update(name: String, highlights: [NSRange], color: NSColor, folder: String, layout: Layout) {
         let titleChanged = !title.string.utf8.elementsEqual(name.utf8) || self.highlights != highlights || highlightColor != color
         guard titleChanged || self.folder != folder || arrangement != layout else { return }
@@ -58,7 +69,7 @@ final class FileResultLineView: NSView {
             highlightColor = color
             let text = NSMutableAttributedString(string: name, attributes: Self.titleAttributes)
             for range in highlights {
-                text.addAttributes([.foregroundColor: color, .font: NSFont.systemFont(ofSize: Self.titleFont.pointSize, weight: .semibold)],
+                text.addAttributes([.foregroundColor: color, .font: Self.titleHighlightFont],
                                    range: range)
             }
             title = text

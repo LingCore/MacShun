@@ -109,31 +109,31 @@ enum LocalDirectoryReader {
         attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attributes.commonattr = common
         attributes.fileattr = file
-        let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 32 * 1024, alignment: 8)
-        defer { bytes.deallocate() }
-
-        while !isCancelled() {
-            let count = getattrlistbulk(fd, &attributes, bytes.baseAddress!, bytes.count, UInt64(FSOPT_PACK_INVAL_ATTRS))
-            if count <= 0 { return count == 0 }
-            var offset = 0
-            for index in 0..<count {
-                if index.isMultiple(of: 128), isCancelled() { return false }
-                guard bytes.count - offset >= fixedSize else { return false }
-                let size = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-                guard size >= fixedSize, size <= bytes.count - offset else { return false }
-                let record = UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + size)])
-                let mask = record.loadUnaligned(fromByteOffset: returnedOffset, as: attribute_set_t.self)
-                let error = record.loadUnaligned(fromByteOffset: errorOffset, as: UInt32.self)
-                guard error == 0, mask.commonattr & UInt32(ATTR_CMN_NAME) != 0 else { return false }
-                let ref = record.loadUnaligned(fromByteOffset: nameOffset, as: attrreference_t.self)
-                let start = nameOffset + Int(ref.attr_dataoffset)
-                let end = start + Int(ref.attr_length) - 1
-                let required = file != 0 && mask.fileattr & file != 0 ? fixedSize + MemoryLayout<off_t>.size : fixedSize
-                guard start >= required, end > start, end < size, record[end] == 0,
-                      visit(record, UnsafeRawBufferPointer(rebasing: record[start..<end]), mask) else { return false }
-                offset += size
+        // 使用 16KB 8 字节对齐栈临时缓冲替代每目录 32KB 堆分配，避免高频扫盘触发 libmalloc 大块锁争用与 mmap。
+        return withUnsafeTemporaryAllocation(byteCount: 16 * 1024, alignment: 8) { bytes in
+            while !isCancelled() {
+                let count = getattrlistbulk(fd, &attributes, bytes.baseAddress!, bytes.count, UInt64(FSOPT_PACK_INVAL_ATTRS))
+                if count <= 0 { return count == 0 }
+                var offset = 0
+                for index in 0..<count {
+                    if index.isMultiple(of: 128), isCancelled() { return false }
+                    guard bytes.count - offset >= fixedSize else { return false }
+                    let size = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                    guard size >= fixedSize, size <= bytes.count - offset else { return false }
+                    let record = UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + size)])
+                    let mask = record.loadUnaligned(fromByteOffset: returnedOffset, as: attribute_set_t.self)
+                    let error = record.loadUnaligned(fromByteOffset: errorOffset, as: UInt32.self)
+                    guard error == 0, mask.commonattr & UInt32(ATTR_CMN_NAME) != 0 else { return false }
+                    let ref = record.loadUnaligned(fromByteOffset: nameOffset, as: attrreference_t.self)
+                    let start = nameOffset + Int(ref.attr_dataoffset)
+                    let end = start + Int(ref.attr_length) - 1
+                    let required = file != 0 && mask.fileattr & file != 0 ? fixedSize + MemoryLayout<off_t>.size : fixedSize
+                    guard start >= required, end > start, end < size, record[end] == 0,
+                          visit(record, UnsafeRawBufferPointer(rebasing: record[start..<end]), mask) else { return false }
+                    offset += size
+                }
             }
+            return false
         }
-        return false
     }
 }

@@ -154,6 +154,7 @@ final class FileNameCache {
 /// 文件原地改写不一定改变名称快照，因此另由事件撤销，且从首次读取起最多复用两秒。
 final class FileAttributeCache {
     static let capacity = 65_536
+    private static let displayMetadataCapacity = 512
     private struct State {
         let version: IndexedFolders.Version
         let expires: ContinuousClock.Instant
@@ -161,6 +162,8 @@ final class FileAttributeCache {
         var folders: [String: [Int: FileSearchMetadata]] = [:]
         // 列表续页只复用上次已经显示的那段，和查询缓存共享数组存储。
         var displayed: ArraySlice<FileSearchResult> = []
+        // 按路径缓存最近展示行的 lstat 结果（含 nil），连续补字同行换位不再重复 lstat。
+        var displayByPath: [String: FileSearchMetadata?] = [:]
     }
 
     private let state = Locked<State?>(nil)
@@ -183,6 +186,27 @@ final class FileAttributeCache {
 
     func rememberPage(_ rows: ArraySlice<FileSearchResult>) {
         state.update { $0?.displayed = rows }
+    }
+
+    /// 批量快照读取展示行元数据缓存，避免在主循环里逐行加锁。
+    func snapshotDisplayMetadata() -> [String: FileSearchMetadata?] {
+        state.withLock { current in
+            guard let current, current.expires > .now else { return [:] }
+            return current.displayByPath
+        }
+    }
+
+    func storeDisplayMetadata(_ entries: [(String, FileSearchMetadata?)]) {
+        guard !entries.isEmpty else { return }
+        state.update { current in
+            guard current != nil else { return }
+            if (current!.displayByPath.count + entries.count) > Self.displayMetadataCapacity {
+                current!.displayByPath.removeAll(keepingCapacity: true)
+            }
+            for (path, value) in entries {
+                current!.displayByPath[path] = value
+            }
+        }
     }
 
     func attributes(in folder: String) -> [Int: FileSearchMetadata] {

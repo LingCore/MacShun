@@ -20,6 +20,11 @@ struct DirectoryStamp: Hashable {
         changedNanoseconds = info.st_ctimespec.tv_nsec
     }
 
+    /// 粗粒度时间戳文件系统（如 FAT32/exFAT/HFS+）纳秒位恒为 0，同秒内的增删无法仅凭目录指纹区分。
+    var hasSubsecondPrecision: Bool {
+        modifiedNanoseconds != 0 || changedNanoseconds != 0
+    }
+
     init?(path: String) {
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }

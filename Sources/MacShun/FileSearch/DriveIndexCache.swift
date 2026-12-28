@@ -101,11 +101,11 @@ final class DriveIndexCache {
 
     private static let magic: [UInt8] = [0x4D, 0x53, 0x44, 0x58] // "MSDX"
     /// 缓存格式与外接盘扫描规则版本。调整编码或外接盘过滤规则时递增即可让旧缓存自动失效。
-    private static let formatVersion: UInt32 = 1
+    private static let formatVersion: UInt32 = 2
     private static let maxHeaderBytes = 64 * 1024
     private static let chunkSize = 2 * 1024 * 1024
     private static let maxChunkBytes = 16 * 1024 * 1024
-    private static let encodedItemSize = 21
+    private static let encodedItemSize = 12
 
     let directory: URL
 
@@ -223,14 +223,17 @@ final class DriveIndexCache {
 
                 let fields = entries.serializedFields()
                 let relBytes = Array(relative.utf8)
-                let recordSize = 4 + relBytes.count + 4 + 8 + 1 + 4 + fields.bytes.count + 4 + fields.items.count * Self.encodedItemSize
+                let recordSize = 4 + relBytes.count + 4 + 8 * 4 + 4 + 4 + fields.bytes.count + 4 + fields.items.count * Self.encodedItemSize
                 try writer.ensureSpace(for: recordSize)
 
                 writer.appendUInt32(UInt32(relBytes.count))
                 writer.appendBytes(relBytes)
                 writer.appendUInt32(UInt32(fields.count))
                 writer.appendUInt64(fields.namePairs)
-                writer.appendUInt8(fields.hasPronunciations ? 1 : 0)
+                writer.appendUInt64(fields.literalCharMask)
+                writer.appendUInt64(fields.hanNameCharMask)
+                writer.appendUInt64(fields.extBloom)
+                writer.appendUInt32(fields.hanInitialAndFlag)
                 writer.appendUInt32(UInt32(fields.bytes.count))
                 // 单个目录也可能大于读端允许的一整块，在字节或记录边界分片。
                 if fields.bytes.count > Self.chunkSize {
@@ -247,17 +250,12 @@ final class DriveIndexCache {
                     if writer.buffer.count + Self.encodedItemSize > Self.chunkSize { try writer.flushChunk() }
                     if offset.isMultiple(of: 4096), isCancelled() { return false }
                     writer.appendUInt32(item.nameStart)
-                    writer.appendUInt32(item.lowerStart)
-                    writer.appendUInt32(item.pinyinStart)
                     writer.appendUInt16(item.nameLength)
                     writer.appendUInt16(item.lowerLength)
-                    // 保留 v1 磁盘布局，已经落盘的索引无需重新扫盘。
-                    let start = Int(item.lowerStart)
-                    let end = start + Int(item.lowerLength)
-                    let dot = fields.bytes[start..<end].lastIndex(of: 0x2E)
-                    writer.appendUInt16(dot.map { $0 > start ? UInt16($0 - start) : item.lowerLength } ?? item.lowerLength)
-                    writer.appendUInt16(item.pinyinLength)
-                    writer.appendUInt8(item.flags)
+                    writer.appendUInt8(item.extLength)
+                    writer.appendUInt8(item.extHash)
+                    writer.appendUInt8(item.attributes)
+                    writer.appendUInt8(item.rankedLength)
                 }
             }
             guard !isCancelled() else { return false }
@@ -312,7 +310,10 @@ final class DriveIndexCache {
                       let relBytes = try reader.readBytes(Int(relLen)),
                       let count = try reader.readUInt32(),
                       let namePairs = try reader.readUInt64(),
-                      let hasPronByte = try reader.readUInt8(),
+                      let literalCharMask = try reader.readUInt64(),
+                      let hanNameCharMask = try reader.readUInt64(),
+                      let extBloom = try reader.readUInt64(),
+                      let hanInitialAndFlag = try reader.readUInt32(),
                       let bytesLen = try reader.readUInt32(),
                       let rawBytes = try reader.readBytes(Int(bytesLen)),
                       let itemsLen = try reader.readUInt32(), itemsLen >= count, Int(itemsLen) <= 2 * Int(count),
@@ -333,31 +334,37 @@ final class DriveIndexCache {
                     var offset = reader.position
                     for _ in 0..<n {
                         let nameStart = rawItems.readUInt32LE(at: offset)
-                        let lowerStart = rawItems.readUInt32LE(at: offset + 4)
-                        let pinyinStart = rawItems.readUInt32LE(at: offset + 8)
-                        let nameLength = rawItems.readUInt16LE(at: offset + 12)
-                        let lowerLength = rawItems.readUInt16LE(at: offset + 14)
-                        let pinyinLength = rawItems.readUInt16LE(at: offset + 18)
-                        let flags = rawItems[offset + 20]
+                        let nameLength = rawItems.readUInt16LE(at: offset + 4)
+                        let lowerLength = rawItems.readUInt16LE(at: offset + 6)
+                        let extLength = rawItems[offset + 8]
+                        let extHash = rawItems[offset + 9]
+                        let attributes = rawItems[offset + 10]
+                        let rankedLength = rawItems[offset + 11]
                         offset += Self.encodedItemSize
 
-                        // 旧格式存有三个绝对位置。确认它们遵守顺序布局后才能省去后两个偏移。
-                        let separate = nameStart != lowerStart
-                        let end = Int(lowerStart) + Int(lowerLength)
+                        let separate = (attributes & FolderEntries.Item.separateLowerFlag) != 0
+                        let flags = attributes & 0x1F
                         let display = flags & FolderEntries.displayNameFlag != 0
                         let hasDisplay = flags & FolderEntries.hasDisplayNameFlag != 0
+                        let nextStart = Int(nameStart) + Int(nameLength) + (separate ? Int(lowerLength) : 0)
                         guard Int(nameStart) == expectedStart,
-                              Int(lowerStart) == expectedStart + (separate ? Int(nameLength) : 0),
                               separate || nameLength == lowerLength,
-                              pinyinLength == 0 || Int(pinyinStart) == end,
-                              end + Int(pinyinLength) <= rawBytes.count,
-                              flags & ~UInt8(0x1F) == 0, display == expectingDisplay, !(display && hasDisplay)
+                              nextStart <= rawBytes.count,
+                              rankedLength <= 80,
+                              display == expectingDisplay, !(display && hasDisplay)
                         else { return removeCorrupted() }
                         expectingDisplay = hasDisplay
                         if !display { names += 1 }
-                        expectedStart = end + Int(pinyinLength)
-                        items.append(FolderEntries.Item(nameStart: nameStart, nameLength: nameLength, separateLower: separate,
-                                                         lower: rawBytes[Int(lowerStart)..<end], pinyinLength: pinyinLength, flags: flags))
+                        expectedStart = nextStart
+                        items.append(FolderEntries.Item(
+                            nameStart: nameStart,
+                            nameLength: nameLength,
+                            lowerLength: lowerLength,
+                            extLength: extLength,
+                            extHash: extHash,
+                            attributes: attributes,
+                            rankedLength: rankedLength
+                        ))
                     }
                     reader.position = offset
                 }
@@ -371,7 +378,10 @@ final class DriveIndexCache {
                         items: items,
                         count: Int(count),
                         namePairs: namePairs,
-                        hasPronunciations: hasPronByte != 0
+                        literalCharMask: literalCharMask,
+                        hanNameCharMask: hanNameCharMask,
+                        extBloom: extBloom,
+                        hanInitialAndFlag: hanInitialAndFlag
                     )
                 )
                 folders[fullPath] = entries
