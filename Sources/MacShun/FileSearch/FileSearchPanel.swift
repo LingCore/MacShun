@@ -3883,7 +3883,7 @@ struct FileSearchView: View {
     }
 }
 
-private enum FileResultColumns: Equatable {
+enum FileResultColumns: Equatable {
     case none, folder, folderAndDate, all
 
     static let headerHeight: CGFloat = 29
@@ -4453,6 +4453,34 @@ private struct FileResultTitle: View {
     }
 }
 
+/// 普通单行结果沿用表头的固定列宽。查询变化只更新文字，无需根据新文件名重新测量各列。
+private struct FileResultLine: NSViewRepresentable {
+    @ObservedObject var updates: FileTitleUpdates
+    let model: FileSearchModel
+    let result: FileSearchResult
+    let selected: Bool
+    let columns: FileResultColumns
+    let folder: String
+    let modified: String?
+    let size: String?
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeNSView(context: Context) -> FileResultLineView { FileResultLineView() }
+
+    func updateNSView(_ view: FileResultLineView, context: Context) {
+        let highlights = model.nameHighlightRanges(for: result).map { NSRange($0, in: result.name) }
+        view.update(name: result.name, highlights: highlights,
+                    color: NSColor(TextHighlight.highlightColor(for: colorScheme, selected: selected)),
+                    folder: folder, modified: columns.showsDate ? modified ?? "—" : nil,
+                    size: columns.showsSize ? size ?? "—" : nil)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: FileResultLineView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        return CGSize(width: width, height: FileSearchView.expandedRowHeight)
+    }
+}
+
 private struct FileResultRow: View, Equatable {
     let model: FileSearchModel
     let result: FileSearchResult
@@ -4469,6 +4497,7 @@ private struct FileResultRow: View, Equatable {
     let compact: Bool
     let columns: FileResultColumns
 
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.colorScheme) private var colorScheme
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -4542,84 +4571,94 @@ private struct FileResultRow: View, Equatable {
                 : ""
             HStack(spacing: FileSearchRowStyle.spacing) {
                 FileResultIcon(model: model, result: result, size: iconSize)
-                if isRenaming {
-                    InlineRenameField(
-                        text: Binding(get: { model.renameDraft }, set: { model.renameDraft = $0 }),
-                        stemLength: FileRename.stemUTF16Length(
-                            for: (result.path as NSString).lastPathComponent,
-                            isDirectory: result.isDirectory,
-                            isPackage: result.isDirectory && !result.canSearchInside
-                        ),
-                        focusToken: renameFocusToken,
-                        onCommit: { model.commitRename() },
-                        onCancel: { model.cancelRename() },
-                        onFocusLost: { model.cancelRename(refocus: false) }
-                    )
-                    .frame(maxWidth: .infinity)
-                } else if let snippet = result.snippet {
-                    // 正文命中显示文件名和摘要。没有独立目录列时才在第一行补位置。
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            highlightedName.layoutPriority(1)
-                            if wasOpened { openedBadge }
+                if columns.showsFolder && layoutDirection == .leftToRight && !isRenaming && result.snippet == nil && !wasOpened
+                    && !result.isHomophone && (!isEmptyFile || columns.showsSize) && folderTerms.isEmpty {
+                    FileResultLine(updates: model.titleUpdates, model: model, result: result, selected: isSelected,
+                                   columns: columns, folder: folderText, modified: modifiedText, size: sizeText)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel([result.name, fullFolderText, columns.showsDate ? modifiedText : nil,
+                                             columns.showsSize ? sizeText : nil].compactMap { $0 }.joined(separator: ", "))
+                } else {
+                    if isRenaming {
+                        InlineRenameField(
+                            text: Binding(get: { model.renameDraft }, set: { model.renameDraft = $0 }),
+                            stemLength: FileRename.stemUTF16Length(
+                                for: (result.path as NSString).lastPathComponent,
+                                isDirectory: result.isDirectory,
+                                isPackage: result.isDirectory && !result.canSearchInside
+                            ),
+                            focusToken: renameFocusToken,
+                            onCommit: { model.commitRename() },
+                            onCancel: { model.cancelRename() },
+                            onFocusLost: { model.cancelRename(refocus: false) }
+                        )
+                        .frame(maxWidth: .infinity)
+                    } else if let snippet = result.snippet {
+                        // 正文命中显示文件名和摘要。没有独立目录列时才在第一行补位置。
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                highlightedName.layoutPriority(1)
+                                if wasOpened { openedBadge }
+                                if !columns.showsFolder {
+                                    Text(folderText)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(folderTruncation)
+                                        .accessibilityLabel(fullFolderText)
+                                }
+                            }
+                            highlighted(snippet, terms: contentHighlightTerms, size: 12, includePinyin: false)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                highlightedName
+                                if wasOpened { openedBadge }
+                                if isEmptyFile && !columns.showsSize {
+                                    Text(L("空文件"))
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
+                                if result.isHomophone { Text(L("同音")).font(.caption2).foregroundStyle(.secondary) }
+                            }
                             if !columns.showsFolder {
-                                Text(folderText)
+                                highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(folderTruncation)
                                     .accessibilityLabel(fullFolderText)
                             }
                         }
-                        highlighted(snippet, terms: contentHighlightTerms, size: 12, includePinyin: false)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
                     }
-                } else {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            highlightedName
-                            if wasOpened { openedBadge }
-                            if isEmptyFile && !columns.showsSize {
-                                Text(L("空文件"))
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
-                            }
-                            if result.isHomophone { Text(L("同音")).font(.caption2).foregroundStyle(.secondary) }
-                        }
-                        if !columns.showsFolder {
-                            highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(folderTruncation)
-                                .accessibilityLabel(fullFolderText)
-                        }
+                    Spacer(minLength: 0)
+                    // 选中的、鼠标停着的、等着确认删除的那条才显示，免得每条都是按钮
+                    if !isRenaming && !expanded && !inFileDialog && (isSelected || hovering || confirmingDelete) {
+                        actions
                     }
-                }
-                Spacer(minLength: 0)
-                // 选中的、鼠标停着的、等着确认删除的那条才显示，免得每条都是按钮
-                if !isRenaming && !expanded && !inFileDialog && (isSelected || hovering || confirmingDelete) {
-                    actions
-                }
-                if columns.showsFolder {
-                    highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true)
-                        .frame(width: FileResultColumns.folderWidth, alignment: .leading)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                        .accessibilityLabel(fullFolderText)
-                }
-                if columns.showsDate {
-                    Text(modifiedText ?? "—").frame(width: FileResultColumns.dateWidth, alignment: .leading)
-                        .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-                }
-                if columns.showsSize {
-                    Text(sizeText ?? "—").frame(width: FileResultColumns.sizeWidth, alignment: .trailing)
-                        .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    if columns.showsFolder {
+                        highlighted(folderText, terms: folderTerms, size: 11, includePinyin: true)
+                            .frame(width: FileResultColumns.folderWidth, alignment: .leading)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                            .accessibilityLabel(fullFolderText)
+                    }
+                    if columns.showsDate {
+                        Text(modifiedText ?? "—").frame(width: FileResultColumns.dateWidth, alignment: .leading)
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    }
+                    if columns.showsSize {
+                        Text(sizeText ?? "—").frame(width: FileResultColumns.sizeWidth, alignment: .trailing)
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    }
                 }
             }
             .modifier(FileSearchRowStyle(expanded: expanded, selected: isSelected, hovering: hovering))

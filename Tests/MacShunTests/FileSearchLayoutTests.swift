@@ -69,6 +69,51 @@ struct FileSearchLayoutTests {
         #expect(model.selectedResult?.path == original.path)
     }
 
+    @Test func reusedFileLineUpdatesInitialsAndClearsOldHighlights() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let index = FileIndex(mainRoots: [], externalRoots: { [] }, recentFolders: [], driveCache: nil)
+        let content = ContentIndex(directory: directory)
+        let model = FileSearchModel(index: index, contentIndex: content)
+        model.isShown = true
+        model.prepareForShow(openExpanded: true, triggersFocus: false)
+        model.scope = .files
+        let host = NSHostingView(rootView: FileSearchView(model: model, index: index, contentIndex: content))
+        host.sizingOptions = []
+        let window = FileSearchPanel()
+        window.setFrame(NSRect(x: -4000, y: 0, width: 880, height: 560), display: false)
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil); model.isShown = false }
+
+        func line(in view: NSView) -> FileResultLineView? {
+            if let line = view as? FileResultLineView { return line }
+            for child in view.subviews {
+                if let item = line(in: child) { return item }
+            }
+            return nil
+        }
+        var firstLine: FileResultLineView?
+        let name = "📁年度报价.xlsx"
+        for (query, filename, match) in [("nd", name, "年度"), ("bj", name, "报价"), ("jh", "项目计划.pdf", "计划")] {
+            let result = FileSearchResult(path: "/Samples/" + filename, name: filename, isDirectory: false, score: 1)
+            model.showPreview(query: query, results: [result])
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let item = try #require(line(in: host))
+            if let firstLine, filename == name { #expect(item === firstLine) }
+            if firstLine == nil { firstLine = item }
+            #expect(item.hitTest(NSPoint(x: item.frame.midX, y: item.frame.midY)) == nil)
+            #expect(item.title.string == filename)
+            var marked: [NSRange] = []
+            item.title.enumerateAttribute(.font, in: NSRange(location: 0, length: item.title.length)) { font, range, _ in
+                if (font as? NSFont) == NSFont.systemFont(ofSize: 14, weight: .semibold) { marked.append(range) }
+            }
+            #expect(marked == [(filename as NSString).range(of: match)])
+        }
+    }
+
     @Test func duplicateFileNamesShowDistinguishingFolders() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
