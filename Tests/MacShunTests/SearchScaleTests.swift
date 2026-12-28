@@ -5,6 +5,59 @@ import Testing
 @testable import MacShun
 
 struct SearchScaleTests {
+    @Test func broadPrefixRetainsOffscreenNamesAcrossWordAndPartitionBoundaries() throws {
+        func file(_ name: String, display: String? = nil) -> FileEntry {
+            FileEntry(name: name, isDirectory: false, isPackage: false, displayName: display)
+        }
+        var index = IndexedFolders()
+        let common = FolderEntries([file("report.txt"), file("readme.md"), file("other.csv"), file("日历")])
+        for i in 0..<8300 { index["/group/\(i)"] = common }
+        var special = FolderEntries((0..<128).map { file("sample-\($0)") })
+        special.append(file("alias", display: "report-final"))
+        special.append(file("report-final.txt"))
+        special.append(file("日报"))
+        index["/other"] = special
+        index["/excluded"] = FolderEntries([file("report-final")])
+        let cache = FileNameCache()
+        func compare(_ text: String, excluding: [String] = []) throws -> [String] {
+            let request = FileNameSearch(query: .init(text), limit: 3, boosts: [:], preferredFolder: nil,
+                                         excludedFolders: excluding)
+            let reference = try #require(request.run(in: index, isCancelled: { false }))
+            let page = try #require(request.run(in: index, cache: cache, isCancelled: { false }))
+            #expect(page.results == reference.results)
+            return page.results.map(\.path)
+        }
+        #expect(try compare("r").count == 3)
+        #expect(try compare("rb") == ["/other/日报"])
+        #expect(try compare("日").count == 3)
+        #expect(try compare("日报") == ["/other/日报"])
+        #expect(try compare("rep", excluding: ["/excluded"]).count == 3)
+        #expect(try compare("report", excluding: ["/excluded"]).count == 3)
+        #expect(try compare("report-final", excluding: ["/excluded"]) == ["/other/alias", "/other/report-final.txt"])
+        #expect(try compare("report-final").count == 3)
+        index["/other"] = FolderEntries([file("report-new")])
+        #expect(try compare("report-new") == ["/other/report-new"])
+        cache.reset()
+        #expect(try compare("report").count == 3)
+    }
+
+    @Test func backspacingReusesOnlyTheRetainedPageOfAnEarlierPrefix() throws {
+        let files = (0..<160).map { FileEntry(name: "document-\($0)", isDirectory: false, isPackage: false) }
+        var index = IndexedFolders(["/one": FolderEntries(files)])
+        let cache = FileNameCache()
+        for n in 1...8 {
+            let request = FileNameSearch(query: .init(String("document".prefix(n))), limit: 121, boosts: [:], preferredFolder: nil)
+            _ = try #require(request.run(in: index, cache: cache, isCancelled: { false }))
+        }
+        let request = FileNameSearch(query: .init("do"), limit: 121, boosts: [:], preferredFolder: nil)
+        let key = try #require(FileNameCache.Key(request))
+        let ranked = try #require(request.run(in: index, isCancelled: { false })).results
+        #expect(cache.lookup(key, limit: 61, in: index).rows == Array(ranked.prefix(61)))
+        #expect(cache.lookup(key, limit: 121, in: index).rows == nil)
+        index["/one"] = nil
+        #expect(cache.lookup(key, limit: 61, in: index).rows == nil)
+    }
+
     @Test func typedPrefixesKeepAllFoldersIncludingLargeOnes() throws {
         var index = IndexedFolders()
         let ordinary = FolderEntries([FileEntry(name: "notes.csv", isDirectory: false, isPackage: false)])

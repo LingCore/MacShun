@@ -30,6 +30,8 @@ final class FileNameRequest {
 
 /// 在文件名快照上执行查询；显式选择的文件夹也可临时读取未收录的目录项。
 struct FileNameSearch {
+    private static let directoryLimit = 8192
+
     enum DirectoryStatus { case listing, unavailable, partial, outsideFolder, offline, indexing }
 
     struct Page {
@@ -212,6 +214,12 @@ struct FileNameSearch {
         // 缩小到少数目录后，直接按键取候选，避免在几十万个目录中逐个检查 Set。
         let subset = allowed.flatMap { $0.count * 4 < folders.folderCount ? Array($0) : nil }
         let collect = key?.prefix != nil
+        // 短词可能命中数十万个目录。超过目录缓存上限时按条目记位，不存路径。
+        // 只对无过滤的普通单词启用。主名和显示名各占一位，限制候选表的最大规模。
+        let useBits = collect && allowed == nil && folders.folderCount > Self.directoryLimit && folders.fileCount <= 16_777_216
+            && options.order == .relevance && !options.hasFilters
+        let previous = useBits ? key.flatMap { cache?.candidateBits(for: $0, in: folders) } : nil
+        let next = Locked(FileNameCache.CandidateBits())
         let sources = [folders] + network.map(\.folders)
         // 对大索引分区取各自的前 limit 项，再按同一排序合并，精确匹配、历史加分和分页顺序一致。
         let workers = sources.contains { $0.fileCount >= 16_384 }
@@ -224,11 +232,18 @@ struct FileNameSearch {
                                excludedFolders: excludedFolders)
             var local = BestFileResults(limit: rankedLimit, byName: query.matchesByName, order: options.order)
             var matches = Set<String>()
-            func visit(_ folder: String, _ entries: FolderEntries) {
+            func visit(_ folder: String, _ entries: FolderEntries, scan: PrefixScan? = nil) {
                 if matcher.isExcluded(folder) { return }
-                let matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
+                let matched: Bool
+                if let scan {
+                    matched = matcher.matchPrefix(entries, in: folder, scan: scan, using: &local,
+                                                  folderMaxBoost: boostedFolders.isEmpty ? 0 : (boostedFolders[folder] ?? 0),
+                                                  isCancelled: isCancelled)
+                } else {
+                    matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
                                             folderMaxBoost: boostedFolders[folder] ?? 0, attributes: attributes, isCancelled: isCancelled)
-                if collect, matched, matches.count <= 8192 { matches.insert(folder) }
+                }
+                if collect, matched, matches.count <= Self.directoryLimit { matches.insert(folder) }
             }
             for source in sources {
                 // 一个超大目录也能占用多核。属性查询按目录复用缓存，保持单个写入者。
@@ -242,7 +257,7 @@ struct FileNameSearch {
                         let range = (worker * count / workers)..<((worker + 1) * count / workers)
                         let matched = matcher.match(entries, in: folder, words: words, using: &local, direct: false, since: since,
                                                     folderMaxBoost: boostedFolders[folder] ?? 0, itemRange: range, isCancelled: isCancelled)
-                        if collect, matched, matches.count <= 8192 { matches.insert(folder) }
+                        if collect, matched, matches.count <= Self.directoryLimit { matches.insert(folder) }
                     }
                 }
                 if let subset {
@@ -255,19 +270,25 @@ struct FileNameSearch {
                     continue
                 }
                 for part in stride(from: worker, to: source.partitions.count, by: workers) {
+                    let scan = useBits ? PrefixScan(previous: previous?[part]) : nil
                     for (offset, pair) in source.partitions[part].enumerated() {
                         if offset.isMultiple(of: 64), isCancelled() { return }
-                        if split && pair.value.count >= IndexedFolders.sliceThreshold { continue }
+                        if pair.value.count >= IndexedFolders.sliceThreshold {
+                            if !split && allowed?.contains(pair.key) != false { visit(pair.key, pair.value) }
+                            continue
+                        }
                         if let allowed, !allowed.contains(pair.key) { continue }
-                        visit(pair.key, pair.value)
+                        visit(pair.key, pair.value, scan: scan)
+                        scan?.offset += pair.value.items.count
                     }
+                    if let scan { next.update { $0[part] = scan.bits } }
                 }
             }
             let rows = local.sorted()
             partials.update { $0.append(rows) }
             if collect {
                 directoryHits.update { all in
-                    guard let count = all?.count, count + matches.count <= 8192 else { all = nil; return }
+                    guard let count = all?.count, count + matches.count <= Self.directoryLimit else { all = nil; return }
                     all?.formUnion(matches)
                 }
             }
@@ -278,9 +299,27 @@ struct FileNameSearch {
                                 isCancelled: isCancelled) else { return nil }
         let page = Page(results: rows)
         if let key {
-            cache?.save(.init(key: key, limit: rankedLimit, rows: page.results, directories: directoryHits.get()))
+            let hits = directoryHits.get()
+            cache?.save(.init(key: key, limit: rankedLimit, rows: page.results, directories: hits),
+                        bits: useBits && hits == nil ? next.get() : nil)
         }
         return page.results.count > limit ? Page(results: Array(page.results.prefix(limit))) : page
+    }
+
+    /// 每个分区只由一个工作线程扫描。offset 按完整的 items 推进，包含未命中和排除的目录。
+    private final class PrefixScan {
+        let previous: [UInt64]?
+        var bits: [UInt64] = []
+        var offset = 0
+
+        init(previous: [UInt64]?) { self.previous = previous }
+
+        func record(_ i: Int) {
+            let position = offset + i
+            let word = position >> 6
+            while bits.count <= word { bits.append(0) }
+            bits[word] |= 1 &<< position
+        }
     }
 
     private struct AttributeSource {
@@ -309,6 +348,46 @@ struct FileNameSearch {
                         folderMaxBoost: folderMaxBoost, itemRange: itemRange, attributes: attributes, isCancelled: isCancelled) { found = true }
         }
         return found
+    }
+
+    // 常见的单词补字不需要目录词、属性表或筛选器。评分与排名仍走同一套规则。
+    private func matchPrefix(_ entries: FolderEntries, in folder: String, scan: PrefixScan, using best: inout BestFileResults,
+                             folderMaxBoost: Double, isCancelled: () -> Bool) -> Bool {
+        let term = query.terms[0]
+        guard entries.mightMatch(term) else { return false }
+        var matched = false
+        let traits = entries.pathTraits
+        entries.forEachPrefixMatch(term, depth: traits.depth, previous: scan.previous, offset: scan.offset,
+                                   isCancelled: isCancelled) { i, score in
+            matched = true
+            scan.record(i)
+            if let hit = rankedHit(i, score: score, query: query, entries: entries, folder: folder, best: best, direct: false,
+                                   folderMaxBoost: folderMaxBoost, activeScopePath: nil, asksForDotName: term.bytes.first == 0x2E,
+                                   insideDotFolder: traits.insideDotFolder) {
+                best.add(hit)
+            }
+        }
+        return matched
+    }
+
+    private func rankedHit(_ i: Int, score: Double, query: FileMatcher.Query, entries: FolderEntries, folder: String,
+                           best: BestFileResults, direct: Bool, folderMaxBoost: Double, activeScopePath: String?,
+                           asksForDotName: Bool, insideDotFolder: Bool) -> FileSearchResult? {
+        let exact = (query.isPlainName || direct) && entries.hasFullName(query.fullName, at: i)
+        if !exact && !best.couldAcceptPartial(maxScore: score + folderMaxBoost, in: folder) { return nil }
+        let name = entries.name(at: i)
+        let display = entries.displayName(at: i) ?? name
+        if !best.couldAcceptName(display, maxScore: score + folderMaxBoost) { return nil }
+        let path = Self.child(name, in: folder)
+        // 全局搜索或在其上级目录递归搜索时，跳过排除目录本身及其下级；直接进入或定位该目录时仍可访问。
+        if !direct && isExcluded(path) && (activeScopePath == nil || path != activeScopePath) { return nil }
+        let penalty = !asksForDotName && (insideDotFolder || name.hasPrefix(".")) ? 8.0 : 0
+        let boost = boosts.isEmpty ? 0 : (boosts[path] ?? 0)
+        var hit = FileSearchResult(path: path, name: display, isDirectory: entries.isDirectory(at: i),
+                                   score: score - penalty + boost, canSearchInside: entries.isTraversable(at: i))
+        if exact { hit.nameRank = folder == preferredFolder ? .exactInFinder : .exact }
+        if options.order.ordersByFolder { hit.sortFolder = folder }
+        return hit
     }
 
     private func matchOne(_ query: FileMatcher.Query, _ entries: FolderEntries, in folder: String, words: FolderSearchWords,
@@ -344,20 +423,10 @@ struct FileNameSearch {
 
         func add(_ i: Int, score: Double) {
             matched = true
-            let exact = (query.isPlainName || direct) && entries.hasFullName(query.fullName, at: i)
-            if !exact && !best.couldAcceptPartial(maxScore: score + folderMaxBoost, in: folder) { return }
-            let name = entries.name(at: i)
-            let display = entries.displayName(at: i) ?? name
-            if !best.couldAcceptName(display, maxScore: score + folderMaxBoost) { return }
-            let path = Self.child(name, in: folder)
-            // 全局搜索或在其上级目录递归搜索时，跳过排除目录本身及其下级；直接进入或定位该目录时仍可访问。
-            if !direct && isExcluded(path) && (activeScopePath == nil || path != activeScopePath) { return }
-            let penalty = !words.asksForDotName && (insideDotFolder || name.hasPrefix(".")) ? 8.0 : 0
-            let boost = boosts.isEmpty ? 0 : (boosts[path] ?? 0)
-            var hit = FileSearchResult(path: path, name: display, isDirectory: entries.isDirectory(at: i),
-                                       score: score - penalty + boost, canSearchInside: entries.isTraversable(at: i))
-            if exact { hit.nameRank = folder == preferredFolder ? .exactInFinder : .exact }
-            if options.order.ordersByFolder { hit.sortFolder = folder }
+            guard let hit = rankedHit(i, score: score, query: query, entries: entries, folder: folder, best: best,
+                                      direct: direct, folderMaxBoost: folderMaxBoost, activeScopePath: activeScopePath,
+                                      asksForDotName: words.asksForDotName, insideDotFolder: insideDotFolder) else { return }
+            let path = hit.path
             if acceptsAll { best.add(hit); return }
             let candidate = accepted(hit, filters: query.filters, since: since) {
                 guard let attributes else { return metadata(for: path) }

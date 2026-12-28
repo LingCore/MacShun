@@ -247,6 +247,43 @@ struct FolderEntries: Equatable {
         items.indices.lazy.filter { items[$0].flags & Self.displayNameFlag == 0 }
     }
 
+    /// 字面相邻字节已确定不存在，仍可能命中汉字拼音。
+    private func requiresPinyin(_ term: FileMatcher.Term) -> Bool {
+        term.isASCII && namePairs & term.namePairs != term.namePairs
+    }
+
+    /// 单词补字时只复查上一次命中的原名及其显示名。上一次的位图在排名和截断前生成。
+    func forEachPrefixMatch(_ term: FileMatcher.Term, depth: Int, previous: [UInt64]?, offset: Int,
+                            isCancelled: () -> Bool, _ body: (Int, Double) -> Void) {
+        let onlyPinyin = requiresPinyin(term)
+        bytes.withUnsafeBufferPointer { buffer in
+            var i = 0
+            var nextCheck = 512
+            while i < items.count {
+                if i >= nextCheck {
+                    if isCancelled() { return }
+                    nextCheck = i + 512
+                }
+                if let previous {
+                    let position = offset + i
+                    let word = position >> 6
+                    guard word < previous.count else { break }
+                    let remaining = previous[word] &>> position
+                    if remaining == 0 { i += 64 - (position & 63); continue }
+                    i += remaining.trailingZeroBitCount
+                    guard i < items.count else { break }
+                }
+                let index = i
+                let item = items[i]
+                let display = item.flags & Self.hasDisplayNameFlag != 0 ? items[i + 1] : nil
+                i += display == nil ? 1 : 2
+                if onlyPinyin && item.pinyinLength == 0 && (display?.pinyinLength ?? 0) == 0 { continue }
+                let score = FileMatcher.singleScore(term, item: item, display: display, in: buffer, depth: depth)
+                if score > 0 { body(index, score) }
+            }
+        }
+    }
+
     /// 和查询匹配的文件，回调位置和得分。
     func forEachMatch(_ terms: [FileMatcher.Term], depth: Int, folderTerms: [Bool] = [], filters: FileSearchFilters = .init(), allowEmpty: Bool = false,
                       itemRange: Range<Int>? = nil, cancelCheckInterval: Int = 512, isCancelled: () -> Bool = { false }, _ body: (Int, Double) -> Void) {
@@ -257,9 +294,7 @@ struct FolderEntries: Equatable {
         guard asciiCharMask & filters.requiredFuzzyMask == filters.requiredFuzzyMask else { return }
         let acceptsAllTerms = terms.isEmpty && (allowEmpty || !filters.isEmpty)
         let hasNameConstraint = filters.hasNameConstraint
-        // 文件夹含汉字时拼音仍可能命中。若字面相邻字节已确定不存在，跳过没有拼音的条目。
-        let onlyPinyin = terms.count == 1 && folderTerms.isEmpty && terms[0].isASCII
-            && namePairs & terms[0].namePairs != terms[0].namePairs
+        let onlyPinyin = terms.count == 1 && folderTerms.isEmpty && requiresPinyin(terms[0])
         bytes.withUnsafeBufferPointer { buffer in
             let end = itemRange?.upperBound ?? items.count
             var i = itemRange?.lowerBound ?? 0
@@ -433,6 +468,12 @@ enum FileMatcher {
         return max(byName, one(display))
     }
 
+    static func singleScore(_ term: Term, item: FolderEntries.Item, display: FolderEntries.Item?,
+                            in buffer: UnsafeBufferPointer<UInt8>, depth: Int) -> Double {
+        let value = score(term: term, item: item, display: display, in: buffer)
+        return value > 0 ? adjusted(value, item: item, in: buffer, depth: depth) : 0
+    }
+
     /// 整个查询（空格分开的几个词都要匹配）的得分，再加上类型、长度、深度的微调。0 表示不匹配。
     static func score(query terms: [Term], item: FolderEntries.Item, display: FolderEntries.Item?,
                       in buffer: UnsafeBufferPointer<UInt8>, depth: Int, folderTerms: [Bool], matchedExtension: Bool) -> Double {
@@ -450,6 +491,11 @@ enum FileMatcher {
             }
         }
         guard matchedName else { return 0 }
+        return adjusted(total, item: item, in: buffer, depth: depth)
+    }
+
+    private static func adjusted(_ score: Double, item: FolderEntries.Item, in buffer: UnsafeBufferPointer<UInt8>, depth: Int) -> Double {
+        var total = score
         let lower = UnsafeBufferPointer(rebasing: buffer[Int(item.lowerStart) ..< Int(item.lowerStart) + Int(item.lowerLength)])
         if item.flags & FolderEntries.packageFlag != 0 && lower.count > 4 && lower.suffix(4).elementsEqual(".app".utf8) {
             total += 8

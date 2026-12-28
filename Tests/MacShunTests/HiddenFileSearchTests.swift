@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import Combine
 import Foundation
 import Testing
@@ -161,6 +162,7 @@ struct HiddenFileSearchTests {
     }
 
     @Test @MainActor func shorteningCombinedQueryDoesNotFlashEmptyOrOpenTheOldDocument() async throws {
+        _ = NSApplication.shared  // 点击路径读取当前修饰键，单独运行本套件时也要先初始化 AppKit。
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("old.txt")

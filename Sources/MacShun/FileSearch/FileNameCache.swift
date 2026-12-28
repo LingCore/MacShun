@@ -48,9 +48,14 @@ final class FileNameCache {
         var prefix: String? {
             guard branches.count == 1, let branch = branches.first, branch.filters.isEmpty else { return nil }
             let terms = branch.terms
-            guard terms.count == 1, terms[0] != ".",
-                  terms[0].utf8.allSatisfy({ $0 < 128 }) else { return nil }
+            guard terms.count == 1, !terms[0].isEmpty, terms[0] != "." else { return nil }
             return terms[0]
+        }
+
+        /// 和匹配器一样比较归一化后的字节。组合字符改写了前一个字时，重新搜索。
+        func extends(_ earlier: Key) -> Bool {
+            guard excluded == earlier.excluded, let parent = earlier.prefix, let current = prefix else { return false }
+            return current.utf8.starts(with: parent.utf8)
         }
     }
 
@@ -65,16 +70,34 @@ final class FileNameCache {
     private static let firstPage = 61   // 展开的 60 行与判断是否有下一页的额外一行
     private static let keyLimit = 16
     private static let rowBudget = fullEntries * 2048
+    private static let prefixLimit = 24
 
     let attributes = FileAttributeCache()
     private var version: IndexedFolders.Version?
     private var entries: [Entry] = []
+    private var prefixPages: [Entry] = []
+    // 只留一轮。不可变快照内每个分区的遍历顺序固定，写入任何目录都会分离 version。
+    typealias CandidateBits = [Int: [UInt64]]
+    private var candidates: (key: Key, bits: CandidateBits)?
 
-    func reset() { attributes.invalidate(); version = nil; entries.removeAll() }
+    func reset() {
+        attributes.invalidate()
+        version = nil
+        entries.removeAll()
+        prefixPages.removeAll()
+        candidates = nil
+    }
+
+    func candidateBits(for key: Key, in folders: IndexedFolders) -> CandidateBits? {
+        guard version === folders.version, let candidates, key.extends(candidates.key) else { return nil }
+        return candidates.bits
+    }
 
     func lookup(_ key: Key, limit: Int, in folders: IndexedFolders) -> (rows: [FileSearchResult]?, directories: Set<String>?) {
         if version !== folders.version {
             entries.removeAll()
+            prefixPages.removeAll()
+            candidates = nil
             version = folders.version
         }
         if let i = entries.lastIndex(where: { $0.key == key && ($0.limit >= limit || $0.rows.count < $0.limit) }) {
@@ -82,16 +105,21 @@ final class FileNameCache {
             if i != entries.count - 1 { remember(entries.remove(at: i)) }
             return (rows, nil)
         }
-        guard let prefix = key.prefix else { return (nil, nil) }
+        if let entry = prefixPages.last(where: { $0.key == key && ($0.limit >= limit || $0.rows.count < $0.limit) }) {
+            return (Array(entry.rows.prefix(limit)), nil)
+        }
+        guard key.prefix != nil else { return (nil, nil) }
         let dirs = entries.suffix(Self.fullEntries).compactMap { entry -> Set<String>? in
-            guard entry.key.excluded == key.excluded, let parent = entry.key.prefix, prefix.hasPrefix(parent) else { return nil }
+            guard key.extends(entry.key) else { return nil }
             return entry.directories
         }.min { $0.count < $1.count }
         return (nil, dirs)
     }
 
-    func save(_ entry: Entry) {
+    func save(_ entry: Entry, bits: CandidateBits? = nil) {
+        if let bits { candidates = (entry.key, bits) }
         entries.removeAll { $0.key == entry.key }
+        prefixPages.removeAll { $0.key == entry.key }
         remember(entry)
     }
 
@@ -101,11 +129,12 @@ final class FileNameCache {
         if entries.count >= Self.fullEntries {
             let i = entries.count - Self.fullEntries
             let older = entries[i]
+            let limit = min(older.limit, Self.firstPage)
             if older.key.isTypingPrefix(of: entries[i + 1].key) {
-                // 最近四次仍可完整回退。再往前只保留连续输入中的最后一个词。
+                // 回删和重复输入可直接取前缀首屏。它们不挤占完整词的位置，也不用于继续筛选。
                 entries.remove(at: i)
+                prefixPages.append(Entry(key: older.key, limit: limit, rows: Array(older.rows.prefix(limit)), directories: nil))
             } else if older.directories != nil || older.limit > Self.firstPage {
-                let limit = min(older.limit, Self.firstPage)
                 entries[i] = Entry(key: older.key, limit: limit, rows: Array(older.rows.prefix(limit)), directories: nil)
             }
         }
@@ -113,6 +142,10 @@ final class FileNameCache {
         var total = entries.reduce(0) { $0 + $1.rows.count }
         while entries.count > Self.keyLimit || total > Self.rowBudget {
             total -= entries.removeFirst().rows.count
+        }
+        total += prefixPages.reduce(0) { $0 + $1.rows.count }
+        while prefixPages.count > Self.prefixLimit || total > Self.rowBudget {
+            total -= prefixPages.removeFirst().rows.count
         }
     }
 }

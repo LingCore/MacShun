@@ -4,7 +4,8 @@ import AppKit
 import SwiftUI
 
 struct FileSearchTypeCapsule: View {
-    @ObservedObject var model: FileSearchModel
+    let model: FileSearchModel
+    let options: FileSearchOptions
     static let height: CGFloat = 36
     private let inset: CGFloat = 5
 
@@ -26,7 +27,6 @@ struct FileSearchTypeCapsule: View {
     }
 
     private func chips(withSymbols: Bool) -> some View {
-        let options = model.panelOptions
         let chipHeight = Self.height - 2 * inset
         return HStack(spacing: 3) {
             ForEach(FileSearchKind.allCases, id: \.self) { kind in
@@ -68,17 +68,41 @@ struct FileSearchSyntaxButton: View {
 }
 
 struct FileSearchPanelControls: View {
-    @ObservedObject var model: FileSearchModel
+    // 外层已观察 model。只把筛选栏显示所需的值传给 SwiftUI，逐字输入和结果更新不重建按钮。
+    // 点击菜单时仍从 model 读取最新的收录目录和操作。
+    let model: FileSearchModel
     let onTop: Bool
     let canShowSidebar: Bool
+    private let options: FileSearchOptions
+    private let filterPath: String?
+    private let searchPath: String?
+    private let inFolder: Bool
+    private let savedFilters: [SavedFileSearch]
+    private let disabled: Bool
+    private let hasFilters: Bool
+    private let canSave: Bool
     private let rowHeight: CGFloat = 25
+
+    init(model: FileSearchModel, onTop: Bool, canShowSidebar: Bool) {
+        self.model = model
+        self.onTop = onTop
+        self.canShowSidebar = canShowSidebar
+        options = model.appliedPanelOptions
+        filterPath = model.filterFolder?.path
+        inFolder = model.folder != nil
+        savedFilters = model.savedSearches.items
+        searchPath = savedFilters.isEmpty ? nil : model.searchFolder?.path
+        disabled = model.effectiveScope == .system
+        hasFilters = model.hasPanelFilters
+        canSave = model.canSaveFilters
+    }
 
     var body: some View {
         Group {
             if onTop { strip } else { sidebar }
         }
         .background(Color.primary.opacity(0.035))
-        .disabled(model.effectiveScope == .system)
+        .disabled(disabled)
     }
 
     private var sidebar: some View {
@@ -102,8 +126,8 @@ struct FileSearchPanelControls: View {
                 sizeMenu
                 locationMenu
                 segmentDivider
-                ForEach(model.savedSearches.items) { saved in savedButton(saved) }
-                if model.canSaveFilters {
+                ForEach(savedFilters) { saved in savedButton(saved) }
+                if canSave {
                     Button(action: model.onSaveFilters) { rowLabel(L("保存当前筛选…"), symbol: "plus") }
                         .buttonStyle(.searchFilter(selected: false, tinted: false))
                 }
@@ -122,7 +146,7 @@ struct FileSearchPanelControls: View {
                     dateMenu
                     sizeMenu
                     locationMenu
-                    if model.canSaveFilters || !model.savedSearches.items.isEmpty { savedMenu }
+                    if canSave || !savedFilters.isEmpty { savedMenu }
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -134,7 +158,7 @@ struct FileSearchPanelControls: View {
 
     private var tools: some View {
         HStack(spacing: 3) {
-            if model.hasPanelFilters {
+            if hasFilters {
                 tool("arrow.counterclockwise", label: L("清除筛选"), action: model.clearPanelFilters)
             }
             if canShowSidebar {
@@ -159,7 +183,7 @@ struct FileSearchPanelControls: View {
     private var segmentDivider: some View { Divider().padding(.horizontal, 6).padding(.vertical, 4) }
 
     private func typeButton(_ kind: FileSearchKind) -> some View {
-        let selected = model.appliedPanelOptions.selects(kind)
+        let selected = options.selects(kind)
         let title = kind == .any ? L("所有类型") : kind.title
         return Button {
             model.toggleFileKind(kind)
@@ -171,7 +195,7 @@ struct FileSearchPanelControls: View {
     }
 
     private var dateMenu: some View {
-        let choice = model.panelOptions.modified
+        let choice = options.modified
         return filterMenu(L("修改时间"), value: choice == .any ? L("不限") : choice.title,
                           symbol: "clock", active: choice != .any) {
             FileSearchModified.allCases.map { selection in
@@ -184,7 +208,7 @@ struct FileSearchPanelControls: View {
     }
 
     private var sizeMenu: some View {
-        let choice = model.panelOptions.size
+        let choice = options.size
         return filterMenu(L("大小"), value: choice.title, symbol: "ruler", active: choice != .any) {
             FileSearchSize.allCases.map { selection in
                 choiceItem(selection.title, checked: selection == choice) {
@@ -196,8 +220,8 @@ struct FileSearchPanelControls: View {
     }
 
     private var locationMenu: some View {
-        let path = model.filterFolder?.path
-        let title = model.folder == nil ? L("所有目录") : L("当前文件夹")
+        let path = filterPath
+        let title = inFolder ? L("当前文件夹") : L("所有目录")
         let name = path.map { $0 == "/" ? "/" : ($0 as NSString).lastPathComponent }
         return filterMenu(L("目录"), value: name ?? L("不限"), symbol: "folder", active: path != nil, help: path) {
             var items = [choiceItem(title, checked: path == nil) { model.setFilterFolder(nil) }]
@@ -240,7 +264,7 @@ struct FileSearchPanelControls: View {
     }
 
     private func savedButton(_ saved: SavedFileSearch) -> some View {
-        let selected = model.appliedPanelOptions == saved.options && model.searchFolder?.path == saved.folder
+        let selected = options == saved.options && searchPath == saved.folder
         return Button {
             model.applySavedFilters(saved)
         } label: {

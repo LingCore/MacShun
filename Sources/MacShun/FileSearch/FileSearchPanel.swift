@@ -975,9 +975,15 @@ final class FileSearchModel: ObservableObject {
     }
 
     private var lastInput: TimeInterval = 0
+    fileprivate private(set) var updatingFileQuery = false
 
     @Published var query = "" {
+        willSet {
+            updatingFileQuery = isShown && searchesNames && !changingFolder && !inFileDialog
+                && !isRenaming && !isPreviewing && !newValue.isEmpty && !rows.isEmpty
+        }
         didSet {
+            defer { updatingFileQuery = false }
             let now = ProcessInfo.processInfo.systemUptime
             let interval = now - lastInput
             if query != oldValue { lastInput = now }
@@ -1006,6 +1012,8 @@ final class FileSearchModel: ObservableObject {
             let keepPreviousFiles = !changingFolder && searchesNames && !hasConflictingFolders
                 && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && featureResults.isEmpty && !rows.isEmpty && rows.allSatisfy { $0.file != nil }
+            // 功能和固定项目会同步换行，不能把旧按钮留到下一轮刷新。
+            if !keepPreviousFiles { updatingFileQuery = false }
             if keepPreviousFiles {
                 searchNames(resetSelection: true)
                 if activeNameSearch != nil {
@@ -1017,6 +1025,7 @@ final class FileSearchModel: ObservableObject {
                     pendingStaleClear = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100), execute: work)
                 } else {
+                    updatingFileQuery = false
                     merge(resetSelection: true)
                 }
             } else {
@@ -3167,10 +3176,46 @@ final class FileSearchModel: ObservableObject {
 
 // MARK: - 界面
 
+/// 输入框由 AppKit 立即回显，查询也立即发出。缓存首屏很快会回到主线程，
+/// 只给旧列表的刷新留一个短窗口，避免相邻两次完整布局挤在同一帧。
+private final class FileSearchViewUpdates: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    @MainActor private var subscription: AnyCancellable?
+    @MainActor private var pending: DispatchWorkItem?
+
+    @MainActor init(_ model: FileSearchModel) {
+        subscription = model.objectWillChange.sink { [weak self, weak model] in
+            guard let self, let model else { return }
+            if model.updatingFileQuery {
+                guard self.pending == nil else { return }
+                let refresh = DispatchWorkItem { [weak self] in
+                    self?.pending = nil
+                    self?.objectWillChange.send()
+                }
+                self.pending = refresh
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(3), execute: refresh)
+            } else {
+                // 结果、选择、关闭面板等变化都直接刷新，不能等下一个定时器。
+                self.pending?.cancel()
+                self.pending = nil
+                self.objectWillChange.send()
+            }
+        }
+    }
+}
+
 struct FileSearchView: View {
-    @ObservedObject var model: FileSearchModel
+    let model: FileSearchModel
+    @ObservedObject private var updates: FileSearchViewUpdates
     let index: FileIndex
     let contentIndex: ContentIndex
+
+    init(model: FileSearchModel, index: FileIndex, contentIndex: ContentIndex) {
+        self.model = model
+        self.index = index
+        self.contentIndex = contentIndex
+        updates = FileSearchViewUpdates(model)
+    }
 
     /// 仅在自测与单元测试里采集按钮坐标，正式版（.app）省掉每行 GeometryReader + PreferenceKey 开销。
     static let recordsButtonFrames: Bool = SelfTest.isRequested || Bundle.main.bundleURL.pathExtension != "app"
@@ -3238,7 +3283,7 @@ struct FileSearchView: View {
                 let layout = model.compactLayout
                 if layout.visible.fileTypes > 0 {
                     let interactive = layout.target.fileTypes > 0 && layout.fileTypesOpacity == 1
-                    FileSearchTypeCapsule(model: model)
+                    FileSearchTypeCapsule(model: model, options: model.panelOptions)
                         .padding(.top, Self.gap)
                         .opacity(layout.fileTypesOpacity)
                         .allowsHitTesting(interactive)
@@ -3414,7 +3459,7 @@ struct FileSearchView: View {
                     .frame(width: 28, height: 28)
                     .overlay { FileSearchDragRegion(toggle: model.toggleExpanded) }
                 SearchField(
-                    text: $model.query,
+                    text: Binding(get: { model.query }, set: { model.query = $0 }),
                     placeholder: showsFileTools && (scopePresentation == .icons || scopePresentation == .menu) ? L("搜索") : placeholder,
                     focusToken: model.focusToken,
                     selectAllToken: model.selectAllToken,
@@ -3532,7 +3577,7 @@ struct FileSearchView: View {
             }
 
             Menu {
-                Picker(L("排序"), selection: $model.panelOptions.order) {
+                Picker(L("排序"), selection: Binding(get: { model.panelOptions.order }, set: { model.panelOptions.order = $0 })) {
                     ForEach(FileSearchOrder.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
             } label: {
@@ -3686,6 +3731,7 @@ struct FileSearchView: View {
                                 switch row {
                                 case .feature(let feature):
                                     SystemFeatureRow(feature: feature, selected: position == model.selection, expanded: expanded) {
+                                        guard model.rows.indices.contains(position), model.rows[position].id == .feature(feature.id) else { return }
                                         model.selection = position
                                         model.openSelected(reveal: false)
                                     }
