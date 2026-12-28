@@ -105,6 +105,39 @@ struct PerformanceTests {
         #expect(monitor.snapshot.sampledAt == nil)
     }
 
+    @Test func intelTemperatureUsesDirectReadingsBeforeVirtualTemperature() {
+        let keys = ChipTemperatureReader.sensorKeys(forCPU: "Intel(R) Core(TM) i5 CPU")
+        func readings(_ values: [String: Double]) -> [(key: String, value: Double)] {
+            ChipTemperatureReader.chipReadings(from: keys) { values[$0] }
+        }
+        let sample = readings(["TC1C": 46, "TC2C": 49, "TCGC": 42, "TC0E": 98, "TC0F": 101, "Tp0P": 101])
+        #expect(sample.map(\.value).max() == 49)
+        let hotKeys = ChipTemperatureReader.selectHotKeys(from: sample)
+        #expect(hotKeys == ["TC2C", "TC1C", "TCGC"])
+        let next = ChipTemperatureReader.chipReadings(from: hotKeys) { $0 == "TCGC" ? 101 : 49 }
+        #expect(next.map(\.value).max() == 101)
+        #expect(readings(["TC1C": 101, "TC0E": 55]).first?.value == 101)
+        #expect(readings(["TC1C": 49, "TCGC": 101]).map(\.value).max() == 101)
+        #expect(readings(["TCGC": 43, "TC0E": 58]).map(\.value).max() == 58)
+        #expect(readings(["TC0F": 101, "Tp0T": 101]).isEmpty)
+    }
+
+    @Test func temperatureKeysAreSpecificToTheChip() {
+        for brand in ["Intel(R)", "Apple M1", "Apple M2 Ultra", "Apple M3", "Apple M4", "Apple M4 Pro",
+                      "Apple M5 Max", "Apple M6", "Apple A18 Pro"] {
+            let keys = ChipTemperatureReader.sensorKeys(forCPU: brand)
+            #expect(!keys.isEmpty && keys.allSatisfy { $0.utf8.count == 4 })
+            #expect(Set(keys).count == keys.count)
+            #expect(!keys.contains("TB0T"))
+        }
+        #expect(ChipTemperatureReader.sensorKeys(forCPU: "Apple M4").contains("Tg0G"))
+        #expect(!ChipTemperatureReader.sensorKeys(forCPU: "Apple M4 Max").contains("Tg0G"))
+        #expect(ChipTemperatureReader.sensorKeys(forCPU: "Apple M4 Max").contains("Tg1U"))
+        #expect(!ChipTemperatureReader.sensorKeys(forCPU: "Apple M5 Max").contains("Tf04"))
+        #expect(ChipTemperatureReader.sensorKeys(forCPU: "Apple M10").isEmpty)
+        #expect(ChipTemperatureReader.sensorKeys(forCPU: "").isEmpty)
+    }
+
     @Test func smcRejectsInvalidTemperatures() {
         let type = ChipTemperatureReader.code("sp78")
         #expect(ChipTemperatureReader.decode(type: type, bytes: [0, 0]) == nil)
